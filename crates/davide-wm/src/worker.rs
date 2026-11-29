@@ -19,6 +19,8 @@ pub enum Done {
     Unlock(bool),
     /// polkit's verdict on a password.
     Polkit(bool),
+    /// The keyring opened with a password (None: wrong password).
+    Keyring(Result<Option<crate::secrets::Opened>, String>),
     Networks(Vec<crate::wifi::Network>),
     /// A CPU level was applied: its description.
     Cpu(String),

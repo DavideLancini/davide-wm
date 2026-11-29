@@ -16,6 +16,7 @@ mod mixer;
 mod notify;
 mod png;
 mod portal;
+mod secrets;
 mod services;
 mod server;
 mod wifi;
@@ -62,6 +63,7 @@ const TOKEN_BATTERY: u64 = 21;
 const TOKEN_XWAYLAND_LISTEN: u64 = 22;
 const TOKEN_TERM: u64 = 23;
 const TOKEN_TERM_TIMER: u64 = 24;
+const TOKEN_SECRETS: u64 = 25;
 /// Plus the terminal window's surface id.
 const TOKEN_PTY: u64 = 1 << 40;
 /// Plus the pipe's fd.
@@ -215,7 +217,8 @@ struct App {
     /// `DAVIDE_WM_AGENTS=1`).
     agents: Option<agents::Agents>,
     /// A polkit password to check: user, cookie, password.
-    polkit_job: Option<(String, String, String)>,
+    password_job: Option<agents::Job>,
+    secrets: Option<secrets::Secrets>,
     /// Background Wi-Fi work: true lists networks; a network connects.
     wifi_job: Option<Option<wifi::Network>>,
     /// Switch to the next CPU level (on the worker: it runs sudo).
@@ -697,7 +700,7 @@ impl App {
         let actions = match password {
             Some(p) => {
                 let (actions, job) = agents.answered(p);
-                self.polkit_job = job;
+                self.password_job = job;
                 actions
             }
             None => agents.dismissed(),
@@ -720,13 +723,47 @@ impl App {
                     self.state.drop_prompt(false);
                     workspaces::refocus(&mut self.state);
                 }
+                agents::Action::KeyringRefused => {
+                    if let Some(s) = &mut self.secrets {
+                        s.refused();
+                    }
+                }
             }
         }
     }
 
-    fn polkit_checked(&mut self, ok: bool) {
+    fn secrets_actions(&mut self, actions: Vec<secrets::Action>) {
+        for a in actions {
+            match a {
+                secrets::Action::Ask => {
+                    let Some(agents) = &mut self.agents else { continue };
+                    let actions = agents.ask_keyring(!secrets::exists());
+                    self.agent_actions(actions);
+                }
+            }
+        }
+    }
+
+    /// The keyring's password was checked: None means wrong.
+    fn keyring_checked(&mut self, result: Result<Option<secrets::Opened>, String>) {
+        match result {
+            Ok(Some(opened)) => {
+                if let Some(s) = &mut self.secrets {
+                    s.unlocked(opened);
+                }
+                self.password_checked(true);
+            }
+            Ok(None) => self.password_checked(false),
+            Err(e) => {
+                log!("keyring: {e}");
+                self.prompt_done(None);
+            }
+        }
+    }
+
+    fn password_checked(&mut self, ok: bool) {
         let Some(agents) = &mut self.agents else { return };
-        let (actions, closed) = agents.polkit_result(ok);
+        let (actions, closed) = agents.checked(ok);
         if !closed {
             if let Some(p) = &mut self.state.prompt {
                 p.failed("Password errata");
@@ -1923,7 +1960,8 @@ fn new_app(backend: Backend, state: State, socket: Socket, ipc: ipc::Ipc, main_m
         sleep_inhibitor: None,
         sleep_after_frame: false,
         agents: None,
-        polkit_job: None,
+        password_job: None,
+        secrets: None,
         wifi_job: None,
         cpu_job: false,
         jobs: Vec::new(),
@@ -2254,6 +2292,16 @@ fn finish(mut app: App, renderer: Renderer, exe: PathBuf) -> io::Result<Ctx> {
     if let Some(fd) = app.agents.as_ref().and_then(|a| a.bus_fd()) {
         ep.add(fd, TOKEN_AGENTS)?;
     }
+    // Also when the name was taken (gnome-keyring) before the last upgrade.
+    if agents_wanted && app.secrets.as_ref().is_none_or(|s| s.bus_fd().is_none()) {
+        app.secrets = Some(secrets::Secrets::start());
+    }
+    if let Some(fd) = app.secrets.as_ref().and_then(|s| s.bus_fd()) {
+        ep.add(fd, TOKEN_SECRETS)?;
+    }
+    if app.secrets.as_mut().is_some_and(|s| s.ask_at_start()) {
+        app.secrets_actions(vec![secrets::Action::Ask]);
+    }
     if let Some(fd) = app.portal.bus_fd() {
         ep.add(fd, TOKEN_PORTAL)?;
     }
@@ -2319,7 +2367,7 @@ fn fresh(nested: bool, session: bool) -> io::Result<Ctx> {
 
 /// Bumped when the blob layout changes incompatibly; an older blob is then
 /// handed back to the previous binary.
-const BLOB_FORMAT: u32 = 13;
+const BLOB_FORMAT: u32 = 14;
 
 /// Per instance: a nested test instance must not replace the copy kept by
 /// the session on the TTY. The pid survives the execs of an upgrade.
@@ -2373,6 +2421,8 @@ fn encode(ctx: Ctx) -> state::Enc {
         }
     }
     app.state.save(&mut e, &mut renderer);
+    app.secrets.save(&mut e);
+    std::mem::forget(app.secrets);
     // Their fds now belong to the blob.
     std::mem::forget(app.state);
     std::mem::forget(app.socket);
@@ -2410,8 +2460,11 @@ fn decode(blob: &[u8]) -> io::Result<Ctx> {
     let formats = renderer.dmabuf_formats();
     let mut state = State::restore(&mut d, keyboard, formats, &mut renderer).map_err(err)?;
     state.dmabuf_device = renderer.device();
+    // Version 14 brought the keyring along.
+    let secrets: Option<secrets::Secrets> = if format >= 14 { Persist::load(&mut d).map_err(err)? } else { None };
     let mut app = new_app(backend, state, socket, ipc, main_mod, session, display::Display::new(inhibitor)?, notifier);
     app.xwayland = xwayland;
+    app.secrets = secrets;
     // An older state may have brought the history in the old layout.
     app.clipboard_dirty = format < BLOB_FORMAT;
     app.outputs_changed();
@@ -2540,7 +2593,8 @@ fn run_loop(ctx: &mut Ctx) -> io::Result<()> {
                             }
                             Ok(worker::Done::Saved) => {}
                             Ok(worker::Done::Unlock(ok)) => app.unlocked(ok),
-                            Ok(worker::Done::Polkit(ok)) => app.polkit_checked(ok),
+                            Ok(worker::Done::Polkit(ok)) => app.password_checked(ok),
+                            Ok(worker::Done::Keyring(r)) => app.keyring_checked(r),
                             Ok(worker::Done::Networks(nets)) => app.open_wifi(nets),
                             Ok(worker::Done::Osd(text)) => app.show_osd(&text, None),
                             Ok(worker::Done::Bluetooth(p, d)) => app.open_bluetooth(p, d),
@@ -2617,6 +2671,10 @@ fn run_loop(ctx: &mut Ctx) -> io::Result<()> {
                 TOKEN_AGENTS => {
                     let actions = app.agents.as_mut().map(|a| a.dispatch()).unwrap_or_default();
                     app.agent_actions(actions);
+                }
+                TOKEN_SECRETS => {
+                    let actions = app.secrets.as_mut().map(|s| s.dispatch()).unwrap_or_default();
+                    app.secrets_actions(actions);
                 }
                 TOKEN_BATTERY => {
                     event_loop::read_timer(&app.battery_timer);
@@ -2731,8 +2789,10 @@ fn run_loop(ctx: &mut Ctx) -> io::Result<()> {
         if let Some((request, interactive)) = app.shot_request.take() {
             app.take_screenshot(renderer, request, interactive);
         }
-        if let Some((user, cookie, password)) = app.polkit_job.take() {
-            worker.run(move || Ok(worker::Done::Polkit(agents::polkit_check(&user, &cookie, password))));
+        match app.password_job.take() {
+            Some(agents::Job::Polkit(user, cookie, password)) => worker.run(move || Ok(worker::Done::Polkit(agents::polkit_check(&user, &cookie, password)))),
+            Some(agents::Job::Keyring(password)) => worker.run(move || Ok(worker::Done::Keyring(secrets::unlock(password)))),
+            None => {}
         }
         for job in std::mem::take(&mut app.jobs) {
             worker.run(job);
@@ -2809,6 +2869,7 @@ fn main() {
     let result = match args.get(1).map(String::as_str) {
         Some("msg") => ipc::client(&args[2..]),
         Some("outputs") => backend::describe_outputs().map(|s| print!("{s}")),
+        Some("keyring-import") => secrets::import(),
         Some("--resume") => match args.get(2).and_then(|f| f.parse().ok()) {
             Some(fd) => resume(fd).and_then(run),
             None => Err(io::Error::other("--resume needs the state fd")),
@@ -2818,9 +2879,9 @@ fn main() {
         // The real session: also exports the environment to systemd and D-Bus.
         Some("--session") => fresh(false, true).and_then(run),
         None => fresh(std::env::var_os("WAYLAND_DISPLAY").is_some(), false).and_then(run),
-        Some(other) => Err(io::Error::other(format!("unknown argument {other}; use msg, outputs, --nested, --drm or --session"))),
+        Some(other) => Err(io::Error::other(format!("unknown argument {other}; use msg, outputs, keyring-import, --nested, --drm or --session"))),
     };
-    if let Some(prev) = prev_binary().filter(|_| !matches!(args.get(1).map(String::as_str), Some("msg" | "outputs"))) {
+    if let Some(prev) = prev_binary().filter(|_| !matches!(args.get(1).map(String::as_str), Some("msg" | "outputs" | "keyring-import"))) {
         let _ = std::fs::remove_file(prev);
     }
     if let Err(e) = result {

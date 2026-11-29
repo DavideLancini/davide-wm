@@ -85,6 +85,7 @@ dependencies = [
  "libc",
  "pipewire",
  "render",
+ "ring",
  "state",
  "sys",
  "term",

@@ -1,6 +1,7 @@
 //! Password agents on the system bus: polkit's authentication agent (no
 //! other runs in this session) and NetworkManager's secret agent (replacing
-//! nm-applet's). Both ask through the compositor's password prompt.
+//! nm-applet's). Both ask through the compositor's password prompt, which
+//! also asks for the keyring's password (`secrets.rs`).
 //!
 //! polkit checks the password itself: the agent hands user, cookie and
 //! password to the socket-activated `polkit-agent-helper-1`
@@ -25,6 +26,15 @@ const TRIES: u32 = 3;
 pub enum Request {
     Polkit { call: Message, cookie: String, user: String, message: String, failures: u32 },
     Secret { call: Message, ssid: String, setting: String },
+    /// The keyring's password; `create` when there is no store yet.
+    Keyring { create: bool, failures: u32 },
+}
+
+/// A password to check on the worker.
+pub enum Job {
+    /// User, cookie, password.
+    Polkit(String, String, String),
+    Keyring(String),
 }
 
 impl Request {
@@ -36,6 +46,8 @@ impl Request {
                 ("Autenticazione richiesta".into(), format!("{message}{who}"))
             }
             Request::Secret { ssid, .. } => ("Wi-Fi".into(), format!("Password per la rete {ssid}")),
+            Request::Keyring { create: true, .. } => ("Portachiavi".into(), "Password di login, per creare il portachiavi".into()),
+            Request::Keyring { create: false, .. } => ("Portachiavi".into(), "Password per sbloccare il portachiavi".into()),
         }
     }
 }
@@ -46,6 +58,8 @@ pub enum Action {
     Prompt,
     /// The front request went away: close its prompt.
     Close,
+    /// The keyring's password was refused or not given.
+    KeyringRefused,
 }
 
 pub struct Agents {
@@ -132,6 +146,13 @@ impl Agents {
         actions
     }
 
+    /// Queues the keyring's password prompt.
+    pub fn ask_keyring(&mut self, create: bool) -> Vec<Action> {
+        let mut actions = Vec::new();
+        self.enqueue(Request::Keyring { create, failures: 0 }, &mut actions);
+        actions
+    }
+
     fn enqueue(&mut self, r: Request, actions: &mut Vec<Action>) {
         self.queue.push_back(r);
         if self.queue.len() == 1 {
@@ -204,7 +225,7 @@ impl Agents {
             gone
         };
         for r in gone {
-            self.refuse(r);
+            actions.extend(self.refuse(r));
         }
         if front {
             actions.push(Action::Close);
@@ -214,19 +235,21 @@ impl Agents {
         }
     }
 
-    fn refuse(&mut self, r: Request) {
+    fn refuse(&mut self, r: Request) -> Option<Action> {
         let reply = match r {
             Request::Polkit { call, .. } => call.error_reply("org.freedesktop.PolicyKit1.Error.Cancelled", "cancelled by the user"),
             Request::Secret { call, .. } => call.error_reply("org.freedesktop.NetworkManager.SecretAgent.UserCanceled", "cancelled by the user"),
+            Request::Keyring { .. } => return Some(Action::KeyringRefused),
         };
         self.send(reply);
+        None
     }
 
     /// The user dismissed the prompt.
     pub fn dismissed(&mut self) -> Vec<Action> {
         let mut actions = Vec::new();
         if let Some(r) = self.queue.pop_front() {
-            self.refuse(r);
+            actions.extend(self.refuse(r));
             actions.push(Action::Close);
             if !self.queue.is_empty() {
                 actions.push(Action::Prompt);
@@ -235,9 +258,9 @@ impl Agents {
         actions
     }
 
-    /// The user typed a password. A Wi-Fi secret is answered at once; a
-    /// polkit one returns (user, cookie) for `polkit_check` on the worker.
-    pub fn answered(&mut self, password: String) -> (Vec<Action>, Option<(String, String, String)>) {
+    /// The user typed a password. A Wi-Fi secret is answered at once;
+    /// polkit's and the keyring's are checked on the worker.
+    pub fn answered(&mut self, password: String) -> (Vec<Action>, Option<Job>) {
         let mut actions = Vec::new();
         match self.queue.front() {
             Some(Request::Secret { .. }) => {
@@ -254,28 +277,30 @@ impl Agents {
                 (actions, None)
             }
             Some(Request::Polkit { user, cookie, .. }) => {
-                let job = (user.clone(), cookie.clone(), password);
+                let job = Job::Polkit(user.clone(), cookie.clone(), password);
                 (actions, Some(job))
             }
+            Some(Request::Keyring { .. }) => (actions, Some(Job::Keyring(password))),
             None => (actions, None),
         }
     }
 
-    /// The helper's verdict on the front polkit request: true closes it,
+    /// The verdict on the front polkit or keyring request: true closes it,
     /// false lets the user try again (up to `TRIES`).
-    pub fn polkit_result(&mut self, ok: bool) -> (Vec<Action>, bool) {
+    pub fn checked(&mut self, ok: bool) -> (Vec<Action>, bool) {
         let mut actions = Vec::new();
-        let Some(Request::Polkit { failures, .. }) = self.queue.front_mut() else { return (actions, true) };
+        let Some(Request::Polkit { failures, .. } | Request::Keyring { failures, .. }) = self.queue.front_mut() else { return (actions, true) };
         if ok {
-            let Some(Request::Polkit { call, .. }) = self.queue.pop_front() else { unreachable!() };
-            self.send(call.reply(Vec::new()));
+            if let Some(Request::Polkit { call, .. }) = self.queue.pop_front() {
+                self.send(call.reply(Vec::new()));
+            }
         } else {
             *failures += 1;
             if *failures < TRIES {
                 return (actions, false);
             }
             let r = self.queue.pop_front().unwrap();
-            self.refuse(r);
+            actions.extend(self.refuse(r));
         }
         actions.push(Action::Close);
         if !self.queue.is_empty() {

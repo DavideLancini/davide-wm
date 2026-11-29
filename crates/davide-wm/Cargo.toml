@@ -22,6 +22,8 @@ jpeg.workspace = true
 # Parses fonts in place (mapped files); fontdue would expand every glyph up front.
 ab_glyph = "0.2"
 term.workspace = true
+# AES-GCM and PBKDF2 for the keyring; already built for ureq's rustls.
+ring = "0.17"
 
 [build-dependencies]
 config.workspace = true
