@@ -1066,8 +1066,9 @@ impl App {
             }
             portal::Action::StopCast(id) => self.casts.stop(id),
             portal::Action::Screenshot { request, interactive } => self.shot_request = Some((request, interactive)),
-            portal::Action::Notify { app, summary, body, urgent } => {
-                self.notifier.local(&app, &summary, &body, urgent);
+            portal::Action::Open(line) => self.spawn(&line),
+            portal::Action::Notify { summary, body, urgent } => {
+                self.notifier.local("", &summary, &body, urgent);
                 self.sync_notices();
             }
         }
@@ -1951,7 +1952,7 @@ fn new_app(backend: Backend, state: State, socket: Socket, ipc: ipc::Ipc, main_m
         xwayland: None,
         casts: cast::Casts::default(),
         pipewire_watched: false,
-        portal: portal::Portal::start(),
+        portal: portal::Portal::off(),
         shot_request: None,
         shots: Vec::new(),
         osd_timer: event_loop::timer_fd().expect("timerfd"),
@@ -2302,6 +2303,9 @@ fn finish(mut app: App, renderer: Renderer, exe: PathBuf) -> io::Result<Ctx> {
     if app.secrets.as_mut().is_some_and(|s| s.ask_at_start()) {
         app.secrets_actions(vec![secrets::Action::Ask]);
     }
+    if app.portal.bus_fd().is_none() {
+        app.portal = portal::Portal::start();
+    }
     if let Some(fd) = app.portal.bus_fd() {
         ep.add(fd, TOKEN_PORTAL)?;
     }
@@ -2367,7 +2371,7 @@ fn fresh(nested: bool, session: bool) -> io::Result<Ctx> {
 
 /// Bumped when the blob layout changes incompatibly; an older blob is then
 /// handed back to the previous binary.
-const BLOB_FORMAT: u32 = 14;
+const BLOB_FORMAT: u32 = 15;
 
 /// Per instance: a nested test instance must not replace the copy kept by
 /// the session on the TTY. The pid survives the execs of an upgrade.
@@ -2423,6 +2427,8 @@ fn encode(ctx: Ctx) -> state::Enc {
     app.state.save(&mut e, &mut renderer);
     app.secrets.save(&mut e);
     std::mem::forget(app.secrets);
+    app.portal.save(&mut e);
+    std::mem::forget(app.portal);
     // Their fds now belong to the blob.
     std::mem::forget(app.state);
     std::mem::forget(app.socket);
@@ -2462,9 +2468,12 @@ fn decode(blob: &[u8]) -> io::Result<Ctx> {
     state.dmabuf_device = renderer.device();
     // Version 14 brought the keyring along.
     let secrets: Option<secrets::Secrets> = if format >= 14 { Persist::load(&mut d).map_err(err)? } else { None };
+    // Version 15 the portal's bus.
+    let portal = if format >= 15 { Persist::load(&mut d).map_err(err)? } else { portal::Portal::off() };
     let mut app = new_app(backend, state, socket, ipc, main_mod, session, display::Display::new(inhibitor)?, notifier);
     app.xwayland = xwayland;
     app.secrets = secrets;
+    app.portal = portal;
     // An older state may have brought the history in the old layout.
     app.clipboard_dirty = format < BLOB_FORMAT;
     app.outputs_changed();

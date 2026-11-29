@@ -434,7 +434,7 @@ impl Reader<'_> {
     }
 }
 
-fn encode(msg: &Message, serial: u32) -> Vec<u8> {
+fn encode(msg: &Message, serial: u32, fds: u32) -> Vec<u8> {
     let body_sig: String = msg.body.iter().map(Value::signature).collect();
     let mut body = Writer { buf: Vec::new() };
     for v in &msg.body {
@@ -462,6 +462,9 @@ fn encode(msg: &Message, serial: u32) -> Vec<u8> {
     }
     if !body_sig.is_empty() {
         field(8, Value::Sig(body_sig));
+    }
+    if fds > 0 {
+        field(9, Value::U32(fds));
     }
     let mut w = Writer { buf: vec![b'l', msg.kind, msg.flags, 1] };
     w.u32(body.buf.len() as u32);
@@ -566,7 +569,14 @@ impl Bus {
     /// Queues a message; returns its serial.
     pub fn send(&mut self, msg: &Message) -> u32 {
         self.serial += 1;
-        self.conn.send_raw(&encode(msg, self.serial), Vec::new());
+        self.conn.send_raw(&encode(msg, self.serial, 0), Vec::new());
+        self.serial
+    }
+
+    /// Queues a message carrying `fds` (the body refers to them by index).
+    pub fn send_with_fds(&mut self, msg: &Message, fds: Vec<OwnedFd>) -> u32 {
+        self.serial += 1;
+        self.conn.send_raw(&encode(msg, self.serial, fds.len() as u32), fds);
         self.serial
     }
 
@@ -687,7 +697,7 @@ mod tests {
             Value::Array("{sv}".into(), vec![Value::DictEntry(Box::new(Value::Str("k".into())), Box::new(Value::Variant(Box::new(Value::Bool(true)))))]),
         ]);
         m.serial = 0;
-        let bytes = encode(&m, 42);
+        let bytes = encode(&m, 42, 0);
         assert_eq!(message_len(&bytes), Some(bytes.len()));
         let (d, _) = decode(&bytes).unwrap();
         assert_eq!(d.serial, 42);

@@ -1,24 +1,37 @@
-//! The xdg-desktop-portal backend (`org.freedesktop.impl.portal.desktop.davidewm`):
-//! ScreenCast, Screenshot, Settings, Inhibit and Notification.
-//! xdg-desktop-portal forwards the apps' requests here; a cast source is
-//! chosen in the launcher box and streamed by `cast.rs`, settings are fixed
-//! (dark theme), inhibitors keep the screen on, notifications go to the
-//! compositor's own list. The file chooser is davide-apps'.
+//! The desktop portal (`org.freedesktop.portal.Desktop`), in place of
+//! xdg-desktop-portal and its document portal and permission store:
+//! ScreenCast, Screenshot, Settings, Inhibit, Notification, OpenURI and
+//! FileChooser, the last forwarded to davide-apps' backend. A cast source
+//! is chosen in the launcher box and streamed by `cast.rs`, settings are
+//! fixed (dark theme), inhibitors keep the screen on, notifications go to
+//! the compositor's own list, URIs and files open with `xdg-open`.
+//!
+//! No sandboxed apps run here, so there are no document ids or stored
+//! permissions: files are handed over by path, a restore token is the
+//! chosen source itself.
 
 use std::collections::HashMap;
-use std::os::fd::RawFd;
+use std::os::fd::{OwnedFd, RawFd};
 
 use dbus::{Bus, Message, Value};
 
-const NAME: &str = "org.freedesktop.impl.portal.desktop.davidewm";
-const SCREENCAST: &str = "org.freedesktop.impl.portal.ScreenCast";
-const SCREENSHOT: &str = "org.freedesktop.impl.portal.Screenshot";
-const SETTINGS: &str = "org.freedesktop.impl.portal.Settings";
-const INHIBIT: &str = "org.freedesktop.impl.portal.Inhibit";
-const NOTIFICATION: &str = "org.freedesktop.impl.portal.Notification";
-const SESSION: &str = "org.freedesktop.impl.portal.Session";
-const REQUEST: &str = "org.freedesktop.impl.portal.Request";
+const NAME: &str = "org.freedesktop.portal.Desktop";
+const PATH: &str = "/org/freedesktop/portal/desktop";
+const SCREENCAST: &str = "org.freedesktop.portal.ScreenCast";
+const SCREENSHOT: &str = "org.freedesktop.portal.Screenshot";
+const SETTINGS: &str = "org.freedesktop.portal.Settings";
+const INHIBIT: &str = "org.freedesktop.portal.Inhibit";
+const NOTIFICATION: &str = "org.freedesktop.portal.Notification";
+const OPENURI: &str = "org.freedesktop.portal.OpenURI";
+const FILECHOOSER: &str = "org.freedesktop.portal.FileChooser";
+const SESSION: &str = "org.freedesktop.portal.Session";
+const REQUEST: &str = "org.freedesktop.portal.Request";
+const REGISTRY: &str = "org.freedesktop.host.portal.Registry";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
+/// davide-apps' file chooser backend.
+const CHOOSER: &str = "org.freedesktop.impl.portal.desktop.davideapps";
+const CHOOSER_IFACE: &str = "org.freedesktop.impl.portal.FileChooser";
+const CHOOSER_REQUEST: &str = "org.freedesktop.impl.portal.Request";
 
 /// Source types: monitor and window.
 pub const MONITOR: u32 = 1;
@@ -32,25 +45,32 @@ const CANCELLED: u32 = 1;
 const FAILED: u32 = 2;
 
 struct Session {
+    sender: String,
     types: u32,
     cast: Option<u32>,
-    app_id: String,
     /// The app asked to remember the choice (persist_mode 1 or 2).
     persist: u32,
-    /// A choice to reuse: from the app's restore token.
+    /// A choice to reuse: the app's restore token.
     restore: Option<String>,
 }
 
-/// How long a choice is reused for the same app without asking again:
+/// How long a choice is reused for the same client without asking again:
 /// Chromium opens a second session right after its own picker.
 const REUSE_SECS: u64 = 20;
-/// Vendor tag of our restore data.
-const VENDOR: &str = "davide-wm";
 
-enum Pending {
+enum Kind {
     /// ScreenCast.Start: waits for a pick, then for the stream's node.
-    Start { call: Message, handle: String, session: String, cast: Option<u32>, source_type: u32, choice: String },
-    Shot { call: Message, handle: String },
+    Start { session: String, cast: Option<u32>, source_type: u32, choice: String },
+    Shot,
+    /// Forwarded to the file chooser: the serial of our call.
+    Chooser(u32),
+}
+
+/// A request answered later with a `Response` signal.
+struct Pending {
+    handle: String,
+    sender: String,
+    kind: Kind,
 }
 
 /// What the compositor has to do for the portal.
@@ -61,8 +81,9 @@ pub enum Action {
     CancelPick { request: u32 },
     StopCast(u32),
     Screenshot { request: u32, interactive: bool },
-    /// A notification from a sandboxed app.
-    Notify { app: String, summary: String, body: String, urgent: bool },
+    Notify { summary: String, body: String, urgent: bool },
+    /// A shell line that opens a URI or a file.
+    Open(String),
 }
 
 /// Inhibit flag: keep the session from going idle.
@@ -98,7 +119,7 @@ fn wanted(ns: &str, patterns: &[String]) -> bool {
 }
 
 pub struct Portal {
-    /// The last choice: app, choice, when.
+    /// The last choice: client, choice, when.
     last: Option<(String, String, std::time::Instant)>,
     bus: Option<Bus>,
     sessions: HashMap<String, Session>,
@@ -109,67 +130,101 @@ pub struct Portal {
 }
 
 fn dict(entries: Vec<(&str, Value)>) -> Value {
-    Value::Array("{sv}".into(), entries.into_iter().map(|(k, v)| Value::DictEntry(Box::new(Value::Str(k.into())), Box::new(Value::Variant(Box::new(v))))).collect())
+    Value::dict(entries)
 }
 
 fn option<'a>(opts: Option<&'a Value>, key: &str) -> Option<&'a Value> {
-    let Some(Value::Array(_, entries)) = opts else { return None };
-    entries.iter().find_map(|e| match e {
-        Value::DictEntry(k, v) if k.as_str() == Some(key) => match &**v {
-            Value::Variant(inner) => Some(&**inner),
-            v => Some(v),
-        },
-        _ => None,
-    })
+    opts?.get(key)
 }
 
 fn path(v: Option<&Value>) -> String {
-    match v {
-        Some(Value::Path(p) | Value::Str(p)) => p.clone(),
-        _ => String::new(),
+    v.and_then(Value::as_str).unwrap_or("").to_string()
+}
+
+/// A unique bus name as it appears in request and session paths.
+fn escape(sender: &str) -> String {
+    sender.trim_start_matches(':').replace('.', "_")
+}
+
+/// A token for an object path: what the app chose if usable.
+fn token(opts: Option<&Value>, key: &str, fallback: u32) -> String {
+    match option(opts, key).and_then(Value::as_str) {
+        Some(t) if !t.is_empty() && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') => t.to_string(),
+        _ => format!("davidewm{fallback}"),
     }
+}
+
+/// The path behind a file descriptor the app handed over.
+fn fd_path(fd: OwnedFd) -> Option<std::path::PathBuf> {
+    use std::os::fd::AsRawFd;
+    std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd())).ok()
+}
+
+fn pipewire_socket() -> std::io::Result<OwnedFd> {
+    let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap_or_default();
+    let name = std::env::var("PIPEWIRE_REMOTE").unwrap_or_else(|_| "pipewire-0".into());
+    let path = if name.starts_with('/') { name } else { format!("{runtime}/{name}") };
+    Ok(OwnedFd::from(std::os::unix::net::UnixStream::connect(path)?))
 }
 
 const INTROSPECTION: &str = r#"<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
 <node>
- <interface name="org.freedesktop.impl.portal.ScreenCast">
-  <method name="CreateSession"><arg type="o" direction="in"/><arg type="o" direction="in"/><arg type="s" direction="in"/><arg type="a{sv}" direction="in"/><arg type="u" direction="out"/><arg type="a{sv}" direction="out"/></method>
-  <method name="SelectSources"><arg type="o" direction="in"/><arg type="o" direction="in"/><arg type="s" direction="in"/><arg type="a{sv}" direction="in"/><arg type="u" direction="out"/><arg type="a{sv}" direction="out"/></method>
-  <method name="Start"><arg type="o" direction="in"/><arg type="o" direction="in"/><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="a{sv}" direction="in"/><arg type="u" direction="out"/><arg type="a{sv}" direction="out"/></method>
+ <interface name="org.freedesktop.portal.ScreenCast">
+  <method name="CreateSession"><arg type="a{sv}" direction="in"/><arg type="o" direction="out"/></method>
+  <method name="SelectSources"><arg type="o" direction="in"/><arg type="a{sv}" direction="in"/><arg type="o" direction="out"/></method>
+  <method name="Start"><arg type="o" direction="in"/><arg type="s" direction="in"/><arg type="a{sv}" direction="in"/><arg type="o" direction="out"/></method>
+  <method name="OpenPipeWireRemote"><arg type="o" direction="in"/><arg type="a{sv}" direction="in"/><arg type="h" direction="out"/></method>
   <property name="AvailableSourceTypes" type="u" access="read"/>
   <property name="AvailableCursorModes" type="u" access="read"/>
   <property name="version" type="u" access="read"/>
  </interface>
- <interface name="org.freedesktop.impl.portal.Screenshot">
-  <method name="Screenshot"><arg type="o" direction="in"/><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="a{sv}" direction="in"/><arg type="u" direction="out"/><arg type="a{sv}" direction="out"/></method>
-  <method name="PickColor"><arg type="o" direction="in"/><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="a{sv}" direction="in"/><arg type="u" direction="out"/><arg type="a{sv}" direction="out"/></method>
+ <interface name="org.freedesktop.portal.Screenshot">
+  <method name="Screenshot"><arg type="s" direction="in"/><arg type="a{sv}" direction="in"/><arg type="o" direction="out"/></method>
+  <method name="PickColor"><arg type="s" direction="in"/><arg type="a{sv}" direction="in"/><arg type="o" direction="out"/></method>
   <property name="version" type="u" access="read"/>
  </interface>
- <interface name="org.freedesktop.impl.portal.Settings">
+ <interface name="org.freedesktop.portal.Settings">
   <method name="ReadAll"><arg type="as" direction="in"/><arg type="a{sa{sv}}" direction="out"/></method>
   <method name="Read"><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="v" direction="out"/></method>
   <method name="ReadOne"><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="v" direction="out"/></method>
   <signal name="SettingChanged"><arg type="s"/><arg type="s"/><arg type="v"/></signal>
   <property name="version" type="u" access="read"/>
  </interface>
- <interface name="org.freedesktop.impl.portal.Inhibit">
-  <method name="Inhibit"><arg type="o" direction="in"/><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="u" direction="in"/><arg type="a{sv}" direction="in"/></method>
-  <method name="CreateMonitor"><arg type="o" direction="in"/><arg type="o" direction="in"/><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="u" direction="out"/></method>
+ <interface name="org.freedesktop.portal.Inhibit">
+  <method name="Inhibit"><arg type="s" direction="in"/><arg type="u" direction="in"/><arg type="a{sv}" direction="in"/><arg type="o" direction="out"/></method>
+  <method name="CreateMonitor"><arg type="s" direction="in"/><arg type="a{sv}" direction="in"/><arg type="o" direction="out"/></method>
   <method name="QueryEndResponse"><arg type="o" direction="in"/></method>
   <signal name="StateChanged"><arg type="o"/><arg type="a{sv}"/></signal>
   <property name="version" type="u" access="read"/>
  </interface>
- <interface name="org.freedesktop.impl.portal.Notification">
-  <method name="AddNotification"><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="a{sv}" direction="in"/></method>
-  <method name="RemoveNotification"><arg type="s" direction="in"/><arg type="s" direction="in"/></method>
-  <signal name="ActionInvoked"><arg type="s"/><arg type="s"/><arg type="s"/><arg type="av"/></signal>
+ <interface name="org.freedesktop.portal.Notification">
+  <method name="AddNotification"><arg type="s" direction="in"/><arg type="a{sv}" direction="in"/></method>
+  <method name="RemoveNotification"><arg type="s" direction="in"/></method>
+  <signal name="ActionInvoked"><arg type="s"/><arg type="s"/><arg type="av"/></signal>
   <property name="SupportedOptions" type="a{sv}" access="read"/>
+  <property name="version" type="u" access="read"/>
+ </interface>
+ <interface name="org.freedesktop.portal.OpenURI">
+  <method name="OpenURI"><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="a{sv}" direction="in"/><arg type="o" direction="out"/></method>
+  <method name="OpenFile"><arg type="s" direction="in"/><arg type="h" direction="in"/><arg type="a{sv}" direction="in"/><arg type="o" direction="out"/></method>
+  <method name="OpenDirectory"><arg type="s" direction="in"/><arg type="h" direction="in"/><arg type="a{sv}" direction="in"/><arg type="o" direction="out"/></method>
+  <method name="SchemeSupported"><arg type="s" direction="in"/><arg type="a{sv}" direction="in"/><arg type="b" direction="out"/></method>
+  <property name="version" type="u" access="read"/>
+ </interface>
+ <interface name="org.freedesktop.portal.FileChooser">
+  <method name="OpenFile"><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="a{sv}" direction="in"/><arg type="o" direction="out"/></method>
+  <method name="SaveFile"><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="a{sv}" direction="in"/><arg type="o" direction="out"/></method>
+  <method name="SaveFiles"><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="a{sv}" direction="in"/><arg type="o" direction="out"/></method>
+  <property name="version" type="u" access="read"/>
+ </interface>
+ <interface name="org.freedesktop.host.portal.Registry">
+  <method name="Register"><arg type="s" direction="in"/><arg type="a{sv}" direction="in"/></method>
   <property name="version" type="u" access="read"/>
  </interface>
 </node>"#;
 
 impl Portal {
-    /// Takes the backend name; without a session bus or the name, the
+    /// Takes the portal's name; without a session bus or the name, the
     /// portal stays off.
     pub fn start() -> Portal {
         let bus = match Bus::session() {
@@ -189,52 +244,92 @@ impl Portal {
                 None
             }
         };
-        Portal { last: None, bus, sessions: HashMap::new(), pending: HashMap::new(), next: 0, inhibits: HashMap::new() }
+        Portal { bus, ..Portal::off() }
+    }
+
+    pub fn off() -> Portal {
+        Portal { last: None, bus: None, sessions: HashMap::new(), pending: HashMap::new(), next: 0, inhibits: HashMap::new() }
     }
 
     pub fn bus_fd(&self) -> Option<RawFd> {
         self.bus.as_ref().map(|b| b.raw_fd())
     }
 
-    fn send(&mut self, m: Message) {
-        if let Some(bus) = &mut self.bus {
-            bus.send(&m);
-            let _ = bus.flush();
-        }
+    fn send(&mut self, m: Message) -> u32 {
+        let Some(bus) = &mut self.bus else { return 0 };
+        let serial = bus.send(&m);
+        let _ = bus.flush();
+        serial
     }
 
     fn properties(iface: &str) -> Vec<(&'static str, Value)> {
         match iface {
             SCREENCAST => vec![("AvailableSourceTypes", Value::U32(MONITOR | WINDOW)), ("AvailableCursorModes", Value::U32(EMBEDDED)), ("version", Value::U32(5))],
-            SCREENSHOT => vec![("version", Value::U32(2))],
-            SETTINGS => vec![("version", Value::U32(2))],
+            SCREENSHOT | SETTINGS => vec![("version", Value::U32(2))],
             INHIBIT => vec![("version", Value::U32(3))],
             NOTIFICATION => vec![("version", Value::U32(2)), ("SupportedOptions", dict(Vec::new()))],
+            OPENURI => vec![("version", Value::U32(5))],
+            FILECHOOSER => vec![("version", Value::U32(4))],
+            SESSION | REGISTRY => vec![("version", Value::U32(1))],
             _ => Vec::new(),
         }
     }
 
     pub fn dispatch(&mut self) -> Vec<Action> {
-        let Some(bus) = &mut self.bus else { return Vec::new() };
-        if let Err(e) = bus.read() {
-            log!("portal: {e}");
-            self.bus = None;
-            return Vec::new();
-        }
-        let mut calls = Vec::new();
-        while let Some(m) = self.bus.as_mut().unwrap().pop() {
-            calls.push(m);
-        }
         let mut actions = Vec::new();
-        for m in calls {
-            self.call(m, &mut actions);
+        loop {
+            let Some(bus) = &mut self.bus else { return actions };
+            if let Err(e) = bus.read() {
+                log!("portal: {e}");
+                self.bus = None;
+                return actions;
+            }
+            let mut msgs = Vec::new();
+            while let Some(m) = self.bus.as_mut().unwrap().pop() {
+                msgs.push(m);
+            }
+            if msgs.is_empty() {
+                return actions;
+            }
+            for m in msgs {
+                self.message(m, &mut actions);
+            }
         }
-        actions
     }
 
-    fn call(&mut self, m: Message, actions: &mut Vec<Action>) {
+    /// Answers a call with a new request handle; the `Response` follows.
+    fn begin(&mut self, m: &Message, opts: Option<&Value>) -> (String, String) {
+        self.next += 1;
+        let sender = m.sender.clone().unwrap_or_default();
+        let handle = format!("{PATH}/request/{}/{}", escape(&sender), token(opts, "handle_token", self.next));
+        self.send(m.reply(vec![Value::Path(handle.clone())]));
+        (handle, sender)
+    }
+
+    fn respond(&mut self, sender: &str, handle: &str, response: u32, results: Vec<(&str, Value)>) {
+        let mut s = Message::signal(handle, REQUEST, "Response", vec![Value::U32(response), dict(results)]);
+        s.destination = Some(sender.to_string());
+        self.send(s);
+    }
+
+    /// Queues a request answered later; returns its id.
+    fn hold(&mut self, handle: String, sender: String, kind: Kind) -> u32 {
+        self.next += 1;
+        self.pending.insert(self.next, Pending { handle, sender, kind });
+        self.next
+    }
+
+    fn message(&mut self, mut m: Message, actions: &mut Vec<Action>) {
+        if m.kind == dbus::METHOD_RETURN || m.kind == dbus::ERROR {
+            self.chooser_answered(m);
+            return;
+        }
+        if m.kind != dbus::METHOD_CALL {
+            return;
+        }
         let empty = || dict(Vec::new());
-        let b = &m.body;
+        let b = m.body.clone();
+        let b = &b;
         if m.is_call(PROPERTIES, "Get") {
             let (iface, prop) = (b.first().and_then(Value::as_str).unwrap_or(""), b.get(1).and_then(Value::as_str).unwrap_or(""));
             let reply = match Portal::properties(iface).into_iter().find(|(k, _)| *k == prop) {
@@ -248,42 +343,55 @@ impl Portal {
         } else if m.is_call("org.freedesktop.DBus.Introspectable", "Introspect") {
             self.send(m.reply(vec![Value::Str(INTROSPECTION.into())]));
         } else if m.is_call(SCREENCAST, "CreateSession") {
-            let app_id = b.get(2).and_then(Value::as_str).unwrap_or("").to_string();
-            self.sessions.insert(path(b.get(1)), Session { types: MONITOR, cast: None, app_id, persist: 0, restore: None });
-            self.send(m.reply(vec![Value::U32(SUCCESS), empty()]));
+            let (handle, sender) = self.begin(&m, b.first());
+            let session = format!("{PATH}/session/{}/{}", escape(&sender), token(b.first(), "session_handle_token", self.next));
+            self.sessions.insert(session.clone(), Session { sender: sender.clone(), types: MONITOR, cast: None, persist: 0, restore: None });
+            self.respond(&sender, &handle, SUCCESS, vec![("session_handle", Value::Str(session))]);
         } else if m.is_call(SCREENCAST, "SelectSources") {
-            let types = option(b.get(3), "types").and_then(Value::as_u32).filter(|t| t & (MONITOR | WINDOW) != 0).unwrap_or(MONITOR);
-            let persist = option(b.get(3), "persist_mode").and_then(Value::as_u32).unwrap_or(0);
-            // (vendor, version, data): only ours is understood.
-            let restore = match option(b.get(3), "restore_data") {
-                Some(Value::Struct(f)) if f.first().and_then(Value::as_str) == Some(VENDOR) => f.get(2).and_then(|v| v.as_str()).map(str::to_string),
-                _ => None,
+            let opts = b.get(1);
+            let types = option(opts, "types").and_then(Value::as_u32).filter(|t| t & (MONITOR | WINDOW) != 0).unwrap_or(MONITOR);
+            let persist = option(opts, "persist_mode").and_then(Value::as_u32).unwrap_or(0);
+            let restore = option(opts, "restore_token").and_then(Value::as_str).map(str::to_string);
+            let (handle, sender) = self.begin(&m, opts);
+            let response = match self.sessions.get_mut(&path(b.first())) {
+                Some(s) => {
+                    (s.types, s.persist, s.restore) = (types, persist, restore);
+                    SUCCESS
+                }
+                None => FAILED,
             };
-            if let Some(s) = self.sessions.get_mut(&path(b.get(1))) {
-                (s.types, s.persist, s.restore) = (types, persist, restore);
-            }
-            self.send(m.reply(vec![Value::U32(SUCCESS), empty()]));
+            self.respond(&sender, &handle, response, Vec::new());
         } else if m.is_call(SCREENCAST, "Start") {
-            let session = path(b.get(1));
-            let Some((types, app_id, restore)) = self.sessions.get(&session).map(|s| (s.types, s.app_id.clone(), s.restore.clone())) else {
-                self.send(m.reply(vec![Value::U32(FAILED), empty()]));
+            let session = path(b.first());
+            let (handle, sender) = self.begin(&m, b.get(2));
+            let Some((types, restore)) = self.sessions.get(&session).map(|s| (s.types, s.restore.clone())) else {
+                self.respond(&sender, &handle, FAILED, Vec::new());
                 return;
             };
-            let recent = self.last.as_ref().filter(|(app, _, at)| *app == app_id && at.elapsed().as_secs() < REUSE_SECS).map(|(_, c, _)| c.clone());
-            self.next += 1;
-            let request = self.next;
-            let handle = path(b.first());
-            self.pending.insert(request, Pending::Start { call: m, handle, session, cast: None, source_type: MONITOR, choice: String::new() });
+            let recent = self.last.as_ref().filter(|(who, _, at)| *who == sender && at.elapsed().as_secs() < REUSE_SECS).map(|(_, c, _)| c.clone());
+            let request = self.hold(handle, sender, Kind::Start { session, cast: None, source_type: MONITOR, choice: String::new() });
             actions.push(Action::PickSource { request, types, reuse: restore.or(recent) });
+        } else if m.is_call(SCREENCAST, "OpenPipeWireRemote") {
+            match pipewire_socket() {
+                Ok(fd) => {
+                    let reply = m.reply(vec![Value::Fd(0)]);
+                    if let Some(bus) = &mut self.bus {
+                        bus.send_with_fds(&reply, vec![fd]);
+                        let _ = bus.flush();
+                    }
+                }
+                Err(e) => {
+                    self.send(m.error_reply("org.freedesktop.portal.Error.Failed", &format!("PipeWire: {e}")));
+                }
+            }
         } else if m.is_call(SCREENSHOT, "Screenshot") {
-            let interactive = option(b.get(3), "interactive").and_then(Value::as_bool).unwrap_or(false);
-            self.next += 1;
-            let request = self.next;
-            let handle = path(b.first());
-            self.pending.insert(request, Pending::Shot { call: m, handle });
+            let interactive = option(b.get(1), "interactive").and_then(Value::as_bool).unwrap_or(false);
+            let (handle, sender) = self.begin(&m, b.get(1));
+            let request = self.hold(handle, sender, Kind::Shot);
             actions.push(Action::Screenshot { request, interactive });
         } else if m.is_call(SCREENSHOT, "PickColor") {
-            self.send(m.reply(vec![Value::U32(FAILED), empty()]));
+            let (handle, sender) = self.begin(&m, b.get(1));
+            self.respond(&sender, &handle, FAILED, Vec::new());
         } else if m.is_call(SESSION, "Close") {
             let p = m.path.clone().unwrap_or_default();
             if let Some(cast) = self.sessions.remove(&p).and_then(|s| s.cast) {
@@ -304,40 +412,108 @@ impl Portal {
         } else if m.is_call(SETTINGS, "Read") || m.is_call(SETTINGS, "ReadOne") {
             let (ns, key) = (b.first().and_then(Value::as_str).unwrap_or(""), b.get(1).and_then(Value::as_str).unwrap_or(""));
             let found = settings().into_iter().find(|(n, _)| *n == ns).and_then(|(_, keys)| keys.into_iter().find(|(k, _)| *k == key)).map(|(_, v)| v);
-            let reply = match found {
-                Some(v) => m.reply(vec![Value::Variant(Box::new(v))]),
-                None => m.error_reply("org.freedesktop.portal.Error.NotFound", "no such setting"),
+            // The old Read wraps the value in one more variant.
+            let reply = match (found, m.member.as_deref() == Some("Read")) {
+                (Some(v), true) => m.reply(vec![Value::Variant(Box::new(Value::Variant(Box::new(v))))]),
+                (Some(v), false) => m.reply(vec![Value::Variant(Box::new(v))]),
+                (None, _) => m.error_reply("org.freedesktop.portal.Error.NotFound", "no such setting"),
             };
             self.send(reply);
         } else if m.is_call(INHIBIT, "Inhibit") {
-            let flags = b.get(3).and_then(Value::as_u32).unwrap_or(0);
-            self.inhibits.insert(path(b.first()), flags);
-            self.send(m.reply(Vec::new()));
+            let flags = b.get(1).and_then(Value::as_u32).unwrap_or(0);
+            let (handle, _) = self.begin(&m, b.get(2));
+            self.inhibits.insert(handle, flags);
         } else if m.is_call(INHIBIT, "CreateMonitor") {
-            self.send(m.reply(vec![Value::U32(SUCCESS)]));
-        } else if m.is_call(INHIBIT, "QueryEndResponse") {
+            let (handle, sender) = self.begin(&m, b.get(1));
+            let session = format!("{PATH}/session/{}/{}", escape(&sender), token(b.get(1), "session_handle_token", self.next));
+            self.respond(&sender, &handle, SUCCESS, vec![("session_handle", Value::Str(session.clone()))]);
+            let mut s = Message::signal(PATH, INHIBIT, "StateChanged", vec![Value::Path(session), dict(vec![("screensaver-active", Value::Bool(false)), ("session-state", Value::U32(1))])]);
+            s.destination = Some(sender);
+            self.send(s);
+        } else if m.is_call(INHIBIT, "QueryEndResponse") || m.is_call(NOTIFICATION, "RemoveNotification") || m.is_call(REGISTRY, "Register") {
             self.send(m.reply(Vec::new()));
         } else if m.is_call(NOTIFICATION, "AddNotification") {
-            let app = b.first().and_then(Value::as_str).unwrap_or("").to_string();
-            let n = b.get(2);
+            let n = b.get(1);
             let text = |k: &str| option(n, k).and_then(Value::as_str).unwrap_or("").to_string();
             let urgent = matches!(text("priority").as_str(), "urgent");
-            actions.push(Action::Notify { app, summary: text("title"), body: text("body"), urgent });
+            actions.push(Action::Notify { summary: text("title"), body: text("body"), urgent });
             self.send(m.reply(Vec::new()));
-        } else if m.is_call(NOTIFICATION, "RemoveNotification") {
-            self.send(m.reply(Vec::new()));
+        } else if m.is_call(OPENURI, "OpenURI") {
+            let uri = b.get(1).and_then(Value::as_str).unwrap_or("").to_string();
+            let (handle, sender) = self.begin(&m, b.get(2));
+            let response = if uri.contains(':') {
+                actions.push(Action::Open(format!("xdg-open {}", crate::terminal::shell_quote(&uri))));
+                SUCCESS
+            } else {
+                FAILED
+            };
+            self.respond(&sender, &handle, response, Vec::new());
+        } else if m.is_call(OPENURI, "OpenFile") || m.is_call(OPENURI, "OpenDirectory") {
+            let directory = m.member.as_deref() == Some("OpenDirectory");
+            let target = m.take_fd(1).and_then(fd_path).map(|p| match directory && !p.is_dir() {
+                true => p.parent().map(|d| d.to_path_buf()).unwrap_or(p),
+                false => p,
+            });
+            let (handle, sender) = self.begin(&m, b.get(2));
+            let response = match target {
+                Some(p) => {
+                    actions.push(Action::Open(format!("xdg-open {}", crate::terminal::shell_quote(&p.to_string_lossy()))));
+                    SUCCESS
+                }
+                None => FAILED,
+            };
+            self.respond(&sender, &handle, response, Vec::new());
+        } else if m.is_call(OPENURI, "SchemeSupported") {
+            self.send(m.reply(vec![Value::Bool(true)]));
+        } else if m.is_call(FILECHOOSER, "OpenFile") || m.is_call(FILECHOOSER, "SaveFile") || m.is_call(FILECHOOSER, "SaveFiles") {
+            let member = m.member.clone().unwrap_or_default();
+            let opts = b.get(2).cloned().unwrap_or_else(empty);
+            let (handle, sender) = self.begin(&m, Some(&opts));
+            let call = Message::call(
+                CHOOSER,
+                PATH,
+                CHOOSER_IFACE,
+                &member,
+                vec![Value::Path(handle.clone()), Value::Str(String::new()), Value::Str(path(b.first())), Value::Str(path(b.get(1))), opts],
+            );
+            let serial = self.send(call);
+            self.hold(handle, sender, Kind::Chooser(serial));
         } else if m.is_call(REQUEST, "Close") {
             let p = m.path.clone().unwrap_or_default();
             self.inhibits.remove(&p);
-            let found = self.pending.iter().find(|(_, v)| matches!(v, Pending::Start { handle, .. } | Pending::Shot { handle, .. } if *handle == p)).map(|(k, _)| *k);
+            let found = self.pending.iter().find(|(_, v)| v.handle == p).map(|(k, _)| *k);
             if let Some(request) = found {
-                actions.push(Action::CancelPick { request });
-                self.finish(request, CANCELLED, Vec::new());
+                match self.pending.get(&request).map(|p| &p.kind) {
+                    Some(Kind::Chooser(_)) => {
+                        self.send(Message::call(CHOOSER, &p, CHOOSER_REQUEST, "Close", Vec::new()));
+                    }
+                    _ => {
+                        self.pending.remove(&request);
+                        actions.push(Action::CancelPick { request });
+                    }
+                }
             }
             self.send(m.reply(Vec::new()));
-        } else if m.kind == 1 && !m.no_reply() {
+        } else if !m.no_reply() {
             self.send(m.error_reply("org.freedesktop.DBus.Error.UnknownMethod", "unknown method"));
         }
+    }
+
+    /// The file chooser's answer to a forwarded request.
+    fn chooser_answered(&mut self, m: Message) {
+        let Some(serial) = m.reply_serial else { return };
+        let Some(request) = self.pending.iter().find(|(_, p)| matches!(p.kind, Kind::Chooser(s) if s == serial)).map(|(k, _)| *k) else { return };
+        let p = self.pending.remove(&request).unwrap();
+        let (response, results) = match (m.kind, m.body.first().and_then(Value::as_u32), m.body.get(1)) {
+            (dbus::METHOD_RETURN, Some(r), Some(Value::Array(_, entries))) => (r, entries.clone()),
+            _ => {
+                log!("portal: file chooser: {}", m.body.first().and_then(Value::as_str).unwrap_or("no answer"));
+                (FAILED, Vec::new())
+            }
+        };
+        let mut s = Message::signal(&p.handle, REQUEST, "Response", vec![Value::U32(response), Value::Array("{sv}".into(), results)]);
+        s.destination = Some(p.sender);
+        self.send(s);
     }
 
     /// An app asked the session not to go idle.
@@ -348,16 +524,13 @@ impl Portal {
     /// Answers a pending request.
     fn finish(&mut self, request: u32, response: u32, results: Vec<(&str, Value)>) {
         let Some(p) = self.pending.remove(&request) else { return };
-        let call = match p {
-            Pending::Start { call, .. } | Pending::Shot { call, .. } => call,
-        };
-        self.send(call.reply(vec![Value::U32(response), dict(results)]));
+        self.respond(&p.sender, &p.handle, response, results);
     }
 
     /// The user chose a source and its cast started; the answer waits for
     /// the stream's node.
     pub fn picked(&mut self, request: u32, cast_id: u32, window: bool, encoded: String) {
-        if let Some(Pending::Start { cast, source_type, session, choice, .. }) = self.pending.get_mut(&request) {
+        if let Some(Pending { kind: Kind::Start { cast, source_type, session, choice }, .. }) = self.pending.get_mut(&request) {
             *cast = Some(cast_id);
             *source_type = if window { WINDOW } else { MONITOR };
             *choice = encoded;
@@ -372,10 +545,13 @@ impl Portal {
         self.finish(request, if failed { FAILED } else { CANCELLED }, Vec::new());
     }
 
+    fn casting(&self, cast_id: u32) -> Option<u32> {
+        self.pending.iter().find(|(_, p)| matches!(p.kind, Kind::Start { cast: Some(c), .. } if c == cast_id)).map(|(k, _)| *k)
+    }
+
     pub fn cast_ready(&mut self, cast_id: u32, node: u32, size: (i32, i32)) {
-        let found = self.pending.iter().find(|(_, p)| matches!(p, Pending::Start { cast: Some(c), .. } if *c == cast_id)).map(|(k, _)| *k);
-        let Some(request) = found else { return };
-        let Some(Pending::Start { source_type, choice, session, .. }) = self.pending.get(&request) else { return };
+        let Some(request) = self.casting(cast_id) else { return };
+        let Some(Pending { kind: Kind::Start { source_type, choice, session, .. }, .. }) = self.pending.get(&request) else { return };
         let (choice, session) = (choice.clone(), session.clone());
         let props = dict(vec![
             ("position", Value::Struct(vec![Value::I32(0), Value::I32(0)])),
@@ -385,30 +561,31 @@ impl Portal {
         let streams = Value::Array("(ua{sv})".into(), vec![Value::Struct(vec![Value::U32(node), props])]);
         let mut results = vec![("streams", streams)];
         if let Some(s) = self.sessions.get(&session) {
-            self.last = Some((s.app_id.clone(), choice.clone(), std::time::Instant::now()));
+            self.last = Some((s.sender.clone(), choice.clone(), std::time::Instant::now()));
             if s.persist > 0 {
-                let data = Value::Struct(vec![Value::Str(VENDOR.into()), Value::U32(1), Value::Variant(Box::new(Value::Str(choice)))]);
                 results.push(("persist_mode", Value::U32(s.persist)));
-                results.push(("restore_data", data));
+                results.push(("restore_token", Value::Str(choice)));
             }
         }
-        let Some(p) = self.pending.remove(&request) else { return };
-        if let Pending::Start { call, .. } = p {
-            self.send(call.reply(vec![Value::U32(SUCCESS), dict(results)]));
-        }
+        self.finish(request, SUCCESS, results);
     }
 
     /// The cast stopped on our side (window closed, stream error).
     pub fn cast_ended(&mut self, cast_id: u32) {
-        let pending = self.pending.iter().find(|(_, p)| matches!(p, Pending::Start { cast: Some(c), .. } if *c == cast_id)).map(|(k, _)| *k);
-        if let Some(request) = pending {
+        if let Some(request) = self.casting(cast_id) {
             self.finish(request, FAILED, Vec::new());
         }
-        let sessions: Vec<String> = self.sessions.iter().filter(|(_, s)| s.cast == Some(cast_id)).map(|(k, _)| k.clone()).collect();
-        for p in sessions {
+        let sessions: Vec<(String, String)> = self.sessions.iter().filter(|(_, s)| s.cast == Some(cast_id)).map(|(k, s)| (k.clone(), s.sender.clone())).collect();
+        for (p, sender) in sessions {
             self.sessions.remove(&p);
-            self.send(Message::signal(&p, SESSION, "Closed", Vec::new()));
+            self.session_closed(&p, sender);
         }
+    }
+
+    fn session_closed(&mut self, session: &str, sender: String) {
+        let mut s = Message::signal(session, SESSION, "Closed", vec![dict(Vec::new())]);
+        s.destination = Some(sender);
+        self.send(s);
     }
 
     pub fn screenshot_done(&mut self, request: u32, file: Option<&str>) {
@@ -418,13 +595,130 @@ impl Portal {
         }
     }
 
-    /// Before a live upgrade: streams do not survive it.
+    /// Before a live upgrade: streams and pickers do not survive it.
     pub fn close_all(&mut self) {
-        for request in self.pending.keys().copied().collect::<Vec<_>>() {
+        let ours: Vec<u32> = self.pending.iter().filter(|(_, p)| !matches!(p.kind, Kind::Chooser(_))).map(|(k, _)| *k).collect();
+        for request in ours {
             self.finish(request, FAILED, Vec::new());
         }
-        for p in self.sessions.drain().map(|(k, _)| k).collect::<Vec<_>>() {
-            self.send(Message::signal(&p, SESSION, "Closed", Vec::new()));
+        for (p, s) in self.sessions.drain().collect::<Vec<_>>() {
+            self.session_closed(&p, s.sender);
         }
+    }
+}
+
+/// The bus keeps the name through a live upgrade, with the inhibitors and
+/// the file chooser requests still waiting for davide-apps.
+impl state::Persist for Portal {
+    fn save(&self, e: &mut state::Enc) {
+        self.bus.save(e);
+        self.inhibits.save(e);
+        let choosers: Vec<(String, String, u32)> = self
+            .pending
+            .values()
+            .filter_map(|p| match p.kind {
+                Kind::Chooser(serial) => Some((p.handle.clone(), p.sender.clone(), serial)),
+                _ => None,
+            })
+            .collect();
+        choosers.save(e);
+    }
+    fn load(d: &mut state::Dec) -> state::Result<Self> {
+        let bus = state::Persist::load(d)?;
+        let inhibits = state::Persist::load(d)?;
+        let choosers: Vec<(String, String, u32)> = state::Persist::load(d)?;
+        let mut p = Portal { bus, inhibits, ..Portal::off() };
+        for (handle, sender, serial) in choosers {
+            p.hold(handle, sender, Kind::Chooser(serial));
+        }
+        Ok(p)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+    use std::time::Duration;
+
+    fn call(bus: &mut Bus, iface: &str, member: &str, body: Vec<Value>) -> Message {
+        bus.call(Message::call(NAME, PATH, iface, member, body), Duration::from_secs(3)).unwrap()
+    }
+
+    /// Waits for the `Response` of `handle`.
+    fn response(bus: &mut Bus, handle: &str) -> (u32, Value) {
+        for _ in 0..300 {
+            bus.read().unwrap();
+            while let Some(m) = bus.pop() {
+                if m.is_signal(REQUEST, "Response") && m.path.as_deref() == Some(handle) {
+                    return (m.body[0].as_u32().unwrap(), m.body[1].clone());
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("no response on {handle}");
+    }
+
+    /// The public API on a private bus, with a stand-in file chooser.
+    #[test]
+    #[ignore]
+    fn frontend() {
+        let dir = std::env::temp_dir().join(format!("dwm-portal-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let addr = format!("unix:path={}/bus", dir.display());
+        let mut daemon = Command::new("dbus-daemon").args(["--session", "--nofork", &format!("--address={addr}")]).spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        std::env::set_var("DBUS_SESSION_BUS_ADDRESS", &addr);
+        let mut portal = Portal::start();
+        assert!(portal.bus.is_some());
+        let server = std::thread::spawn(move || {
+            let mut actions = 0;
+            for _ in 0..400 {
+                actions += portal.dispatch().len();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            actions
+        });
+        let mut chooser = Bus::session().unwrap();
+        assert!(chooser.request_name(CHOOSER, 4).unwrap());
+        let chooser = std::thread::spawn(move || loop {
+            chooser.read().unwrap();
+            while let Some(m) = chooser.pop() {
+                if m.is_call(CHOOSER_IFACE, "OpenFile") {
+                    assert!(m.body[0].as_str().unwrap().starts_with(&format!("{PATH}/request/")));
+                    let uris = Value::Array("s".into(), vec![Value::Str("file:///tmp/x".into())]);
+                    chooser.send(&m.reply(vec![Value::U32(0), Value::dict(vec![("uris", uris)])]));
+                    chooser.flush().unwrap();
+                    return;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        });
+        let mut app = Bus::session().unwrap();
+        app.add_match(&format!("type='signal',interface='{REQUEST}',member='Response'")).unwrap();
+        let r = call(&mut app, SETTINGS, "ReadOne", vec![Value::Str("org.freedesktop.appearance".into()), Value::Str("color-scheme".into())]);
+        assert_eq!(r.body[0].as_u32(), Some(1));
+        let r = call(&mut app, PROPERTIES, "Get", vec![Value::Str(SCREENCAST.into()), Value::Str("version".into())]);
+        assert_eq!(r.body[0].as_u32(), Some(5));
+        let opts = Value::dict(vec![("handle_token", Value::Str("t1".into())), ("session_handle_token", Value::Str("s1".into()))]);
+        let handle = call(&mut app, SCREENCAST, "CreateSession", vec![opts]).body[0].as_str().unwrap().to_string();
+        assert!(handle.ends_with("/t1"));
+        let (code, results) = response(&mut app, &handle);
+        assert_eq!(code, 0);
+        assert!(results.get("session_handle").and_then(Value::as_str).unwrap().ends_with("/s1"));
+        let handle = call(&mut app, FILECHOOSER, "OpenFile", vec![Value::Str(String::new()), Value::Str("Apri".into()), Value::dict(Vec::new())]).body[0].as_str().unwrap().to_string();
+        let (code, results) = response(&mut app, &handle);
+        assert_eq!(code, 0);
+        assert_eq!(results.get("uris").map(|u| matches!(u, Value::Array(_, v) if v.len() == 1)), Some(true));
+        chooser.join().unwrap();
+        if std::path::Path::new(&format!("{}/pipewire-0", std::env::var("XDG_RUNTIME_DIR").unwrap_or_default())).exists() {
+            let r = call(&mut app, SCREENCAST, "OpenPipeWireRemote", vec![Value::Path(format!("{PATH}/session/x/s1")), Value::dict(Vec::new())]);
+            assert!(r.fds.first().is_some_and(Option::is_some));
+        }
+        let handle = call(&mut app, INHIBIT, "Inhibit", vec![Value::Str(String::new()), Value::U32(8), Value::dict(Vec::new())]).body[0].as_str().unwrap().to_string();
+        app.call(Message::call(NAME, &handle, REQUEST, "Close", Vec::new()), Duration::from_secs(3)).unwrap();
+        assert_eq!(server.join().unwrap(), 0);
+        daemon.kill().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
