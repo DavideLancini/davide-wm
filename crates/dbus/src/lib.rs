@@ -636,6 +636,12 @@ impl Bus {
         self.queue.pop_front()
     }
 
+    /// Messages already read and waiting for `pop`: the socket may be
+    /// drained (a `call` read them), so polling it would not tell.
+    pub fn pending(&self) -> bool {
+        !self.queue.is_empty()
+    }
+
     /// Asks for a well-known name; true when we are its primary owner.
     /// `flags`: 1 allow replacement, 2 replace existing, 4 do not queue.
     pub fn request_name(&mut self, name: &str, flags: u32) -> Result<bool, Error> {
