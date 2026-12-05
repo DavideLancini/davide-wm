@@ -233,10 +233,20 @@ pub fn dispatch(s: &mut State) -> io::Result<()> {
     flush(s)
 }
 
-/// Whether an X client has a window: ours (the check and selection
-/// windows) do not count.
-pub fn has_clients(s: &State) -> bool {
-    s.xwm.as_ref().is_some_and(|x| x.windows.keys().any(|w| w & !x.conn.setup.id_mask != x.conn.setup.id_base))
+/// Whether an X client is around: one with a window, or one connected
+/// without any (Chromium keeps such a connection, and Xlib exits the
+/// process when it breaks). We and the server itself do not count.
+pub fn has_clients(s: &mut State) -> io::Result<bool> {
+    let Some(x) = s.xwm.as_mut() else { return Ok(false) };
+    let (base, mask) = (x.conn.setup.id_base, x.conn.setup.id_mask);
+    if x.windows.keys().any(|w| w & !mask != base) {
+        return Ok(true);
+    }
+    let Some((xres, _)) = x.conn.query_extension("X-Resource")? else { return Ok(false) };
+    // XResQueryClients: (resource base, mask) per client.
+    let Some(r) = x.conn.extension_call(xres, 1, &[])? else { return Ok(false) };
+    let word = |i: usize| r.get(i..i + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
+    Ok((0..word(8) as usize).map(|i| word(32 + 8 * i)).any(|b| b != 0 && b != base))
 }
 
 pub fn flush(s: &mut State) -> io::Result<()> {

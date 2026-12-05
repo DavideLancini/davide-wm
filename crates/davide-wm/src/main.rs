@@ -2079,16 +2079,25 @@ impl App {
         xwm::stop(&mut self.state);
     }
 
-    /// Stops Xwayland after two checks in a row without X windows; the
+    /// Stops Xwayland after two checks in a row without X clients; the
     /// next client starts it again.
-    fn xwayland_idle_check(&mut self) {
-        let busy = xwm::has_clients(&self.state);
+    fn xwayland_idle_check(&mut self, ep: &Epoll) {
+        let busy = match xwm::has_clients(&mut self.state) {
+            Ok(busy) => busy,
+            Err(e) => {
+                log!("X connection lost: {e}");
+                self.xwm_stop(ep);
+                true
+            }
+        };
+        // Events read while waiting for the replies.
+        self.xwm_dispatch(ep);
         let ready = self.state.xwm.is_some();
         let Some(p) = self.xwayland.as_mut().and_then(|x| x.process.as_mut()) else { return };
         if busy || !ready {
             p.idle = false;
         } else if p.idle {
-            log!("no X windows left: stopping Xwayland");
+            log!("no X clients left: stopping Xwayland");
             p.stop();
         } else {
             p.idle = true;
@@ -2688,7 +2697,7 @@ fn run_loop(ctx: &mut Ctx) -> io::Result<()> {
                 TOKEN_BATTERY => {
                     event_loop::read_timer(&app.battery_timer);
                     app.battery_tick();
-                    app.xwayland_idle_check();
+                    app.xwayland_idle_check(ep);
                     // Freed memory inside the heap goes back to the system.
                     unsafe { libc::malloc_trim(0) };
                 }
