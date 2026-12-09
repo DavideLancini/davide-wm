@@ -24,6 +24,8 @@ const INHIBIT: &str = "org.freedesktop.portal.Inhibit";
 const NOTIFICATION: &str = "org.freedesktop.portal.Notification";
 const OPENURI: &str = "org.freedesktop.portal.OpenURI";
 const FILECHOOSER: &str = "org.freedesktop.portal.FileChooser";
+/// Asked by Chromium at startup; there is no power-saver mode to report.
+const POWERPROFILE: &str = "org.freedesktop.portal.PowerProfileMonitor";
 const SESSION: &str = "org.freedesktop.portal.Session";
 const REQUEST: &str = "org.freedesktop.portal.Request";
 const REGISTRY: &str = "org.freedesktop.host.portal.Registry";
@@ -217,6 +219,10 @@ const INTROSPECTION: &str = r#"<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS 
   <method name="SaveFiles"><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="a{sv}" direction="in"/><arg type="o" direction="out"/></method>
   <property name="version" type="u" access="read"/>
  </interface>
+ <interface name="org.freedesktop.portal.PowerProfileMonitor">
+  <property name="power-saver-enabled" type="b" access="read"/>
+  <property name="version" type="u" access="read"/>
+ </interface>
  <interface name="org.freedesktop.host.portal.Registry">
   <method name="Register"><arg type="s" direction="in"/><arg type="a{sv}" direction="in"/></method>
   <property name="version" type="u" access="read"/>
@@ -271,6 +277,7 @@ impl Portal {
             OPENURI => vec![("version", Value::U32(5))],
             FILECHOOSER => vec![("version", Value::U32(4))],
             SESSION | REGISTRY => vec![("version", Value::U32(1))],
+            POWERPROFILE => vec![("power-saver-enabled", Value::Bool(false)), ("version", Value::U32(1))],
             _ => Vec::new(),
         }
     }
@@ -332,8 +339,10 @@ impl Portal {
         let b = &b;
         if m.is_call(PROPERTIES, "Get") {
             let (iface, prop) = (b.first().and_then(Value::as_str).unwrap_or(""), b.get(1).and_then(Value::as_str).unwrap_or(""));
-            let reply = match Portal::properties(iface).into_iter().find(|(k, _)| *k == prop) {
-                Some((_, v)) => m.reply(vec![Value::Variant(Box::new(v))]),
+            let props = Portal::properties(iface);
+            let reply = match props.iter().find(|(k, _)| *k == prop) {
+                Some((_, v)) => m.reply(vec![Value::Variant(Box::new(v.clone()))]),
+                None if props.is_empty() => m.error_reply("org.freedesktop.DBus.Error.UnknownInterface", iface),
                 None => m.error_reply("org.freedesktop.DBus.Error.UnknownProperty", prop),
             };
             self.send(reply);
