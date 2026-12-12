@@ -241,6 +241,11 @@ fn status_widgets(state: &mut State) -> Vec<(String, Target, u32)> {
         (icons::CAMERA.to_string(), Target::Widget(Widget::Screenshot), icons::color::SCREENSHOT),
         (icons::with(icons::TEMP, &state.every.get("temp", 3, super::temp::text)), Target::Widget(Widget::CpuFreq), icons::color::TEMP),
         (icons::with(icons::MEMORY, &state.every.get("memory", 5, super::memory::text)), Target::Widget(Widget::CpuFreq), icons::color::MEMORY),
+        {
+            let disk = state.every.get("disk", 60, super::disk::text);
+            let color = if super::disk::full(&disk) { icons::color::MUTED } else { icons::color::DISK };
+            (icons::with(icons::DISK, &disk), Target::Widget(Widget::CpuFreq), color)
+        },
         ({
             let State { every, cpu, .. } = state;
             every.get("cpu", 2, || cpu_text(cpu))

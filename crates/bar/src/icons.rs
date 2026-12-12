@@ -1,12 +1,11 @@
 //! Widget icons, from the Nerd Font private use area.
 //!
 //! The embedded font is a condensed monospace whose cell is narrower than a
-//! Nerd Font's, so the icons are **scaled down and grafted in** by
-//! `tools/merge-icons.py`: they keep their shapes but occupy exactly one
-//! character, like everything else on the bar.
+//! Nerd Font's, so the icons are **scaled down and grafted in**: they keep
+//! their shapes but occupy exactly one character, like everything else on the
+//! bar. `tools/graft-icons.py` adds a new one to `assets/topbar-font.ttf`.
 //!
-//! Every codepoint here must be listed in `tools/merge-icons.py`, which builds
-//! the font embedded in the binary — a glyph that is not grafted renders as a
+//! Every codepoint here must be in that font — a glyph that is not grafted renders as a
 //! blank box. `font_has_every_icon` guards that, and `icons_are_single_width`
 //! guards the alignment.
 
@@ -14,6 +13,8 @@
 pub const CPU: char = '\u{f4bc}';
 /// Memory usage.
 pub const MEMORY: char = '\u{efc5}';
+/// Space used on the disk.
+pub const DISK: char = '\u{f0a0}';
 /// Temperature.
 pub const TEMP: char = '\u{f2c9}';
 /// CPU frequency.
@@ -63,7 +64,7 @@ pub const TIMER: char = '\u{f017}';
 /// the drawn area and to check the font subset covers them.
 pub const ALL: &[char] = &[
     CPU, MEMORY, TEMP, FREQ, WIFI, BLUETOOTH, HEADPHONES, BATTERY, POWER, BRIGHTNESS, CLOCK, BELL,
-    CLOUD, CLIPBOARD, BLANK, MOON, LID, VOLUME, MIC, TIMER, CAMERA, MUSIC,
+    CLOUD, CLIPBOARD, BLANK, MOON, LID, VOLUME, MIC, TIMER, CAMERA, MUSIC, DISK,
 ];
 
 /// Per-widget text colours, derived from the background each widget had in the
@@ -73,6 +74,7 @@ pub const ALL: &[char] = &[
 pub mod color {
     pub const TEMP: u32 = 0x9F_75_E6;
     pub const MEMORY: u32 = 0xE6_9E_74;
+    pub const DISK: u32 = 0xB8_C4_8A;
     /// Neutral CPU colour, used when the power level is unknown; otherwise the
     /// widget takes its colour from `CPU_LEVEL`.
     pub const CPU: u32 = 0xDE_9A_E6;
@@ -178,7 +180,7 @@ mod tests {
 
     /// Icons must sit on the same vertical band as the text. Nerd Font glyphs
     /// are drawn low — several dip below the baseline — so grafted as-is they
-    /// hang under the letters beside them; `tools/merge-icons.py` lifts them.
+    /// hang under the letters beside them; `tools/graft-icons.py` centres them.
     #[test]
     fn icons_are_vertically_centred() {
         let font = crate::draw::load_font().expect("embedded font");
@@ -202,7 +204,7 @@ mod tests {
             let mid = (lo + hi) as f32 / 2.0;
             assert!(
                 (mid - text_mid).abs() <= 2.0,
-                "U+{:04X} centred at {mid}, text at {text_mid}: rerun tools/build-font.sh",
+                "U+{:04X} centred at {mid}, text at {text_mid}: graft it with tools/graft-icons.py",
                 icon as u32
             );
         }
@@ -259,7 +261,7 @@ mod tests {
         for &icon in ALL {
             assert!(
                 font.has_glyph(icon),
-                "U+{:04X} missing from the font subset: rerun tools/build-font.sh",
+                "U+{:04X} missing from the font subset: graft it with tools/graft-icons.py",
                 icon as u32
             );
         }

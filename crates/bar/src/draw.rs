@@ -8,7 +8,7 @@ use fontdue::{Font, FontSettings};
 use crate::settings;
 
 /// The bar's font, compiled into the binary: a subset of FiraCode Nerd Font
-/// holding only the glyphs the bar draws (see `tools/build-font.sh`). Embedding
+/// holding only the glyphs the bar draws (icons added with `tools/graft-icons.py`). Embedding
 /// it removes the runtime dependency on a system font — previously a hard
 /// requirement that stopped the bar from starting — and keeps text and icons in
 /// one file at 16 KB.

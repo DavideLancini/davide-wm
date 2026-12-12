@@ -9,6 +9,7 @@ pub mod bt_battery;
 pub mod clock;
 pub mod cpu;
 pub mod cpu_freq;
+pub mod disk;
 pub mod helpers;
 pub mod layout;
 pub mod memory;
