@@ -1,0 +1,68 @@
+#!/home/davidelancini/.local/share/pipx/venvs/openai-whisper/bin/python
+"""Record from the microphone until Enter, transcribe with Whisper, copy to clipboard."""
+
+import argparse
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import warnings
+
+warnings.filterwarnings("ignore")
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="stt", description=__doc__)
+    parser.add_argument("-m", "--model", default=os.environ.get("STT_MODEL", "small"))
+    parser.add_argument("-l", "--language", default=os.environ.get("STT_LANG", "it"),
+                        help="language code, 'auto' to detect")
+    parser.add_argument("--no-copy", action="store_true", help="do not copy to clipboard")
+    args = parser.parse_args()
+
+    model = {}
+
+    def load():
+        import whisper
+        model["m"] = whisper.load_model(args.model, device="cpu")
+
+    loader = threading.Thread(target=load, daemon=True)
+    loader.start()
+
+    with tempfile.TemporaryDirectory(prefix="stt-") as tmp:
+        wav = os.path.join(tmp, "rec.wav")
+        rec = subprocess.Popen(
+            ["pw-record", "--rate", "16000", "--channels", "1", "--format", "s16", wav],
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            input("● Registrazione... premi Invio per fermare.")
+        except (KeyboardInterrupt, EOFError):
+            rec.send_signal(signal.SIGINT)
+            rec.wait()
+            print()
+            return 130
+        rec.send_signal(signal.SIGINT)
+        rec.wait()
+
+        print(f"… Trascrizione ({args.model})", file=sys.stderr)
+        loader.join()
+        lang = None if args.language == "auto" else args.language
+        result = model["m"].transcribe(wav, language=lang, fp16=False)
+
+    text = result["text"].strip()
+    if not text:
+        print("✗ Nessun parlato rilevato.", file=sys.stderr)
+        return 1
+
+    print(text)
+    if not args.no_copy and shutil.which("wl-copy"):
+        subprocess.run(["wl-copy", text])
+        print("✓ Copiato negli appunti.", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

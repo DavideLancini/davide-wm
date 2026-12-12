@@ -1,0 +1,5 @@
+# Reapply the fixed image profile when the external C920 reappears (the dock
+# reconnects it often). Only index 0 is the capture device; index 1 carries
+# metadata and has no controls. The laptop's built-in camera is deliberately
+# left alone — it must keep auto-adjusting in unpredictable lighting.
+ACTION=="add", SUBSYSTEM=="video4linux", ATTRS{idVendor}=="046d", ATTRS{idProduct}=="08e5", ATTR{index}=="0", RUN+="/home/davidelancini/7Scripts/webcam apply"

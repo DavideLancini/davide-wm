@@ -1,0 +1,9 @@
+[package]
+name = "transcribe"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+# HTTP+TLS per l'API Replicate (ADR-009).
+ureq.workspace = true
+serde_json.workspace = true

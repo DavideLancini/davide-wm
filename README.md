@@ -42,7 +42,7 @@
 
 | Field | Value |
 |---|---|
-| Doc version | 0.22 |
+| Doc version | 0.23 |
 | Last updated | 2026-12-12 |
 | Owner | Davide Lancini |
 | Project status | in daily use (switch-over in progress) |
@@ -249,6 +249,7 @@ Cargo workspace (ADR-015): one library crate per building block under `crates/`,
 | Apps: client | the apps' Wayland client, generic over the app (`Program`): connection, seat, clipboard, drag and drop, shm buffers, event loop with the worker, timer and bus (`Service`); CPU drawing, glyphs (`ab_glyph`), keyboard, the text field | `crates/apps/src/{client,bus,canvas,glyphs,keyboard,textedit,theme,worker}.rs` |
 | Apps: file manager and chooser | windows on folders, file operations, drag and drop, thumbnails, volumes; `davide-files` serves FileManager1, `davide-chooser` the portal's FileChooser; the back end (listing, operations, MIME and applications, thumbnails, udisks) in its own crate | `crates/apps/src/files/`, `crates/files/`, `crates/apps/src/bin/davide-{files,chooser}.rs` |
 | Apps: tg | the Telegram client: login, folders, chats, messages, pictures, notifications; the connection (`grammers` on a tokio thread) in its own crate | `crates/apps/src/tg/`, `crates/tg/`, `crates/apps/src/bin/davide-tg.rs` |
+| CLI tools | standalone commands moved from the dawn repo (ADR-057), one binary crate each, installed to `~/7Scripts` by `dist/install-tools.sh`; `md-core` is the only library | `cli/` |
 | Process exec | detached spawn (`setsid`, close fds), helpers with timeouts *(planned)* | `crates/exec/` |
 
 ### 5.2 Directory structure
@@ -257,6 +258,8 @@ davide-wm/
 ├── Cargo.toml              # workspace; release profile
 ├── README.md               # this file
 ├── protocols/              # vendored protocol XML (wayland, xdg-shell, xdg-decoration, linux-dmabuf)
+├── cli/                  # command-line tools moved from dawn, one crate per command (5.3, ADR-057)
+├── tools/                # measure.py; display-watch.sh, dockwatch.sh, toneprobe.sh (hardware diagnostics, from dawn)
 └── crates/
     ├── davide-wm/          # binary
     │   └── src/
@@ -288,7 +291,7 @@ davide-wm/
     ├── tg/                 # Telegram back end: lib (thread, commands, events), chat, session
     └── config/
 ```
-`run.sh` builds the release binary (`-p davide-wm` only) and live-upgrades every running instance; `dist/install-apps.sh` builds the apps (`-p apps`), copies `davide-files`, `davide-chooser` and `davide-tg` to `~/7Scripts`, installs their D-Bus activation files and desktop entries from `dist/apps/` and cleans only their build. `.cargo/config.toml` builds for this machine's CPU (`target-cpu=native`). `tools/measure.py [hyprland|davide-wm] [seconds]` measures memory (PSS/RSS) and CPU of either desktop stack. `dist/davide-wm-session.target` binds the session to `graphical-session.target` (install it in `~/.config/systemd/user/`). Planned additions: `assets/`, `tools/` and the crates marked *(planned)* in sec. 5.1.
+`run.sh` builds the release binary (`-p davide-wm` only) and live-upgrades every running instance; `dist/install-apps.sh` builds the apps (`-p apps`), copies `davide-files`, `davide-chooser` and `davide-tg` to `~/7Scripts`, installs their D-Bus activation files and desktop entries from `dist/apps/` and cleans only their build. `.cargo/config.toml` builds for this machine's CPU (`target-cpu=native`). `tools/measure.py [hyprland|davide-wm] [seconds]` measures memory (PSS/RSS) and CPU of either desktop stack. `dist/install-tools.sh [tool…]` builds the `cli/` crates one at a time (`nice cargo build --release -p <tool>`), copies them to `~/7Scripts` and cleans their build. `dist/davide-wm-session.target` binds the session to `graphical-session.target` (install it in `~/.config/systemd/user/`). Planned additions: `assets/`, `tools/` and the crates marked *(planned)* in sec. 5.1.
 
 ### 5.3 Level 2 — detail of the relevant building blocks
 *Expand only the blocks that are not obvious. (Repeat for each one.)*
@@ -297,7 +300,19 @@ davide-wm/
 
 **Launcher (`crates/launcher/`)** — `apps.rs`, `calc.rs` and `draw.rs` come from `~/0Projects/super` almost unchanged; the layer-shell client, singleton and idle watchdog are gone (the compositor always keeps Esc, the tap and a click outside as ways out). It runs on the main thread: scanning entries on open takes a few milliseconds. Spawned programs get every fd above stderr closed (`close_range`, super's ADR-8).
 
-**Outputs (`backend/outputs.rs`, `backend/kms.rs`, `display.rs`)** — Absorbs `~/0Projects/dawn/crates/` `monitor-manager` (hotplug rules, workspace placement, eDP-1 watchdog, idle blanking from input activity), `blk`/`blackout-core` (black screen per output; the MSI loses signal on DPMS, so it gets a black plane instead of DPMS off), `lid-action`, and `cast` (headless outputs). Idle blanking honours `idle-inhibit`.
+**CLI tools (`cli/`)** — The commands that lived in `~/0Projects/dawn` (a Rust rewrite of the old `~/7Scripts` shell and Python scripts), moved here on 2026-12-12 with their history summarised in ADR-057. Each crate builds one binary named like the crate; they share nothing with the compositor and run as plain processes.
+- `tts` — text to speech with Piper (CPU-only, ~100 MB engine in `~/7Scripts/tts-engine/`, looked up next to the binary). Saves to the current directory and plays (default), saves only (`-n`), or plays and deletes (`-d`, the default for `--clipboard`). Play-and-delete streams sentence by sentence from one Piper process (first audio after ~2 s on a 206-word text, no gaps); a render over 30 s stops with the "Messaggio troppo lungo." clip embedded from `assets/`; sentences are capped at 50 words because Piper dies of `std::bad_alloc` on very long ones. A second `tts` while one speaks stops it (pid file in `$XDG_RUNTIME_DIR`).
+- `cast` — Miracast/WFD source: Wi-Fi Direct group, RTSP handshake, RTP/MPEG-TS pump of a `wf-recorder` VAAPI encode, letterboxed to the sink's 16:9. Pure protocol logic in `src/wfd.rs` (tested). Its virtual-output mode creates a headless monitor through `hyprctl` and works only under Hyprland; mirroring under davide-wm needs a capture path of its own (sec. 11).
+- `csv` — CSV as an aligned table with `|` and a `-` header rule: delimiter guessed, RFC 4180 quoting, Latin-1 fallback, numeric columns right-aligned, `-c 1-4,6,9` picks columns, paged through `less -S` on a terminal.
+- `tod` — colours a markdown TODO by status prefix; `-n` pending only, `-s` counts per status.
+- `md2docx`, `md2pdf`, `md2pdf-beta` on `md-core` (comrak + docx-rs): `md2pdf` converts the generated `.docx` with LibreOffice, `md2pdf-beta` writes the PDF in pure Rust with `genpdf` and the DejaVu fonts embedded (`md-core/fonts/`).
+- `transcribe` (Whisper on Replicate; token from `REPLICATE_API_TOKEN`, `--token` or `~/.config/replicate/token`, never in the repo) and `plaud-get` (downloads a shared Plaud.ai recording): the only tools using `ureq`/`serde_json`.
+- `stt` — records the microphone until Enter, transcribes with Whisper, copies the text.
+- `tcla` — Claude Code inside a tmux session per directory, reused, with history resumed. `claude-statusline` — Claude Code's status line (`statusLine.command` in `~/.claude/settings.json`, by its extensionless path).
+- `webcam` — pins the external C920's image parameters; run by the udev rule `cli/webcam/udev/99-webcam-c920.rules` (installed in `/etc/udev/rules.d/`) on `add` of `046d:08e5`. `fan-speed` — average fan RPM from huawei-wmi debugfs.
+- `legacy/` directories keep the original script each Rust port replaced, as the parity reference.
+
+**Outputs (`backend/outputs.rs`, `backend/kms.rs`, `display.rs`)** — Absorbs, from the former dawn repository (ADR-057), `monitor-manager` (hotplug rules, workspace placement, eDP-1 watchdog, idle blanking from input activity), `blk`/`blackout-core` (black screen per output; the MSI loses signal on DPMS, so it gets a black plane instead of DPMS off), `lid-action`, and `cast` (headless outputs). Idle blanking honours `idle-inhibit`.
 
 **XWM (`server/xwm/`, `crates/x11/`, `xwayland.rs`)** — `crates/x11` speaks the X11 wire protocol on the WM socket: requests are queued and flushed at the end of each loop iteration, replies are waited for synchronously (2 s timeout, as wlroots does), events read meanwhile are queued. An X window becomes a window once it is mapped and its serial matches the one Xwayland set on a wl_surface; from then on it is keyed by that surface like an xdg toplevel, so tiling, focus, workspaces, rules and the bar need no X-specific code beyond `xwm::configure`, `focus`, `close` and the title/app id lookups. Selection transfers from X run one at a time; requests from X clients are read on the worker.
 
@@ -428,6 +443,7 @@ davide-wm/
 | 54 | Apps in this repository, one binary and process each | accepted | 2026-12-12 | One repository instead of two (no path dependencies across repos, one README); a process per app isolates them (a crash or a hang in tg, which stays connected and reads the network, no longer takes the file chooser along) for about 3–5 MiB more per app running. The client is generic over the app, so a binary links only its own app (tg's grammers and tokio stay out of the file manager). Bus names kept: the portal's FileChooser target and FileManager1. |
 | 55 | Telegram client "tg" on `grammers` (Rust MTProto) | accepted | 2026-11-19 | From davide-apps (its ADR-004): a light client instead of Telegram Desktop or its forks; `grammers` over TDLib to stay in Rust and avoid a large C++ library with its own database; its tokio runtime on a thread of its own, talking to the event loop over a channel and a wake-up pipe. |
 | 56 | tg media decoders as system libraries loaded with `dlopen` on first use | proposed | 2026-11-18 | From davide-apps (its ADR-005): voice (libopus), WebP stickers (libwebp), animated stickers (rlottie), video (ffmpeg) without writing decoders. |
+| 57 | dawn's command-line tools in `cli/`, one binary crate each | accepted | 2026-12-12 | One repository for everything on this desktop; the tools stay separate processes because they are run by hand, by udev and by Claude Code, not by the compositor. |
 
 <details>
 <summary>ADR-001: Write the compositor from scratch</summary>
@@ -436,6 +452,15 @@ davide-wm/
 - **Decision:** no compositor framework. Allowed: thin bindings and protocol code (`wayland-server`, `drm`, `gbm`, `input`, `xkbcommon`, EGL/GL loaders, `x11rb`, `pipewire`).
 - **Alternatives considered:** smithay (recommended by the assistant: ready DRM/libinput/renderers/protocols, used by niri and COSMIC); wlroots via FFI (mature C, unsafe-heavy bindings).
 - **Consequences:** many months of work before parity; every protocol, the DRM atomic path, dmabuf handling and the XWM are ours to write and debug. smithay and niri remain the reference for how things are done.
+</details>
+
+<details>
+<summary>ADR-057: dawn's command-line tools in cli/</summary>
+
+- **Context:** `~/0Projects/dawn` rewrote the `~/7Scripts` scripts in Rust, one crate per command. davide-wm absorbed its desktop glue (monitor-manager, blk, brightness, the lid tools, the Hyprland calls); what was left were standalone commands, kept in a second repository with its own README and build profile.
+- **Decision:** move them into this workspace under `cli/<command>/` (not `crates/`, whose `*` glob would take a `tools/` folder without a manifest as a member), with their shared dependencies in `[workspace.dependencies]`. They keep their names, behaviour and separate binaries; `dist/install-tools.sh` builds them one crate at a time and installs them to `~/7Scripts`. Not moved: `empty` (it placed windows through `hyprctl`) and dawn's `archive/` (the tools davide-wm absorbed). The dawn repository was deleted afterwards.
+- **Carried-over decisions from dawn:** command names never change (udev, Claude Code and muscle memory call them by path); no extension on installed commands; external crates only where foreign formats or HTTPS need them (`serde_json`, `ureq` with rustls, `comrak`/`docx-rs`/`genpdf`), everything else on `std` and `extern "C"`; binaries are replaced through a `.new` copy and `mv`, since a running binary cannot be overwritten ("Text file busy").
+- **Consequences:** the tools now build with this workspace's release profile (unwinding panics instead of dawn's `panic = "abort"`). `cast`'s virtual-output path still depends on Hyprland.
 </details>
 
 <details>
@@ -483,6 +508,7 @@ davide-wm/
 | libpipewire FFI | Unsafe code, one more C dependency; struct layouts and SPA ids copied from the 1.6 headers | Isolated in `crates/pipewire` (about 300 lines); checked with a test source read by GStreamer; reconsider a native implementation later. |
 | Ported code inherits topbar debt: hand-written JSON/text parsers, compiled-in Spotify credentials, hard-coded machine paths (`BAT0`, `amdgpu_bl1`, `~/7Scripts`), a second D-Bus client in `crates/bar/src/dbus.rs` | Fragility, secrets in the binary, duplicated code | The bar's D-Bus client lost its monitor and notification code in M5 but still serves UPower, BlueZ and MPRIS; port those widgets to `crates/dbus`; move secrets out of the binary. |
 | Some current behaviour depends on Hyprland specifics (socket2 consumers, `hyprctl` calls in helper scripts) | Regressions after switch-over | `dawn` inventoried in M4 (monitor-manager, blk, lid tools ported) and the bar helpers absorbed; `cast` still records with `wf-recorder` and makes its virtual output with `hyprctl`. |
+| `cast` (in `cli/`) captures with `wf-recorder` and makes its virtual output through `hyprctl` | Miracast to the TV works only from a Hyprland session | Feed the WFD pump from davide-wm's own capture (the PipeWire stream behind the ScreenCast portal) and create the headless output through the IPC socket; until then cast from Hyprland. |
 | Live upgrade restores a wrong or partial state | Clients misbehave or disconnect after an upgrade | Versioned blob, `persist_struct!` forces every field to be handled, automatic fallback to `davide-wm-prev-<pid>`. The DRM path worked on its first real use (2026-11-05). Still missing: round-trip tests on a headless backend. |
 | One huge project, always built together | Long builds, harder refactors | Cargo workspace (ADR-015), clear crate boundaries, live upgrade makes deploying cheap. |
 | Remaining simplifications | Visual glitches with some clients | X windows on hidden workspaces keep their X position (harmless: input follows wl_pointer), no INCR towards X clients. Subsurfaces are always desynchronised, popups have no grabs and resize only by shrinking, full redraw every frame (no damage tracking, cursor drawn by the GPU with the scene), buffer scale 1 only, drag and drop between Wayland clients only (not with X clients), floating windows cannot be moved or resized with the mouse, fullscreen requests before the first commit are ignored. |
@@ -586,7 +612,7 @@ davide-wm/
 | XWM | X11 window manager run by the compositor to manage windows created through Xwayland. |
 | Portal backend | Implementation of `org.freedesktop.impl.portal.*` that the xdg-desktop-portal frontend forwards requests to. |
 | blk | Black-screen feature from `dawn`: blanks outputs instead of locking. |
-| dawn | `~/0Projects/dawn`, the owner's collection of desktop helper crates (monitor-manager, blk, lid-action, cast, ...). |
+| dawn | The owner's former repository of desktop helper crates (monitor-manager, blk, lid-action, cast, ...); its standalone commands moved to `cli/` on 2026-12-12 (ADR-057). |
 | Tap-Super | Pressing and releasing Super with no other key in between; opens the launcher. |
 | Nested backend | Running davide-wm as a window inside another Wayland compositor for development. |
 

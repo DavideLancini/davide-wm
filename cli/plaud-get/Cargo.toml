@@ -1,0 +1,10 @@
+[package]
+name = "plaud-get"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+# Client HTTP+TLS per l'API Plaud.ai (vedi ADR-009).
+ureq.workspace = true
+# JSON: preserve_order per riprodurre l'ordine chiavi nel dump --raw.
+serde_json = { workspace = true, features = ["preserve_order"] }

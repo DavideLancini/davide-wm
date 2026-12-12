@@ -1,0 +1,16 @@
+[package]
+name = "md-core"
+version.workspace = true
+edition.workspace = true
+
+# Logica condivisa Markdown→docx per md2docx e md2pdf (ADR-010).
+# Ogni binario linka staticamente questa lib → eseguibili indipendenti.
+
+[dependencies]
+comrak.workspace = true
+docx-rs.workspace = true
+# Backend PDF puro-Rust (per md2pdf-beta), dietro feature per non pesare su md2docx.
+genpdf = { workspace = true, optional = true }
+
+[features]
+pdf = ["dep:genpdf"]

@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Put the caller inside Claude Code, running in a tmux session dedicated to
+# the current directory: one session per directory, reused when it already
+# exists, with Remote Control enabled and history resumed when there is any.
+set -euo pipefail
+
+name=$(basename "$PWD")
+
+# tmux treats dots and colons as target separators.
+session=${name//[.:]/-}
+
+# Claude stores per-directory history under a slug of the absolute path,
+# with every non-alphanumeric character replaced by a dash.
+slug=$(printf '%s' "$PWD" | sed 's/[^a-zA-Z0-9]/-/g')
+history_dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/$slug"
+
+claude_args=(-n "$name" --remote-control "$name")
+if compgen -G "$history_dir/*.jsonl" >/dev/null; then
+    claude_args=(--continue "${claude_args[@]}")
+fi
+
+# No tmux at all: the session is out of reach, so just run Claude here.
+if ! command -v tmux >/dev/null 2>&1; then
+    exec claude "${claude_args[@]}" "$@"
+fi
+
+# Reuse the directory's session if it exists, otherwise create it detached so
+# that attaching and switching are handled by a single code path below.
+if ! tmux has-session -t "=$session" 2>/dev/null; then
+    tmux new-session -d -s "$session" -c "$PWD" claude "${claude_args[@]}" "$@"
+else
+    # The session outlived its Claude process (or never ran one): restart
+    # Claude in place rather than dropping the caller into a bare shell.
+    pane=$(tmux list-panes -t "=$session" -F '#{pane_id} #{pane_current_command}' | head -1)
+    if [[ ${pane#* } != *claude* ]]; then
+        tmux respawn-pane -k -t "${pane%% *}" -c "$PWD" \
+            claude "${claude_args[@]}" "$@"
+    fi
+fi
+
+# Already inside tmux: move the current client instead of nesting sessions.
+if [[ -n ${TMUX:-} ]]; then
+    exec tmux switch-client -t "=$session"
+fi
+
+exec tmux attach-session -t "=$session"

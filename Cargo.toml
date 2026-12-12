@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/*"]
+members = ["crates/*", "cli/*"]
 
 [workspace.package]
 version = "0.1.0"
@@ -35,6 +35,12 @@ tg = { path = "crates/tg" }
 # Telegram's MTProto client; the sessions it ships (SQLite) are not used.
 grammers-client = "0.12"
 tokio = { version = "1", default-features = false, features = ["rt", "macros", "sync", "time"] }
+# The command-line tools (cli/, moved from the dawn repo).
+serde_json = "1"
+comrak = "0.52"
+docx-rs = "0.4"
+genpdf = "0.2"
+md-core = { path = "cli/md-core" }
 
 [profile.release]
 opt-level = 3

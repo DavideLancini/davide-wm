@@ -1,0 +1,9 @@
+[package]
+name = "md2pdf"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+# Stessa lib di md2docx: md2pdf genera il .docx in-process (NON chiama md2docx),
+# poi converte in PDF con LibreOffice. Binario indipendente e spostabile.
+md-core.workspace = true

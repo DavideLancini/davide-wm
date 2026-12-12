@@ -1,0 +1,8 @@
+[package]
+name = "md2pdf-beta"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+# Backend PDF puro-Rust: nessuna dipendenza esterna a runtime (font embeddati).
+md-core = { workspace = true, features = ["pdf"] }

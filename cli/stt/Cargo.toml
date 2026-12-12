@@ -1,0 +1,6 @@
+[package]
+name = "stt"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
