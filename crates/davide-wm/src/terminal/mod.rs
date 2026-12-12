@@ -1061,7 +1061,7 @@ impl state::Persist for Terms {
         let windows = Persist::load(d)?;
         let cwds: Vec<Option<String>> = Persist::load(d)?;
         let queued = cwds.into_iter().map(|cwd| Open { cwd, ..Default::default() }).collect();
-        // Format 12 had file manager windows on this client (now davide-apps):
+        // Format 12 had file manager windows on this client (now davide-files):
         // their surface, xdg_surface and toplevel go, the rest is skipped.
         let stale: Vec<(u32, u32, u32)> = if crate::server::persist::FORMAT.load(std::sync::atomic::Ordering::Relaxed) == 12 {
             type OldWindow = (((u32, u32, u32), ((i32, i32), (i32, i32)), String), ((bool, bool, bool, u8), (Vec<String>, Vec<String>), Option<String>));

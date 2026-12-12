@@ -27,6 +27,14 @@ wire = { path = "crates/wire" }
 wm = { path = "crates/wm" }
 x11 = { path = "crates/x11" }
 pipewire = { path = "crates/pipewire" }
+# The apps (crates/apps): file manager, file chooser, tg.
+# Parses fonts in place (mapped files), rasterising glyphs on first use.
+ab_glyph = "0.2"
+files = { path = "crates/files" }
+tg = { path = "crates/tg" }
+# Telegram's MTProto client; the sessions it ships (SQLite) are not used.
+grammers-client = "0.12"
+tokio = { version = "1", default-features = false, features = ["rt", "macros", "sync", "time"] }
 
 [profile.release]
 opt-level = 3

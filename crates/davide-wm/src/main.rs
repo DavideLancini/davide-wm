@@ -429,7 +429,7 @@ impl App {
             Action::Files => {
                 let cwd = self.state.focus.and_then(|f| self.state.terms.as_ref().filter(|t| t.is_ours(f)).and_then(|t| t.cwd_of(f.id)));
                 let dir = cwd.or_else(|| std::env::var("HOME").ok()).unwrap_or_else(|| "/".into());
-                self.spawn(&format!("davide-apps files {}", terminal::shell_quote(&dir)));
+                self.spawn(&format!("davide-files {}", terminal::shell_quote(&dir)));
             }
             Action::Exit => self.running = false,
         }

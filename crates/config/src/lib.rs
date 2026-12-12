@@ -102,7 +102,7 @@ pub enum Action {
     AudioOutputs,
     /// A window of the built-in terminal.
     Terminal,
-    /// A davide-apps file manager window on the focused terminal's folder.
+    /// A davide-files window on the focused terminal's folder.
     Files,
     Exit,
 }

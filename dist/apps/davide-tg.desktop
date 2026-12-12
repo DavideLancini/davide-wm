@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Telegram Beta
+GenericName=Telegram client
+Comment=tg, the Telegram client of the davide-wm session
+Exec=davide-tg
+Terminal=false
+Categories=Network;InstantMessaging;
+StartupWMClass=davide-tg

@@ -1,0 +1,705 @@
+//! tg's back end: the connection to Telegram, run by `grammers` on a tokio
+//! runtime in a thread of its own (ADR-004). The window sends it `Cmd`s and
+//! reads its `Event`s, woken by a byte on a pipe.
+//!
+//! Files, in `~/.local/share/davide-apps/tg`, readable by the owner only:
+//! `api` (the app's api_id and api_hash from my.telegram.org, a line each)
+//! and `session` (see `session.rs`). Downloads go to
+//! `~/.cache/davide-apps/tg`: `pictures` (what the messages show) and
+//! `files` (what was opened).
+
+mod chat;
+mod session;
+
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use grammers_client::message::InputMessage;
+use grammers_client::sender::{ConnectionParams, UpdatesConfiguration};
+use grammers_client::session::types::PeerRef;
+use grammers_client::session::Session;
+use grammers_client::update::Update;
+use grammers_client::{tl, Client, InvocationError, SenderPool, SignInError};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+
+pub use chat::{Anchor, Chat, ChatId, Folder, Kind, Msg, Span, Style};
+use session::FileSession;
+
+/// Wait before trying again to reach Telegram.
+const RETRY: Duration = Duration::from_secs(5);
+/// Chats listed, most recent first.
+const CHATS: usize = 200;
+/// Messages per page of a chat's history or of a search.
+const PAGE: usize = 50;
+
+/// What the window asks for.
+pub enum Cmd {
+    Api { id: i32, hash: String },
+    Phone(String),
+    Code(String),
+    Password(String),
+    /// Back from the code or password step to the phone number.
+    Restart,
+    LogOut,
+    /// The chat list again.
+    Chats,
+    /// The folders again.
+    Folders,
+    /// The last page of a chat's history.
+    Open(ChatId),
+    /// The page before message `before`.
+    Older { chat: ChatId, before: i32 },
+    /// The chat's messages are read.
+    Read(ChatId),
+    Send { chat: ChatId, text: String, reply_to: Option<i32> },
+    Edit { chat: ChatId, id: i32, text: String },
+    Delete { chat: ChatId, ids: Vec<i32> },
+    Forward { from: ChatId, ids: Vec<i32>, to: ChatId },
+    Search { chat: ChatId, query: String },
+    /// The picture a message shows.
+    Picture { chat: ChatId, id: i32 },
+    /// A message's photo or file, downloaded whole, to open.
+    Download { chat: ChatId, id: i32 },
+}
+
+/// A decoded picture: RGBA, row-major.
+#[derive(Debug, PartialEq)]
+pub struct Picture {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// What the window is told, each step replacing the one before.
+#[derive(Debug, PartialEq)]
+pub enum Event {
+    /// No api_id and api_hash saved yet.
+    NeedApi,
+    /// Reaching Telegram, or waiting to try again after `Error`.
+    Connecting,
+    NeedPhone,
+    NeedCode,
+    NeedPassword { hint: Option<String> },
+    /// Logged in, as this name.
+    Ready { name: String },
+    /// The last command failed; the step stays.
+    Error(String),
+    Chats(Vec<Chat>),
+    /// The account's chat folders, in their order.
+    Folders(Vec<Folder>),
+    /// A page of a chat's history, oldest first: the latest (`older` false)
+    /// or the one before what the window has.
+    History { chat: ChatId, messages: Vec<Msg>, older: bool },
+    /// A message, new or changed.
+    Message(Msg),
+    /// Messages gone: in `chat`, or (private chats and groups, whose ids
+    /// are the account's) in whichever chat has them.
+    Deleted { chat: Option<ChatId>, ids: Vec<i32> },
+    /// Read elsewhere: the chat's unread count now.
+    Unread { chat: ChatId, count: i32 },
+    /// Messages matching a search, newest first.
+    Found { chat: ChatId, query: String, messages: Vec<Msg> },
+    Picture { chat: ChatId, id: i32, picture: Picture },
+    /// A download is done, at this path.
+    Downloaded(PathBuf),
+}
+
+/// The running back end; dropping it ends the connection and the thread.
+pub struct Tg {
+    tx: UnboundedSender<Cmd>,
+    rx: std::sync::mpsc::Receiver<Event>,
+    wake: OwnedFd,
+}
+
+/// The data directory, `$XDG_DATA_HOME/davide-apps/tg`.
+pub fn dir() -> PathBuf {
+    let data = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    data.join("davide-apps/tg")
+}
+
+/// The download directory, `$XDG_CACHE_HOME/davide-apps/tg`.
+fn cache() -> PathBuf {
+    let cache = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    cache.join("davide-apps/tg")
+}
+
+#[derive(Clone)]
+struct Out {
+    tx: std::sync::mpsc::Sender<Event>,
+    wake: Arc<OwnedFd>,
+}
+
+impl Out {
+    fn send(&self, e: Event) {
+        let _ = self.tx.send(e);
+        unsafe { libc::write(self.wake.as_raw_fd(), b"x".as_ptr().cast(), 1) };
+    }
+}
+
+impl Tg {
+    pub fn start(dir: PathBuf) -> std::io::Result<Tg> {
+        let mut fds = [0; 2];
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let (wake, wake_tx) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+        let (tx, cmds) = unbounded_channel();
+        let (events, rx) = std::sync::mpsc::channel();
+        let out = Out { tx: events, wake: Arc::new(wake_tx) };
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        std::thread::Builder::new().name("tg".into()).spawn(move || rt.block_on(run(dir, cmds, out)))?;
+        Ok(Tg { tx, rx, wake })
+    }
+
+    pub fn fd(&self) -> RawFd {
+        self.wake.as_raw_fd()
+    }
+
+    pub fn send(&self, cmd: Cmd) {
+        let _ = self.tx.send(cmd);
+    }
+
+    /// Events arrived so far.
+    pub fn take(&self) -> Vec<Event> {
+        let mut buf = [0u8; 64];
+        while unsafe { libc::read(self.wake.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) } > 0 {}
+        self.rx.try_iter().collect()
+    }
+}
+
+fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
+    f.write_all(text.as_bytes())
+}
+
+/// Writes `data` at `path` through a temporary file, in a directory only
+/// the owner reads.
+fn save(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    if let Some(dir) = path.parent() {
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    }
+    let tmp = path.with_extension("part");
+    std::fs::write(&tmp, data)?;
+    std::fs::rename(&tmp, path)
+}
+
+/// A JPEG halved until it is no more than twice `PICTURE` across.
+fn decode(data: &[u8]) -> Option<Picture> {
+    let mut img = jpeg::decode(data).ok()?;
+    while img.width.max(img.height) >= 2 * chat::PICTURE as usize && img.width.min(img.height) >= 2 {
+        img = jpeg::halve(&img);
+    }
+    Some(Picture { width: img.width as u32, height: img.height as u32, rgba: img.pixels })
+}
+
+/// A file name of `name` that cannot leave its directory.
+fn plain_name(name: &str) -> String {
+    let n: String = name.chars().map(|c| if c == '/' || c == '\0' { '_' } else { c }).collect();
+    let n = n.trim_start_matches('.');
+    if n.is_empty() { "file".into() } else { n.to_string() }
+}
+
+fn read_api(dir: &Path) -> Option<(i32, String)> {
+    let text = std::fs::read_to_string(dir.join("api")).ok()?;
+    let mut lines = text.lines();
+    let id = lines.next()?.trim().parse().ok()?;
+    let hash = lines.next()?.trim().to_string();
+    Some((id, hash))
+}
+
+/// An error as the window shows it.
+fn describe(e: &InvocationError) -> String {
+    match e {
+        InvocationError::Rpc(r) => match (r.name.as_str(), r.value) {
+            ("FLOOD_WAIT", Some(s)) => format!("troppi tentativi: riprova tra {s} s"),
+            ("PHONE_NUMBER_INVALID", _) => "numero non valido (con il prefisso, es. +39…)".into(),
+            ("PHONE_NUMBER_BANNED", _) => "numero bloccato da Telegram".into(),
+            ("PHONE_CODE_EXPIRED", _) => "codice scaduto: Esc e chiedine un altro".into(),
+            (name, _) => format!("Telegram: {name}"),
+        },
+        InvocationError::Io(e) => format!("rete: {e}"),
+        e => e.to_string(),
+    }
+}
+
+fn sign_in_error(e: SignInError) -> String {
+    match e {
+        SignInError::SignUpRequired => "nessun account con questo numero: registrati dall'app ufficiale".into(),
+        SignInError::InvalidCode => "codice errato".into(),
+        SignInError::InvalidPassword(_) => "password errata".into(),
+        SignInError::PasswordRequired(_) => "serve la password".into(),
+        SignInError::Other(e) => describe(&e),
+    }
+}
+
+/// Why a session ended.
+enum End {
+    /// The window is gone.
+    Closed,
+    LoggedOut,
+    /// Telegram refused the api_id and api_hash.
+    BadApi,
+}
+
+async fn run(dir: PathBuf, mut cmds: UnboundedReceiver<Cmd>, out: Out) {
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        return out.send(Event::Error(format!("{}: {e}", dir.display())));
+    }
+    let path = dir.join("session");
+    loop {
+        let Some((id, hash)) = api(&dir, &mut cmds, &out).await else { return };
+        let session = Arc::new(FileSession::open(path.clone()));
+        let params = ConnectionParams { device_model: "davide-apps".into(), app_version: env!("CARGO_PKG_VERSION").into(), ..Default::default() };
+        let SenderPool { runner, handle, updates } = SenderPool::with_configuration(Arc::clone(&session), id, params);
+        let client = Client::new(handle);
+        let pool = tokio::spawn(runner.run());
+        let link = Link { client: client.clone(), session: Arc::clone(&session), out: out.clone(), me: Default::default() };
+        let end = account(&link, &hash, &mut cmds, updates).await;
+        drop((link, client));
+        let _ = pool.await;
+        match end {
+            End::Closed => return,
+            End::LoggedOut => {
+                let _ = std::fs::remove_file(&path);
+            }
+            End::BadApi => {
+                let _ = std::fs::remove_file(dir.join("api"));
+                out.send(Event::Error("api_id o api_hash non validi".into()));
+            }
+        }
+    }
+}
+
+/// The saved api_id and api_hash, else the ones the window gives (saved).
+async fn api(dir: &Path, cmds: &mut UnboundedReceiver<Cmd>, out: &Out) -> Option<(i32, String)> {
+    if let Some(api) = read_api(dir) {
+        return Some(api);
+    }
+    out.send(Event::NeedApi);
+    loop {
+        if let Cmd::Api { id, hash } = cmds.recv().await? {
+            match write_private(&dir.join("api"), &format!("{id}\n{hash}\n")) {
+                Ok(()) => return Some((id, hash)),
+                Err(e) => out.send(Event::Error(e.to_string())),
+            }
+        }
+    }
+}
+
+/// What the account's commands work with.
+#[derive(Clone)]
+struct Link {
+    client: Client,
+    session: Arc<FileSession>,
+    out: Out,
+    /// The account's own chat, once logged in.
+    me: Arc<std::sync::OnceLock<ChatId>>,
+}
+
+/// Logs in if needed, then serves the window's commands and Telegram's
+/// updates until the log out or the window's end.
+async fn account(link: &Link, hash: &str, cmds: &mut UnboundedReceiver<Cmd>, updates: tokio::sync::mpsc::Receiver<grammers_client::session::updates::UpdatesLike>) -> End {
+    let (client, out) = (&link.client, &link.out);
+    out.send(Event::Connecting);
+    let authorized = loop {
+        match client.is_authorized().await {
+            Ok(a) => break a,
+            Err(e) => {
+                out.send(Event::Error(describe(&e)));
+                tokio::select! {
+                    _ = tokio::time::sleep(RETRY) => out.send(Event::Connecting),
+                    cmd = cmds.recv() => if cmd.is_none() { return End::Closed },
+                }
+            }
+        }
+    };
+    let user = if authorized {
+        client.get_me().await.ok()
+    } else {
+        match login(client, hash, cmds, out).await {
+            Ok(u) => Some(u),
+            Err(end) => return end,
+        }
+    };
+    if let Some(u) = &user {
+        let _ = link.me.set(u.id());
+    }
+    let name = user.map_or_else(String::new, |u| u.full_name());
+    out.send(Event::Ready { name });
+    // The list first: it caches the peers the updates refer to.
+    link.chats().await;
+    link.folders().await;
+    let mut stream = match client.stream_updates(updates, UpdatesConfiguration { catch_up: false }).await {
+        Ok(s) => Some(s),
+        Err(e) => {
+            out.send(Event::Error(format!("aggiornamenti: {e}")));
+            None
+        }
+    };
+    loop {
+        tokio::select! {
+            cmd = cmds.recv() => match cmd {
+                Some(Cmd::LogOut) => {
+                    if let Err(e) = client.sign_out().await {
+                        out.send(Event::Error(describe(&e)));
+                        continue;
+                    }
+                    return End::LoggedOut;
+                }
+                Some(cmd) => {
+                    if let Err(e) = link.command(cmd).await {
+                        out.send(Event::Error(e));
+                    }
+                }
+                None => return End::Closed,
+            },
+            update = async { stream.as_mut().unwrap().next().await }, if stream.is_some() => match update {
+                Ok(u) => link.update(u),
+                Err(e) => out.send(Event::Error(describe(&e))),
+            },
+        }
+    }
+}
+
+impl Link {
+    async fn peer(&self, chat: ChatId) -> Result<PeerRef, String> {
+        match self.session.peer_ref(chat).await {
+            Ok(Some(p)) => Ok(p),
+            _ => Err("chat sconosciuta: ricarica la lista".into()),
+        }
+    }
+
+    async fn chats(&self) {
+        let mut it = self.client.iter_dialogs().limit(CHATS);
+        let mut chats = Vec::new();
+        loop {
+            match it.next().await {
+                Ok(Some(d)) => chats.push(chat::chat(&d)),
+                Ok(None) => break,
+                Err(e) => return self.out.send(Event::Error(describe(&e))),
+            }
+        }
+        self.out.send(Event::Chats(chats));
+    }
+
+    async fn folders(&self) {
+        match self.client.invoke(&tl::functions::messages::GetDialogFilters {}).await {
+            Ok(tl::enums::messages::DialogFilters::Filters(f)) => self.out.send(Event::Folders(chat::folders(f.filters, self.me.get().copied()))),
+            Err(e) => self.out.send(Event::Error(format!("cartelle: {}", describe(&e)))),
+        }
+    }
+
+    async fn history(&self, chat: ChatId, before: Option<i32>) -> Result<(), String> {
+        let peer = self.peer(chat).await?;
+        let mut it = self.client.iter_messages(peer).limit(PAGE);
+        if let Some(id) = before {
+            it = it.offset_id(id);
+        }
+        let mut messages = Vec::new();
+        while let Some(m) = it.next().await.map_err(|e| describe(&e))? {
+            messages.push(chat::msg(&m));
+        }
+        messages.reverse();
+        self.out.send(Event::History { chat, messages, older: before.is_some() });
+        Ok(())
+    }
+
+    async fn command(&self, cmd: Cmd) -> Result<(), String> {
+        let e = |e: InvocationError| describe(&e);
+        match cmd {
+            Cmd::Chats => self.chats().await,
+            Cmd::Folders => self.folders().await,
+            Cmd::Open(chat) => self.history(chat, None).await?,
+            Cmd::Older { chat, before } => self.history(chat, Some(before)).await?,
+            Cmd::Read(chat) => self.client.mark_as_read(self.peer(chat).await?).await.map_err(e)?,
+            Cmd::Send { chat, text, reply_to } => {
+                let m = self.client.send_message(self.peer(chat).await?, InputMessage::new().text(text).reply_to(reply_to)).await.map_err(e)?;
+                self.out.send(Event::Message(chat::msg(&m)));
+            }
+            Cmd::Edit { chat, id, text } => {
+                let peer = self.peer(chat).await?;
+                self.client.edit_message(peer, id, InputMessage::new().text(text)).await.map_err(e)?;
+                for m in self.client.get_messages_by_id(peer, &[id]).await.map_err(e)?.into_iter().flatten() {
+                    self.out.send(Event::Message(chat::msg(&m)));
+                }
+            }
+            Cmd::Delete { chat, ids } => {
+                self.client.delete_messages(self.peer(chat).await?, &ids).await.map_err(e)?;
+                self.out.send(Event::Deleted { chat: Some(chat), ids });
+            }
+            Cmd::Forward { from, ids, to } => {
+                let (src, dst) = (self.peer(from).await?, self.peer(to).await?);
+                for m in self.client.forward_messages(dst, &ids, src).await.map_err(e)?.into_iter().flatten() {
+                    self.out.send(Event::Message(chat::msg(&m)));
+                }
+            }
+            Cmd::Search { chat, query } => {
+                let mut it = self.client.search_messages(self.peer(chat).await?).query(&query).limit(PAGE);
+                let mut messages = Vec::new();
+                while let Some(m) = it.next().await.map_err(e)? {
+                    messages.push(chat::msg(&m));
+                }
+                self.out.send(Event::Found { chat, query, messages });
+            }
+            Cmd::Picture { chat, id } => {
+                let link = self.clone();
+                tokio::spawn(async move { link.picture(chat, id).await });
+            }
+            Cmd::Download { chat, id } => {
+                let link = self.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = link.download(chat, id).await {
+                        link.out.send(Event::Error(e));
+                    }
+                });
+            }
+            Cmd::Api { .. } | Cmd::Phone(_) | Cmd::Code(_) | Cmd::Password(_) | Cmd::Restart | Cmd::LogOut => {}
+        }
+        Ok(())
+    }
+
+    async fn media(&self, chat: ChatId, id: i32) -> Result<grammers_client::media::Media, String> {
+        let peer = self.peer(chat).await?;
+        let m = self.client.get_messages_by_id(peer, &[id]).await.map_err(|e| describe(&e))?.into_iter().flatten().next();
+        m.and_then(|m| m.media()).ok_or_else(|| "il messaggio non ha più il file".into())
+    }
+
+    async fn fetch<D: grammers_client::media::Downloadable>(&self, d: &D) -> Result<Vec<u8>, String> {
+        let mut it = self.client.iter_download(d);
+        let mut data = Vec::new();
+        while let Some(chunk) = it.next().await.map_err(|e| describe(&e))? {
+            data.extend(chunk);
+        }
+        Ok(data)
+    }
+
+    /// The picture of message `id`, from the cache or downloaded into it.
+    /// Failures stay quiet: the message keeps its label.
+    async fn picture(&self, chat: ChatId, id: i32) {
+        let path = cache().join("pictures").join(format!("{}_{id}.jpg", chat.bot_api_dialog_id_unchecked()));
+        let data = match std::fs::read(&path) {
+            Ok(d) => d,
+            Err(_) => {
+                let Ok(media) = self.media(chat, id).await else { return };
+                let Some(size) = chat::thumb(&media, chat::PICTURE) else { return };
+                let Ok(data) = self.fetch(&size).await else { return };
+                let _ = save(&path, &data);
+                data
+            }
+        };
+        if let Some(picture) = decode(&data) {
+            self.out.send(Event::Picture { chat, id, picture });
+        }
+    }
+
+    /// Message `id`'s photo or file in the cache, downloaded if missing.
+    async fn download(&self, chat: ChatId, id: i32) -> Result<(), String> {
+        use grammers_client::media::Media;
+        let media = self.media(chat, id).await?;
+        let name = match &media {
+            Media::Photo(_) => format!("{id}.jpg"),
+            Media::Document(d) => plain_name(d.name().filter(|n| !n.is_empty()).unwrap_or(&format!("{id}"))),
+            _ => return Err("niente da scaricare".into()),
+        };
+        let path = cache().join("files").join(format!("{}_{id}", chat.bot_api_dialog_id_unchecked())).join(name);
+        if !path.exists() {
+            let data = self.fetch(&media).await?;
+            save(&path, &data).map_err(|e| e.to_string())?;
+        }
+        self.out.send(Event::Downloaded(path));
+        Ok(())
+    }
+
+    fn update(&self, u: Update) {
+        use tl::enums::Update as U;
+        match u {
+            Update::NewMessage(m) | Update::MessageEdited(m) => self.out.send(Event::Message(chat::msg(&m))),
+            Update::MessageDeleted(d) => {
+                let chat = d.channel_id().and_then(ChatId::channel);
+                self.out.send(Event::Deleted { chat, ids: d.into_messages() });
+            }
+            Update::Raw(r) => match r.raw {
+                U::ReadHistoryInbox(r) => self.out.send(Event::Unread { chat: r.peer.into(), count: r.still_unread_count }),
+                U::DialogFilter(_) | U::DialogFilterOrder(_) | U::DialogFilters => {
+                    let link = self.clone();
+                    tokio::spawn(async move { link.folders().await });
+                }
+                U::ReadChannelInbox(r) => {
+                    if let Some(chat) = ChatId::channel(r.channel_id) {
+                        self.out.send(Event::Unread { chat, count: r.still_unread_count });
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+}
+
+/// Phone, code, then the password if the account has one.
+async fn login(client: &Client, hash: &str, cmds: &mut UnboundedReceiver<Cmd>, out: &Out) -> Result<grammers_client::peer::User, End> {
+    out.send(Event::NeedPhone);
+    let mut token = None;
+    let mut password = None;
+    loop {
+        match cmds.recv().await.ok_or(End::Closed)? {
+            Cmd::Phone(phone) => match client.request_login_code(&phone, hash).await {
+                Ok(t) => {
+                    token = Some(t);
+                    out.send(Event::NeedCode);
+                }
+                Err(InvocationError::Rpc(r)) if r.name == "API_ID_INVALID" => return Err(End::BadApi),
+                Err(e) => out.send(Event::Error(describe(&e))),
+            },
+            Cmd::Code(code) => {
+                let Some(t) = &token else { continue };
+                match client.sign_in(t, &code).await {
+                    Ok(u) => return Ok(u),
+                    Err(SignInError::PasswordRequired(p)) => {
+                        out.send(Event::NeedPassword { hint: p.hint().map(str::to_string) });
+                        password = Some(p);
+                    }
+                    Err(e) => out.send(Event::Error(sign_in_error(e))),
+                }
+            }
+            Cmd::Password(pw) => {
+                let Some(p) = password.take() else { continue };
+                match client.check_password(p, pw.as_bytes()).await {
+                    Ok(u) => return Ok(u),
+                    Err(SignInError::InvalidPassword(p)) => {
+                        password = Some(p);
+                        out.send(Event::Error("password errata".into()));
+                    }
+                    Err(e) => {
+                        token = None;
+                        out.send(Event::NeedPhone);
+                        out.send(Event::Error(sign_in_error(e)));
+                    }
+                }
+            }
+            Cmd::Restart => {
+                (token, password) = (None, None);
+                out.send(Event::NeedPhone);
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Reaches Telegram with a made-up api_id: a fresh session gets its
+    /// authorization key and asks for the phone number; Telegram refuses
+    /// the api_id when the code is asked for. Needs the network.
+    #[test]
+    #[ignore]
+    fn connects_and_asks_for_the_phone() {
+        let dir = std::env::temp_dir().join(format!("davide-tg-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("api"), "1\n00000000000000000000000000000000\n").unwrap();
+        let tg = Tg::start(dir.clone()).unwrap();
+        let mut seen = Vec::new();
+        for _ in 0..300 {
+            seen.extend(tg.take());
+            if seen.contains(&Event::NeedPhone) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let session = std::fs::read_to_string(dir.join("session")).unwrap_or_default();
+        assert_eq!(seen, [Event::Connecting, Event::NeedPhone]);
+        assert!(session.lines().any(|l| l.starts_with("dc ") && !l.ends_with(" -")));
+        tg.send(Cmd::Phone("+390000000000".into()));
+        seen.clear();
+        for _ in 0..300 {
+            seen.extend(tg.take());
+            if seen.contains(&Event::NeedApi) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let api = dir.join("api").exists();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(seen, [Event::Error("api_id o api_hash non validi".into()), Event::NeedApi]);
+        assert!(!api);
+    }
+
+    /// With the account logged in at `DAVIDE_TG_LIVE` (a copy of the data
+    /// directory): lists the chats and reads the first one's last page,
+    /// without marking anything read. Prints counts only.
+    #[test]
+    #[ignore]
+    fn lists_chats_and_history() {
+        let Some(dir) = std::env::var_os("DAVIDE_TG_LIVE") else { return };
+        let tg = Tg::start(PathBuf::from(dir)).unwrap();
+        let wait = |want: &dyn Fn(&Event) -> bool| -> Vec<Event> {
+            let mut seen = Vec::new();
+            for _ in 0..300 {
+                seen.extend(tg.take());
+                if seen.iter().any(want) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            seen
+        };
+        let seen = wait(&|e| matches!(e, Event::Chats(_)));
+        let Some(Event::Chats(chats)) = seen.into_iter().find(|e| matches!(e, Event::Chats(_))) else { panic!("no chats") };
+        let unread: i32 = chats.iter().map(|c| c.unread).sum();
+        eprintln!("{} chats, {} unread, {} with a last message, {} archived, {} contacts, {} bots", chats.len(), unread, chats.iter().filter(|c| c.last.is_some()).count(), chats.iter().filter(|c| c.archived).count(), chats.iter().filter(|c| c.contact).count(), chats.iter().filter(|c| c.bot).count());
+        let seen = wait(&|e| matches!(e, Event::Folders(_)));
+        if let Some(Event::Folders(folders)) = seen.into_iter().find(|e| matches!(e, Event::Folders(_))) {
+            let held: Vec<usize> = folders.iter().map(|f| chats.iter().filter(|c| f.holds(c)).count()).collect();
+            eprintln!("{} folders, chats in each: {held:?}", folders.len());
+        }
+        tg.send(Cmd::Open(chats[0].id));
+        let seen = wait(&|e| matches!(e, Event::History { .. }));
+        let Some(Event::History { messages, .. }) = seen.into_iter().find(|e| matches!(e, Event::History { .. })) else { panic!("no history") };
+        eprintln!("{} messages, {} with entities, {} with media", messages.len(), messages.iter().filter(|m| !m.spans.is_empty()).count(), messages.iter().filter(|m| m.media.is_some()).count());
+        assert!(messages.windows(2).all(|w| w[0].id < w[1].id));
+        if let Some(first) = messages.first() {
+            tg.send(Cmd::Older { chat: chats[0].id, before: first.id });
+            let seen = wait(&|e| matches!(e, Event::History { older: true, .. }));
+            let Some(Event::History { messages: page, .. }) = seen.into_iter().find(|e| matches!(e, Event::History { .. })) else { panic!("no older page") };
+            eprintln!("{} older messages", page.len());
+            assert!(page.iter().all(|m| m.id < first.id));
+        }
+        let mut pictured = messages.iter().find(|m| m.picture.is_some()).cloned();
+        for c in chats.iter().skip(1).take(15) {
+            if pictured.is_some() {
+                break;
+            }
+            tg.send(Cmd::Open(c.id));
+            let seen = wait(&|e| matches!(e, Event::History { .. }));
+            if let Some(Event::History { messages, .. }) = seen.into_iter().find(|e| matches!(e, Event::History { .. })) {
+                eprintln!("{} links in a chat's page", messages.iter().map(|m| m.links.len()).sum::<usize>());
+                pictured = messages.into_iter().find(|m| m.picture.is_some());
+            }
+        }
+        if let Some(m) = pictured {
+            tg.send(Cmd::Picture { chat: m.chat, id: m.id });
+            let seen = wait(&|e| matches!(e, Event::Picture { .. }));
+            match seen.into_iter().find(|e| matches!(e, Event::Picture { .. })) {
+                Some(Event::Picture { picture, .. }) => eprintln!("picture {}x{} (thumb {:?}, {:?})", picture.width, picture.height, m.picture, m.media),
+                _ => eprintln!("no picture for {:?}", m.media),
+            }
+        }
+        tg.send(Cmd::Search { chat: chats[0].id, query: "a".into() });
+        let seen = wait(&|e| matches!(e, Event::Found { .. }));
+        let Some(Event::Found { messages: found, .. }) = seen.into_iter().find(|e| matches!(e, Event::Found { .. })) else { panic!("no search") };
+        eprintln!("{} found", found.len());
+    }
+}

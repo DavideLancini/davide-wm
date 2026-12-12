@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=File
+GenericName=File manager
+Comment=The file manager of the davide-wm session
+Exec=davide-files %U
+Terminal=false
+MimeType=inode/directory;
+Categories=System;FileManager;

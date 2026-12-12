@@ -1,0 +1,943 @@
+//! tg, the Telegram client. Its one window walks through the login (the
+//! app's api_id and api_hash once, then phone, code, password), then shows
+//! the chats (`chats.rs` for the state and keys, `draw.rs` for the view).
+//! The connection is the `tg` crate's: once logged in it outlives the
+//! window, keeping the chats and notifying what arrives, until Ctrl+Q.
+//! `davide-tg` runs it, with its bus service in `service.rs`.
+
+mod chats;
+mod draw;
+pub mod service;
+
+use std::time::{Duration, Instant};
+
+use ::tg::{ChatId, Cmd, Event};
+use wire::*;
+
+use crate::client::{quote, Client, PasteKind, Program, State};
+use crate::canvas::Canvas;
+use crate::glyphs::Glyphs;
+use crate::keyboard::mods;
+use crate::textedit::{Editor, Effect};
+use crate::theme;
+use chats::{Chats, Focus, Reaction};
+
+const APP_ID: &str = "davide-tg";
+const TITLE: &str = "Telegram";
+/// The notifications' app name.
+const APP_NAME: &str = "Telegram Beta";
+/// Padding around a window's content.
+const PAD: i32 = 8;
+/// Clipboard types read as text, best first.
+const TEXT_TYPES: [&str; 3] = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING"];
+/// Width of the login column, in cells.
+const LOGIN_COLS: i32 = 56;
+
+mod key {
+    pub const RETURN: u32 = 0xff0d;
+    pub const KP_ENTER: u32 = 0xff8d;
+    pub const ESCAPE: u32 = 0xff1b;
+}
+
+/// Where the window is in the login.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Step {
+    /// The back end has not said yet.
+    Starting,
+    ApiId,
+    /// The api_hash, after this api_id.
+    ApiHash(i32),
+    Connecting,
+    Phone,
+    Code,
+    Password(Option<String>),
+    /// Logged in as this name: the chats.
+    Ready(String),
+}
+
+pub struct Window {
+    pub surface: u32,
+    xdg: u32,
+    toplevel: u32,
+    size: (i32, i32),
+    pending: (i32, i32),
+}
+
+/// A desktop notification to show or take back; the key stands for a chat.
+pub enum Notice {
+    Show { key: u64, app: &'static str, entry: &'static str, title: String, body: String },
+    Withdraw(u64),
+}
+
+pub struct Tg {
+    pub windows: Vec<Window>,
+    backend: Option<::tg::Tg>,
+    step: Step,
+    /// The login step's field.
+    field: Editor,
+    /// The last command's failure, until the next one.
+    error: Option<String>,
+    chats: Chats,
+    /// Chats notified about; a notification's key is the index.
+    notified: Vec<ChatId>,
+    notices: Vec<Notice>,
+}
+
+impl Default for Tg {
+    fn default() -> Tg {
+        Tg { windows: Vec::new(), backend: None, step: Step::Starting, field: Editor::new(), error: None, chats: Chats::new(), notified: Vec::new(), notices: Vec::new() }
+    }
+}
+
+impl Tg {
+    pub fn take_notices(&mut self) -> Vec<Notice> {
+        std::mem::take(&mut self.notices)
+    }
+
+    fn key_of(&mut self, chat: ChatId) -> u64 {
+        let k = self.notified.iter().position(|c| *c == chat).unwrap_or_else(|| {
+            self.notified.push(chat);
+            self.notified.len() - 1
+        });
+        k as u64
+    }
+
+}
+
+/// The tg window, asked for.
+pub struct Open;
+
+impl Program for Tg {
+    type Request = Open;
+    type Done = ();
+
+    fn index(&self, surface: u32) -> Option<usize> {
+        self.windows.iter().position(|w| w.surface == surface)
+    }
+
+    fn by_xdg(&self, xdg: u32) -> Option<usize> {
+        self.windows.iter().position(|w| w.xdg == xdg)
+    }
+
+    fn by_toplevel(&self, toplevel: u32) -> Option<usize> {
+        self.windows.iter().position(|w| w.toplevel == toplevel)
+    }
+
+    fn set_pending(&mut self, toplevel: u32, size: (i32, i32)) {
+        if let Some(w) = self.windows.iter_mut().find(|w| w.toplevel == toplevel) {
+            w.pending = size;
+        }
+    }
+
+    fn size_of(&self, surface: u32) -> Option<(i32, i32)> {
+        self.windows.iter().find(|w| w.surface == surface).map(|w| w.size)
+    }
+
+    /// A window is open, or the account stays connected.
+    fn busy(&self) -> bool {
+        !self.windows.is_empty() || (self.backend.is_some() && matches!(self.step, Step::Ready(_)))
+    }
+
+    fn request(c: &mut Client<Tg>, _: Open) {
+        c.open_tg();
+    }
+
+    fn configure(c: &mut Client<Tg>, s: &mut State, i: usize, serial: u32) {
+        c.tg_configure(s, i, serial);
+    }
+
+    fn close(c: &mut Client<Tg>, s: &mut State, i: usize) {
+        c.tg_close(s, i);
+    }
+
+    fn key(c: &mut Client<Tg>, s: &mut State, i: usize, code: u32) {
+        c.tg_key(s, i, code);
+    }
+
+    fn button(c: &mut Client<Tg>, s: &mut State, i: usize, button: u32, pressed: bool) {
+        c.tg_button(s, i, button, pressed);
+    }
+
+    fn motion(c: &mut Client<Tg>, s: &mut State, i: usize) {
+        c.tg_motion(s, i);
+    }
+
+    fn wheel(c: &mut Client<Tg>, s: &mut State, i: usize, steps: i32) {
+        c.tg_wheel(s, i, steps);
+    }
+
+    fn pointer_left(c: &mut Client<Tg>) {
+        if !c.app.windows.is_empty() {
+            c.app.editor().release();
+        }
+    }
+
+    fn draw(c: &Client<Tg>, canvas: &mut Canvas, surface: u32, focused: bool) {
+        c.draw_tg(canvas, surface, focused);
+    }
+
+    fn active(c: &mut Client<Tg>, _i: usize, active: bool) {
+        c.tg_active(active);
+    }
+
+    /// The back end's wake-up pipe, while it runs.
+    fn fds(&self) -> Vec<std::os::fd::RawFd> {
+        self.backend.as_ref().map(::tg::Tg::fd).into_iter().collect()
+    }
+
+    fn fd_ready(c: &mut Client<Tg>, s: &mut State, _fd: std::os::fd::RawFd) {
+        c.tg_ready(s);
+    }
+
+    fn pasted(c: &mut Client<Tg>, s: &mut State, surface: u32, kind: PasteKind, data: &[u8]) {
+        if let PasteKind::Text = kind {
+            c.tg_pasted(s, surface, data);
+        }
+    }
+}
+
+impl Tg {
+    fn editor(&mut self) -> &mut Editor {
+        match self.step {
+            Step::Ready(_) => self.chats.editor(),
+            _ => &mut self.field,
+        }
+    }
+
+    fn set_step(&mut self, step: Step) {
+        if step == self.step {
+            return;
+        }
+        self.field = if matches!(step, Step::Password(_)) { Editor::secret() } else { Editor::new() };
+        if matches!(step, Step::Ready(_)) {
+            self.error = None;
+        }
+        self.step = step;
+    }
+
+    /// The line asking for the step's field, and the one under it.
+    fn prompt(&self) -> (String, String) {
+        let (ask, help) = match &self.step {
+            Step::Starting | Step::Connecting => ("Connessione a Telegram…", ""),
+            Step::ApiId => ("api_id dell'app", "da my.telegram.org → API development tools, una volta sola"),
+            Step::ApiHash(_) => ("api_hash dell'app", "Esc per tornare all'api_id"),
+            Step::Phone => ("Numero di telefono", "con il prefisso, es. +39 333 1234567"),
+            Step::Code => ("Codice di accesso", "arrivato su Telegram (o per SMS); Esc per cambiare numero"),
+            Step::Password(_) => ("Password della verifica in due passaggi", "Esc per cambiare numero"),
+            Step::Ready(_) => ("", ""),
+        };
+        let help = match &self.step {
+            Step::Password(Some(hint)) => format!("suggerimento: {hint}; {help}"),
+            _ => help.to_string(),
+        };
+        (ask.to_string(), help)
+    }
+
+    /// The command for the step's field, or why it is not one yet.
+    fn submit(&mut self) -> Result<Option<Cmd>, String> {
+        let text = self.field.text().trim().to_string();
+        if text.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(match self.step {
+            Step::ApiId => {
+                let id = text.parse().map_err(|_| "l'api_id è un numero".to_string())?;
+                self.set_step(Step::ApiHash(id));
+                return Ok(None);
+            }
+            Step::ApiHash(id) => {
+                if text.len() != 32 || !text.chars().all(|c| c.is_ascii_hexdigit()) {
+                    return Err("l'api_hash ha 32 cifre esadecimali".into());
+                }
+                Cmd::Api { id, hash: text }
+            }
+            Step::Phone => {
+                let phone: String = text.chars().filter(|c| !c.is_whitespace() && *c != '-').collect();
+                if !phone.starts_with('+') || phone.len() < 6 || !phone[1..].chars().all(|c| c.is_ascii_digit()) {
+                    return Err("il numero va scritto con il prefisso, es. +39…".into());
+                }
+                Cmd::Phone(phone)
+            }
+            Step::Code => Cmd::Code(text.chars().filter(char::is_ascii_digit).collect()),
+            // Spaces may be part of a password: not trimmed.
+            Step::Password(_) => Cmd::Password(self.field.text().to_string()),
+            _ => return Ok(None),
+        }))
+    }
+}
+
+impl Client<Tg> {
+    /// The tg window; there is only ever one.
+    pub fn open_tg(&mut self) {
+        if !self.app.windows.is_empty() {
+            return;
+        }
+        let (surface, xdg, toplevel) = self.new_toplevel(APP_ID, None);
+        self.send(Msg::new(toplevel, xdg_toplevel::req::SET_TITLE).str(TITLE));
+        self.send(Msg::new(surface, wl_surface::req::COMMIT));
+        if self.app.backend.is_none() {
+            self.app.error = self.start_tg().err().map(|e| format!("non parte: {e}"));
+            self.app.step = if self.app.error.is_some() { Step::Connecting } else { Step::Starting };
+        }
+        self.app.windows.push(Window { surface, xdg, toplevel, size: (0, 0), pending: (0, 0) });
+        self.flush();
+    }
+
+    #[cfg(not(test))]
+    fn start_tg(&mut self) -> std::io::Result<()> {
+        self.app.backend = Some(::tg::Tg::start(::tg::dir())?);
+        Ok(())
+    }
+
+    /// Offline in tests.
+    #[cfg(test)]
+    fn start_tg(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+
+
+    /// The login field's box: one line, in a column centred in the window.
+    fn tg_login_rect(&self, i: usize) -> (i32, i32, i32, i32) {
+        let (cw, ch) = self.cell();
+        let (w, h) = self.app.windows[i].size;
+        let width = (LOGIN_COLS * cw).min(w - 2 * PAD);
+        let top = (h / 3).max(PAD + 3 * ch);
+        ((w - width) / 2, top, width, ch + 4)
+    }
+
+    fn tg_layout(&self, i: usize) -> draw::Layout {
+        draw::layout(&self.app.chats, self.app.windows[i].size, self.cell())
+    }
+
+    /// The box of the editor the keys type into.
+    fn tg_editor_rect(&self, i: usize) -> (i32, i32, i32, i32) {
+        if !matches!(self.app.step, Step::Ready(_)) {
+            return self.tg_login_rect(i);
+        }
+        let l = self.tg_layout(i);
+        match self.app.chats.focus {
+            Focus::Filter => l.filter.unwrap_or(l.composer),
+            Focus::Search => l.search.unwrap_or(l.composer),
+            _ => l.composer,
+        }
+    }
+
+    fn tg_resize_editors(&mut self, i: usize) {
+        let cell = self.cell();
+        let l = self.tg_layout(i);
+        let c = &mut self.app.chats;
+        let (cols, rows) = Editor::cells_in(cell, l.composer.2, l.composer.3);
+        c.composer.set_size(cols, rows);
+        if let Some(f) = l.filter.or(l.search) {
+            let (cols, rows) = Editor::cells_in(cell, f.2, f.3);
+            c.filter.set_size(cols, rows);
+        }
+        let (_, _, lw, lh) = self.tg_login_rect(i);
+        let (cols, rows) = Editor::cells_in(cell, lw, lh);
+        self.app.field.set_size(cols, rows);
+    }
+
+    /// After a change of the chats: the selection and the open chat kept in
+    /// view, the scroll within bounds, the page before asked for when the
+    /// top shows, the pictures on screen asked for.
+    fn tg_follow(&mut self, i: usize) {
+        if self.app.windows[i].size.0 <= 0 {
+            return;
+        }
+        let cell @ (cw, ch) = self.cell();
+        let l = self.tg_layout(i);
+        let c = &mut self.app.chats;
+        c.keep_listed((l.list.3 / l.entry_h).max(1) as usize);
+        let rows = draw::rows(c, (l.view.2 / cw).max(1) as usize, cell);
+        let view = (l.view.3 / ch).max(1) as usize;
+        let n = rows.len();
+        c.scroll = c.scroll.min(n.saturating_sub(view));
+        if let Some(sel) = c.selected {
+            let at = rows.iter().position(|r| r.msg == Some(sel));
+            let end = rows.iter().rposition(|r| r.msg == Some(sel));
+            if let (Some(a), Some(e)) = (at, end) {
+                let first = draw::first_row(n, view, c.scroll);
+                if a < first {
+                    c.scroll = n.saturating_sub(view).saturating_sub(a.saturating_sub(1));
+                } else if e >= first + view {
+                    c.scroll = n.saturating_sub(e + 1);
+                }
+            }
+        }
+        let first = draw::first_row(n, view, c.scroll);
+        let shown: Vec<i32> = rows[first..(first + view).min(n)].iter().filter(|r| r.picture.is_some()).filter_map(|r| r.msg).collect();
+        let mut cmds = c.want_pictures(shown);
+        if first == 0 {
+            cmds.extend(c.older());
+        }
+        for cmd in cmds {
+            self.tg_send(cmd);
+        }
+    }
+
+    pub(crate) fn tg_configure(&mut self, s: &mut State, i: usize, serial: u32) {
+        let cell = self.cell();
+        let w = &mut self.app.windows[i];
+        let (mut width, mut height) = w.pending;
+        if width <= 0 || height <= 0 {
+            (width, height) = (80 * cell.0, 30 * cell.1);
+        }
+        w.size = (width, height);
+        let (surface, xdg) = (w.surface, w.xdg);
+        self.tg_resize_editors(i);
+        if matches!(self.app.step, Step::Ready(_)) {
+            self.tg_follow(i);
+        }
+        self.ack_configure(s, xdg, surface, serial);
+    }
+
+    /// Closes the window; once logged in, the connection stays.
+    pub(crate) fn tg_close(&mut self, s: &mut State, i: usize) {
+        let w = self.app.windows.remove(i);
+        self.destroy_toplevel(s, (w.surface, w.xdg, w.toplevel));
+        let c = &mut self.app.chats;
+        (c.active, c.menu) = (false, None);
+        if !matches!(self.app.step, Step::Ready(_)) {
+            self.tg_disconnect();
+        }
+    }
+
+    /// Ends the connection; the next window starts from the login.
+    fn tg_disconnect(&mut self) {
+        let keys = 0..self.app.notified.len() as u64;
+        self.app.notices.extend(keys.map(Notice::Withdraw));
+        self.app = Tg { windows: std::mem::take(&mut self.app.windows), notices: std::mem::take(&mut self.app.notices), ..Tg::default() };
+    }
+
+    fn tg_damage(&self, s: &mut State, i: usize) {
+        s.dirty.insert(self.app.windows[i].surface);
+    }
+
+    /// The back end's news: each step replaces the window's; the chats'
+    /// events go to them.
+    pub(crate) fn tg_ready(&mut self, s: &mut State) {
+        let Some(b) = &self.app.backend else { return };
+        for e in b.take() {
+            self.tg_event(e);
+        }
+        for n in std::mem::take(&mut self.app.chats.notices) {
+            let key = self.app.key_of(n.chat);
+            self.app.notices.push(Notice::Show { key, app: APP_NAME, entry: APP_ID, title: n.title, body: n.body });
+        }
+        if self.app.windows.is_empty() {
+            return;
+        }
+        self.tg_resize_editors(0);
+        if matches!(self.app.step, Step::Ready(_)) {
+            self.tg_follow(0);
+        }
+        self.tg_damage(s, 0);
+    }
+
+    fn tg_event(&mut self, e: Event) {
+        let t = &mut self.app;
+        match e {
+            Event::NeedApi => t.set_step(Step::ApiId),
+            Event::Connecting => t.set_step(Step::Connecting),
+            Event::NeedPhone => t.set_step(Step::Phone),
+            Event::NeedCode => t.set_step(Step::Code),
+            Event::NeedPassword { hint } => t.set_step(Step::Password(hint)),
+            Event::Ready { name } => {
+                if !matches!(t.step, Step::Ready(_)) {
+                    let active = t.chats.active;
+                    t.chats = Chats::new();
+                    t.chats.active = active;
+                }
+                t.set_step(Step::Ready(name));
+            }
+            Event::Error(e) => t.error = Some(e),
+            Event::Downloaded(path) => {
+                t.chats.note = None;
+                self.spawn(&format!("xdg-open {}", quote(&path.to_string_lossy())));
+            }
+            e => {
+                for cmd in t.chats.apply(e) {
+                    self.tg_send(cmd);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn tg_active(&mut self, active: bool) {
+        for cmd in self.app.chats.set_active(active) {
+            self.tg_send(cmd);
+        }
+    }
+
+    /// A chat read takes its notification back.
+    fn tg_send(&mut self, cmd: Cmd) {
+        if let Cmd::Read(chat) = &cmd {
+            if let Some(k) = self.app.notified.iter().position(|c| c == chat) {
+                self.app.notices.push(Notice::Withdraw(k as u64));
+            }
+        }
+        if let Some(b) = &self.app.backend {
+            b.send(cmd);
+        }
+    }
+
+    /// A notification was clicked: its chat, in the window.
+    pub fn tg_notice(&mut self, s: &mut State, key: u64) {
+        let Some(&chat) = self.app.notified.get(key as usize) else { return };
+        self.request(Open);
+        let c = &mut self.app.chats;
+        (c.focus, c.selected, c.menu) = (Focus::Composer, None, None);
+        for cmd in c.open_chat(chat) {
+            self.tg_send(cmd);
+        }
+        if !self.app.windows.is_empty() {
+            self.tg_follow(0);
+            self.tg_damage(s, 0);
+        }
+    }
+
+    /// What a key or a click did: commands, the clipboard, the browser.
+    fn tg_react(&mut self, i: usize, r: Reaction) {
+        for cmd in r.cmds {
+            self.tg_send(cmd);
+        }
+        if let Some(t) = r.copy {
+            self.set_text_clipboard(t);
+        }
+        if let Some(url) = r.open {
+            self.spawn(&format!("xdg-open {}", quote(&url)));
+        }
+        if r.paste {
+            self.tg_paste(i);
+        }
+    }
+
+    pub(crate) fn tg_key(&mut self, s: &mut State, i: usize, code: u32) {
+        let Some(k) = &s.keyboard else { return };
+        let (sym, text, m) = (k.sym(code), k.text(code), k.bind_mods());
+        let base = k.base_sym(code);
+        let ctrl = m & mods::CTRL != 0;
+        if ctrl && base == Some(0x77) {
+            return self.tg_close(s, i);
+        }
+        if ctrl && base == Some(0x71) {
+            self.tg_close(s, i);
+            return self.tg_disconnect();
+        }
+        let t = &mut self.app;
+        if matches!(t.step, Step::Ready(_)) {
+            if ctrl && m & mods::SHIFT != 0 && base == Some(0x6c) {
+                self.tg_send(Cmd::LogOut);
+                return;
+            }
+            t.error = None;
+            let r = t.chats.key(sym, base, text, m);
+            if r.unhandled {
+                return;
+            }
+            self.tg_react(i, r);
+            self.tg_resize_editors(i);
+            self.tg_follow(i);
+            return self.tg_damage(s, i);
+        }
+        if matches!(sym, key::RETURN | key::KP_ENTER) {
+            t.error = None;
+            match t.submit() {
+                Ok(Some(cmd)) => self.tg_send(cmd),
+                Ok(None) => {}
+                Err(e) => t.error = Some(e),
+            }
+            self.tg_resize_editors(i);
+            return self.tg_damage(s, i);
+        }
+        if sym == key::ESCAPE {
+            match t.step {
+                Step::ApiHash(_) => t.set_step(Step::ApiId),
+                Step::Code | Step::Password(_) => {
+                    t.error = None;
+                    self.tg_send(Cmd::Restart);
+                }
+                _ => return,
+            }
+            self.tg_resize_editors(i);
+            return self.tg_damage(s, i);
+        }
+        match self.app.editor().key(sym, text, m) {
+            Effect::Unhandled => return,
+            Effect::Done => {}
+            Effect::Copy(t) => self.set_text_clipboard(t),
+            Effect::Paste => self.tg_paste(i),
+        }
+        self.tg_damage(s, i);
+    }
+
+    /// Asks for the clipboard's text; ours is used at once.
+    fn tg_paste(&mut self, i: usize) {
+        if let Some((_, t)) = &self.text_clip {
+            let t = t.clone();
+            return self.app.editor().insert_text(&t);
+        }
+        let Some(offer) = self.clipboard else { return };
+        let mimes = self.offers.get(&offer).cloned().unwrap_or_default();
+        if let Some(mime) = TEXT_TYPES.into_iter().find(|m| mimes.iter().any(|x| x == m)) {
+            let surface = self.app.windows[i].surface;
+            self.receive(offer, mime, surface, PasteKind::Text);
+        }
+    }
+
+    pub(crate) fn tg_pasted(&mut self, s: &mut State, surface: u32, data: &[u8]) {
+        let Some(i) = self.app.index(surface) else { return };
+        let text = String::from_utf8_lossy(data);
+        let t = &mut self.app;
+        let multiline = matches!(t.step, Step::Ready(_)) && matches!(t.chats.focus, Focus::Composer | Focus::Messages);
+        // The login's and the filter's fields hold one line.
+        t.editor().insert_text(if multiline { &text } else { text.trim() });
+        self.tg_damage(s, i);
+    }
+
+    pub(crate) fn tg_button(&mut self, s: &mut State, i: usize, button: u32, pressed: bool) {
+        let ready = matches!(self.app.step, Step::Ready(_));
+        if button == 0x111 && pressed && ready {
+            let (x, y) = self.mouse.pos;
+            self.app.chats.menu = None;
+            if let Some((id, _)) = self.tg_message_at(i, x, y) {
+                self.app.chats.open_menu(id, (x as i32, y as i32));
+            }
+            return self.tg_damage(s, i);
+        }
+        if button != 0x110 {
+            return;
+        }
+        if !pressed {
+            return self.app.editor().release();
+        }
+        let (x, y) = self.mouse.pos;
+        if ready && self.app.chats.menu.is_some() {
+            let (cell, size) = (self.cell(), self.app.windows[i].size);
+            let c = &mut self.app.chats;
+            let m = c.menu.as_ref().unwrap();
+            let r = match draw::menu_item(m, size, cell, x, y) {
+                Some(k) => {
+                    let (id, act) = (m.msg, m.acts[k]);
+                    c.menu_act(id, act)
+                }
+                None => {
+                    c.menu = None;
+                    Reaction::default()
+                }
+            };
+            self.tg_react(i, r);
+            self.tg_resize_editors(i);
+            self.tg_follow(i);
+            return self.tg_damage(s, i);
+        }
+        if ready && self.tg_click(i, x, y) {
+            self.tg_resize_editors(i);
+            self.tg_follow(i);
+            return self.tg_damage(s, i);
+        }
+        let (rx, ry, rw, rh) = self.tg_editor_rect(i);
+        if !draw::contains((rx, ry, rw, rh), x, y) {
+            return;
+        }
+        let now = Instant::now();
+        let double = self.mouse.clicks.0 == 1 && self.mouse.clicks.1.is_some_and(|t| now.duration_since(t) < Duration::from_millis(400));
+        self.mouse.clicks = (if double { 2 } else { 1 }, Some(now));
+        let shift = s.mods() & mods::SHIFT != 0;
+        let cell = self.cell();
+        self.app.editor().press(cell, x - rx as f64, y - ry as f64, shift, double);
+        self.tg_damage(s, i);
+    }
+
+    /// The message under (x, y) in the view, and its row there.
+    fn tg_message_at(&self, i: usize, x: f64, y: f64) -> Option<(i32, draw::Row)> {
+        let cell @ (cw, ch) = self.cell();
+        let l = self.tg_layout(i);
+        if !draw::contains(l.view, x, y) {
+            return None;
+        }
+        let c = &self.app.chats;
+        let mut rows = draw::rows(c, (l.view.2 / cw).max(1) as usize, cell);
+        let view = (l.view.3 / ch).max(1) as usize;
+        let shown_rows = rows.len().min(view);
+        let first = draw::first_row(rows.len(), view, c.scroll);
+        let from_bottom = ((l.view.1 + l.view.3) as f64 - y) / ch as f64;
+        let k = usize::try_from((first + shown_rows) as isize - 1 - from_bottom.floor() as isize).ok().filter(|k| *k < rows.len())?;
+        let row = rows.swap_remove(k);
+        Some((row.msg?, row))
+    }
+
+    /// A click on the chat list or the messages; false when it is for an
+    /// editor (the composer gets the focus first).
+    fn tg_click(&mut self, i: usize, x: f64, y: f64) -> bool {
+        let cw = self.cell().0;
+        let l = self.tg_layout(i);
+        if let Some(k) = l.tabs.iter().position(|r| draw::contains(*r, x, y)) {
+            self.app.chats.set_folder(k);
+            return true;
+        }
+        if draw::contains(l.list, x, y) {
+            let c = &mut self.app.chats;
+            let k = c.list_top + ((y - l.list.1 as f64) / l.entry_h as f64) as usize;
+            let shown = c.visible();
+            if let Some(&at) = shown.get(k) {
+                let to = c.list[at].id;
+                let mut cmds = Vec::new();
+                if let Some((from, ids)) = c.forward.take() {
+                    c.note = Some(format!("inoltrato a {}", c.list[at].name));
+                    cmds.push(Cmd::Forward { from, ids, to });
+                }
+                c.focus = Focus::Composer;
+                cmds.extend(c.open_chat(to));
+                for cmd in cmds {
+                    self.tg_send(cmd);
+                }
+            }
+            return true;
+        }
+        if draw::contains(l.view, x, y) {
+            if let Some((id, row)) = self.tg_message_at(i, x, y) {
+                let col = ((x - l.view.0 as f64) / cw as f64).max(0.0) as usize;
+                let c = &mut self.app.chats;
+                let url = col.checked_sub(row.indent).and_then(|col| row.link_at(col)).and_then(|k| c.message(id)?.links.get(k)).map(|a| a.url.clone());
+                let r = match (url, row.picture) {
+                    (Some(url), _) => Reaction { open: Some(url), ..Reaction::default() },
+                    (None, Some(_)) => c.act(id, chats::Act::Open),
+                    _ => {
+                        (c.selected, c.focus, c.confirm) = (Some(id), Focus::Messages, None);
+                        Reaction::default()
+                    }
+                };
+                self.tg_react(i, r);
+            }
+            return true;
+        }
+        let c = &mut self.app.chats;
+        if draw::contains(l.composer, x, y) && c.focus != Focus::Composer {
+            (c.focus, c.selected) = (Focus::Composer, None);
+        }
+        false
+    }
+
+    pub(crate) fn tg_motion(&mut self, s: &mut State, i: usize) {
+        let (x, y) = self.mouse.pos;
+        if let Some(m) = &self.app.chats.menu {
+            let hover = draw::menu_item(m, self.app.windows[i].size, self.cell(), x, y);
+            if hover != m.hover {
+                self.app.chats.menu.as_mut().unwrap().hover = hover;
+                self.tg_damage(s, i);
+            }
+            return;
+        }
+        if self.mouse.buttons & 1 == 0 {
+            return;
+        }
+        let (rx, ry, _, _) = self.tg_editor_rect(i);
+        let cell = self.cell();
+        if self.app.editor().drag(cell, x - rx as f64, y - ry as f64) {
+            self.tg_damage(s, i);
+        }
+    }
+
+    pub(crate) fn tg_wheel(&mut self, s: &mut State, i: usize, steps: i32) {
+        let (x, y) = self.mouse.pos;
+        if matches!(self.app.step, Step::Ready(_)) {
+            let l = self.tg_layout(i);
+            let c = &mut self.app.chats;
+            c.menu = None;
+            if draw::contains(l.list, x, y) {
+                let max = c.visible().len().saturating_sub(1);
+                c.list_top = (c.list_top as isize + steps as isize * 3).clamp(0, max as isize) as usize;
+                return self.tg_damage(s, i);
+            }
+            if draw::contains(l.view, x, y) {
+                c.scroll_by(-(steps as isize) * 3);
+                let selected = c.selected.take();
+                self.tg_follow(i);
+                self.app.chats.selected = selected;
+                return self.tg_damage(s, i);
+            }
+            if !draw::contains(l.composer, x, y) {
+                return;
+            }
+            self.app.chats.composer.wheel(steps);
+            return self.tg_damage(s, i);
+        }
+        self.app.editor().wheel(steps);
+        self.tg_damage(s, i);
+    }
+
+    pub(crate) fn draw_tg(&self, c: &mut Canvas, surface: u32, focused: bool) {
+        let Some(i) = self.app.index(surface) else { return };
+        let login = self.tg_login_rect(i);
+        let mut g = self.glyphs.borrow_mut();
+        if g.is_none() {
+            *g = Glyphs::new();
+        }
+        let Some(g) = g.as_mut() else { return };
+        let t = &self.app;
+        let size = t.windows[i].size;
+        let ch = g.cell.1;
+        c.fill(0, 0, size.0, size.1, theme::BG);
+        if let Step::Ready(name) = &t.step {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+            return draw::draw(c, g, &t.chats, size, name, t.error.as_deref(), focused, now);
+        }
+        let (x, y, fw, fh) = login;
+        let room = (fw / g.cell.0.max(1)) as usize;
+        let (ask, help) = t.prompt();
+        g.draw_text(c, (x, y - 2 * ch - 12), TITLE, room, theme::FG, true);
+        g.draw_text(c, (x, y - ch - 4), &ask, room, theme::FG, false);
+        if matches!(t.step, Step::Starting | Step::Connecting) {
+            if let Some(e) = &t.error {
+                g.draw_text(c, (x, y), e, room, theme::ERROR, false);
+            }
+            return;
+        }
+        t.field.draw(c, g, (x, y, fw, fh), focused, "");
+        g.draw_text(c, (x, y + fh + 4), &help, room, theme::DIM, false);
+        if let Some(e) = &t.error {
+            g.draw_text(c, (x, y + fh + ch + 8), e, room, theme::ERROR, false);
+        }
+    }
+}
+
+#[cfg(test)]
+impl Window {
+    pub fn toplevel(&self) -> u32 {
+        self.toplevel
+    }
+}
+
+#[cfg(test)]
+impl Tg {
+    /// Types `text`, then selects its last word.
+    pub fn test_type(&mut self, text: &str) {
+        let e = self.editor();
+        e.insert_text(text);
+        e.key(0xff51, None, mods::CTRL | mods::SHIFT);
+    }
+
+    /// A few chats, the first open with a conversation, a reply pending,
+    /// a message's menu open.
+    pub fn test_chats(&mut self) {
+        use ::tg::{Anchor, Span, Style};
+        use chats::tests::{chat, msg};
+        let mut list = vec![chat(1, "Anna Rossi", 0), chat(2, "Famiglia", 3), chat(3, "Notizie tech", 12), chat(4, "Bruno", 0)];
+        list[1].kind = ::tg::Kind::Group;
+        list[2].kind = ::tg::Kind::Channel;
+        list[2].muted = true;
+        list[2].last.as_mut().unwrap().text = "Nuova versione del kernel con il supporto a…".into();
+        let a = list[0].id;
+        self.chats.apply(Event::Chats(list));
+        let work = ::tg::Folder { id: 2, title: "Lavoro".into(), groups: true, ..Default::default() };
+        let news = ::tg::Folder { id: 3, title: "Notizie".into(), broadcasts: true, ..Default::default() };
+        self.chats.apply(Event::Folders(vec![work, news]));
+        self.chats.open_chat(a);
+        let mut m1 = msg(a, 1, false, "Ciao! Hai visto il documento che ti ho mandato ieri sera? C'è un passaggio in **grassetto** e del codice.");
+        let b = m1.text.find("**").unwrap();
+        m1.text = m1.text.replace("**", "");
+        m1.spans = vec![Span { start: b, end: b + 9, style: Style::Bold }, Span { start: m1.text.find("codice").unwrap(), end: m1.text.find("codice").unwrap() + 6, style: Style::Code }];
+        let mut m2 = msg(a, 2, true, "Sì, l'ho letto: va bene così. Lo giro anche a Bruno.");
+        m2.reply_to = Some(1);
+        m2.edited = true;
+        let mut m3 = msg(a, 3, false, "");
+        (m3.media, m3.file, m3.picture) = (Some("foto".into()), true, Some((640, 360)));
+        let mut m4 = msg(a, 4, false, "Link: https://example.org");
+        m4.spans = vec![Span { start: 6, end: 25, style: Style::Link }];
+        m4.links = vec![Anchor { start: 6, end: 25, url: "https://example.org".into() }];
+        self.chats.apply(Event::History { chat: a, messages: vec![m1, m2, m3, m4], older: false });
+        let rgba = (0..160 * 90).flat_map(|p| [(p % 160) as u8, 120, (p / 160 * 2) as u8, 255]).collect();
+        self.chats.apply(Event::Picture { chat: a, id: 3, picture: ::tg::Picture { width: 160, height: 90, rgba } });
+        self.chats.reply = Some(4);
+        self.chats.open_menu(4, (700, 420));
+        self.chats.menu.as_mut().unwrap().hover = Some(0);
+    }
+
+    /// Esc until no chat is open.
+    pub fn test_close(&mut self) {
+        while self.chats.open.is_some() {
+            self.chats.key(0xff1b, Some(0xff1b), None, 0);
+        }
+    }
+
+    pub fn test_step(&mut self, step: Step, error: Option<&str>) {
+        self.set_step(step);
+        self.error = error.map(str::to_string);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Draws the tg window offscreen, as PNGs under `DAVIDE_APPS_SNAPSHOTS`
+    /// (skipped when it is not set): the login, the chats, no chat open.
+    #[test]
+    fn snapshots() {
+        let Some(out) = std::env::var_os("DAVIDE_APPS_SNAPSHOTS").map(std::path::PathBuf::from) else { return };
+        let (ours, _theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut a = Client::with_stream(ours, Tg::default()).unwrap();
+        (a.compositor, a.wm_base, a.shm) = (100, 101, 102);
+        let mut s = State::default();
+        a.request(Open);
+        let surface = a.app.windows[0].surface;
+        a.app.set_pending(a.app.windows[0].toplevel(), (1100, 640));
+        a.tg_configure(&mut s, 0, 1);
+        let shots = [
+            ("tg-login", Step::Password(Some("il gatto".into())), Some("password errata"), "segreta 123"),
+            ("tg", Step::Ready("Davide Lancini".into()), None, "Perfetto, ci vediamo"),
+            ("tg-none", Step::Ready("Davide Lancini".into()), None, ""),
+        ];
+        for (name, step, error, text) in shots {
+            a.app.test_step(step, error);
+            if name == "tg" {
+                a.app.test_chats();
+            }
+            if name == "tg-none" {
+                a.app.test_close();
+            }
+            a.tg_configure(&mut s, 0, 1);
+            a.app.test_type(text);
+            let mut px = vec![0u32; 1100 * 640];
+            a.draw_tg(&mut Canvas::new(&mut px, 1100, 640), surface, true);
+            let rgba: Vec<u8> = px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();
+            std::fs::write(out.join(format!("{name}.png")), files::png::encode(1100, 640, &rgba, &[])).unwrap();
+        }
+    }
+
+    fn tg(step: Step, text: &str) -> Tg {
+        let mut t = Tg::default();
+        t.set_step(step);
+        t.field.insert_text(text);
+        t
+    }
+
+    #[test]
+    fn api_id_then_hash() {
+        let mut t = tg(Step::ApiId, "12x");
+        assert!(t.submit().is_err());
+        let mut t = tg(Step::ApiId, " 12345 ");
+        assert!(matches!(t.submit(), Ok(None)));
+        assert_eq!(t.step, Step::ApiHash(12345));
+        t.field.insert_text("0123456789abcdef0123456789abcdef");
+        assert!(matches!(t.submit(), Ok(Some(Cmd::Api { id: 12345, .. }))));
+    }
+
+    #[test]
+    fn phone_needs_the_prefix() {
+        assert!(tg(Step::Phone, "333 1234567").submit().is_err());
+        match tg(Step::Phone, "+39 333-123 4567").submit() {
+            Ok(Some(Cmd::Phone(p))) => assert_eq!(p, "+393331234567"),
+            _ => panic!(),
+        }
+    }
+
+    #[test]
+    fn password_keeps_its_spaces() {
+        match tg(Step::Password(None), " a b ").submit() {
+            Ok(Some(Cmd::Password(p))) => assert_eq!(p, " a b "),
+            _ => panic!(),
+        }
+    }
+}

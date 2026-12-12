@@ -1,0 +1,372 @@
+//! Chats and messages as the window sees them: plain data, built from
+//! grammers' types on the back end's thread.
+
+use grammers_client::media::{Media, PhotoSize};
+use grammers_client::message::Message;
+use grammers_client::peer::{Dialog, Peer};
+use grammers_client::tl;
+
+pub use grammers_client::session::types::PeerId as ChatId;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    User,
+    Group,
+    Channel,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Chat {
+    pub id: ChatId,
+    pub name: String,
+    pub kind: Kind,
+    pub unread: i32,
+    pub pinned: bool,
+    pub muted: bool,
+    /// In the archive.
+    pub archived: bool,
+    /// A user in the contacts (or the account itself).
+    pub contact: bool,
+    pub bot: bool,
+    pub last: Option<Msg>,
+}
+
+/// A chat folder, as set up in the official apps: the chats it holds.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Folder {
+    pub id: i32,
+    pub title: String,
+    pub contacts: bool,
+    pub non_contacts: bool,
+    pub groups: bool,
+    pub broadcasts: bool,
+    pub bots: bool,
+    pub exclude_muted: bool,
+    pub exclude_read: bool,
+    pub exclude_archived: bool,
+    /// On top, in this order.
+    pub pinned: Vec<ChatId>,
+    pub include: Vec<ChatId>,
+    pub exclude: Vec<ChatId>,
+}
+
+impl Folder {
+    pub fn holds(&self, c: &Chat) -> bool {
+        if self.exclude.contains(&c.id) {
+            return false;
+        }
+        if self.pinned.contains(&c.id) || self.include.contains(&c.id) {
+            return true;
+        }
+        if (self.exclude_muted && c.muted) || (self.exclude_read && c.unread == 0) || (self.exclude_archived && c.archived) {
+            return false;
+        }
+        match c.kind {
+            Kind::User if c.bot => self.bots,
+            Kind::User if c.contact => self.contacts,
+            Kind::User => self.non_contacts,
+            Kind::Group => self.groups,
+            Kind::Channel => self.broadcasts,
+        }
+    }
+}
+
+/// The chat of an `InputPeer`; `me` stands for the account itself.
+fn input_chat(p: &tl::enums::InputPeer, me: Option<ChatId>) -> Option<ChatId> {
+    use tl::enums::InputPeer as P;
+    match p {
+        P::PeerSelf => me,
+        P::Chat(c) => ChatId::chat(c.chat_id),
+        P::User(u) => ChatId::user(u.user_id),
+        P::Channel(c) => ChatId::channel(c.channel_id),
+        P::UserFromMessage(u) => ChatId::user(u.user_id),
+        P::ChannelFromMessage(c) => ChatId::channel(c.channel_id),
+        P::Empty => None,
+    }
+}
+
+/// The folders of `messages.getDialogFilters`, without "all chats".
+pub fn folders(list: Vec<tl::enums::DialogFilter>, me: Option<ChatId>) -> Vec<Folder> {
+    use tl::enums::DialogFilter as F;
+    let chats = |v: &[tl::enums::InputPeer]| v.iter().filter_map(|p| input_chat(p, me)).collect::<Vec<_>>();
+    let title = |t: &tl::enums::TextWithEntities| {
+        let tl::enums::TextWithEntities::Entities(t) = t;
+        t.text.clone()
+    };
+    list.iter()
+        .filter_map(|f| match f {
+            F::Filter(f) => Some(Folder {
+                id: f.id,
+                title: title(&f.title),
+                contacts: f.contacts,
+                non_contacts: f.non_contacts,
+                groups: f.groups,
+                broadcasts: f.broadcasts,
+                bots: f.bots,
+                exclude_muted: f.exclude_muted,
+                exclude_read: f.exclude_read,
+                exclude_archived: f.exclude_archived,
+                pinned: chats(&f.pinned_peers),
+                include: chats(&f.include_peers),
+                exclude: chats(&f.exclude_peers),
+            }),
+            F::Chatlist(f) => Some(Folder { id: f.id, title: title(&f.title), pinned: chats(&f.pinned_peers), include: chats(&f.include_peers), ..Folder::default() }),
+            F::Default => None,
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Style {
+    Bold,
+    Italic,
+    Underline,
+    Strike,
+    Code,
+    Link,
+    Spoiler,
+    Quote,
+}
+
+/// A byte range of a message's text that opens `url`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Anchor {
+    pub start: usize,
+    pub end: usize,
+    pub url: String,
+}
+
+/// A styled byte range of a message's text.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Span {
+    pub start: usize,
+    pub end: usize,
+    pub style: Style,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Msg {
+    pub chat: ChatId,
+    pub id: i32,
+    /// Sent by this account.
+    pub out: bool,
+    pub sender: String,
+    /// Unix time.
+    pub date: i64,
+    pub edited: bool,
+    pub text: String,
+    pub spans: Vec<Span>,
+    pub links: Vec<Anchor>,
+    /// What the message carries besides text, as a label ("foto", a file's name…).
+    pub media: Option<String>,
+    /// The media is a photo or a file, which can be downloaded.
+    pub file: bool,
+    /// Width and height of the media's picture (a photo, a video's frame…).
+    pub picture: Option<(i32, i32)>,
+    pub reply_to: Option<i32>,
+    /// Whose message this one forwards.
+    pub forwarded: Option<String>,
+    /// A service message (joined, pinned, …): `text` describes it.
+    pub service: bool,
+}
+
+impl Msg {
+    /// A line for previews: the text, else the media's label.
+    pub fn preview(&self) -> String {
+        let text = self.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        match (&self.media, text.is_empty()) {
+            (Some(m), true) => format!("[{m}]"),
+            (Some(m), false) => format!("[{m}] {text}"),
+            (None, _) => text,
+        }
+    }
+}
+
+fn kind(p: &Peer) -> Kind {
+    match p {
+        Peer::User(_) => Kind::User,
+        Peer::Channel(_) => Kind::Channel,
+        _ => Kind::Group,
+    }
+}
+
+/// Longer side of the pictures downloaded to show, in pixels.
+pub const PICTURE: i32 = 600;
+
+pub fn peer_name(p: &Peer) -> String {
+    match p {
+        Peer::User(u) if u.is_self() => "Messaggi salvati".into(),
+        Peer::User(u) if u.deleted() => "Account eliminato".into(),
+        Peer::User(u) => u.full_name(),
+        p => p.name().unwrap_or("").to_string(),
+    }
+}
+
+pub fn chat(d: &Dialog) -> Chat {
+    let (unread, pinned, muted, archived) = match &d.raw {
+        tl::enums::Dialog::Dialog(r) => {
+            let tl::enums::PeerNotifySettings::Settings(n) = &r.notify_settings;
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+            (r.unread_count.max(r.unread_mark as i32), r.pinned, n.mute_until.is_some_and(|t| t as i64 > now), r.folder_id == Some(1))
+        }
+        _ => (0, false, false, false),
+    };
+    let (contact, bot) = match d.peer() {
+        Peer::User(u) => (u.contact() || u.is_self(), u.is_bot()),
+        _ => (false, false),
+    };
+    Chat { id: d.peer_id(), name: peer_name(d.peer()), kind: kind(d.peer()), unread, pinned, muted, archived, contact, bot, last: d.last_message.as_ref().map(msg) }
+}
+
+/// UTF-16 offsets, as Telegram counts them, to byte offsets of `text`.
+fn byte_offsets(text: &str) -> Vec<usize> {
+    let mut map = Vec::with_capacity(text.len() + 1);
+    for (i, c) in text.char_indices() {
+        for _ in 0..c.len_utf16() {
+            map.push(i);
+        }
+    }
+    map.push(text.len());
+    map
+}
+
+fn spans(text: &str, entities: &[tl::enums::MessageEntity]) -> (Vec<Span>, Vec<Anchor>) {
+    use tl::enums::MessageEntity as E;
+    let map = byte_offsets(text);
+    let at = |u: i32| map.get(u.max(0) as usize).copied().unwrap_or(text.len());
+    let mut spans = Vec::new();
+    let mut links = Vec::new();
+    for e in entities {
+        let (offset, length, style) = match e {
+            E::Bold(e) => (e.offset, e.length, Style::Bold),
+            E::Italic(e) => (e.offset, e.length, Style::Italic),
+            E::Underline(e) => (e.offset, e.length, Style::Underline),
+            E::Strike(e) => (e.offset, e.length, Style::Strike),
+            E::Code(e) => (e.offset, e.length, Style::Code),
+            E::Pre(e) => (e.offset, e.length, Style::Code),
+            E::Url(e) => (e.offset, e.length, Style::Link),
+            E::TextUrl(e) => (e.offset, e.length, Style::Link),
+            E::Email(e) => (e.offset, e.length, Style::Link),
+            E::Mention(e) => (e.offset, e.length, Style::Link),
+            E::MentionName(e) => (e.offset, e.length, Style::Link),
+            E::Spoiler(e) => (e.offset, e.length, Style::Spoiler),
+            E::Blockquote(e) => (e.offset, e.length, Style::Quote),
+            _ => continue,
+        };
+        let (start, end) = (at(offset), at(offset + length));
+        spans.push(Span { start, end, style });
+        let shown = &text[start..end];
+        let url = match e {
+            E::Url(_) if shown.contains("://") => shown.to_string(),
+            E::Url(_) => format!("https://{shown}"),
+            E::TextUrl(e) => e.url.clone(),
+            E::Email(_) => format!("mailto:{shown}"),
+            _ => continue,
+        };
+        links.push(Anchor { start, end, url });
+    }
+    (spans, links)
+}
+
+fn sizes(m: &Media) -> Vec<PhotoSize> {
+    match m {
+        Media::Photo(p) => p.thumbs(),
+        Media::Document(d) => d.thumbs(),
+        _ => Vec::new(),
+    }
+}
+
+fn dims(s: &PhotoSize) -> Option<(i32, i32)> {
+    match s {
+        PhotoSize::Size(s) => Some((s.width, s.height)),
+        _ => None,
+    }
+}
+
+/// The size of the media's picture to show: the smallest at least
+/// `want` pixels on its longer side, else the largest.
+pub fn thumb(m: &Media, want: i32) -> Option<PhotoSize> {
+    let mut sized: Vec<(i32, PhotoSize)> = sizes(m).into_iter().filter_map(|s| dims(&s).map(|(w, h)| (w.max(h), s))).collect();
+    sized.sort_by_key(|(side, _)| *side);
+    let at = sized.iter().position(|(side, _)| *side >= want).unwrap_or(sized.len().checked_sub(1)?);
+    Some(sized.swap_remove(at).1)
+}
+
+fn media(m: &Media) -> String {
+    match m {
+        Media::Photo(_) => "foto".into(),
+        Media::Sticker(_) => "sticker".into(),
+        Media::Document(d) => match (d.name(), d.mime_type()) {
+            (Some(n), _) if !n.is_empty() => n.to_string(),
+            (_, Some(t)) if t.starts_with("video/") => "video".into(),
+            (_, Some(t)) if t.starts_with("audio/ogg") => "messaggio vocale".into(),
+            (_, Some(t)) if t.starts_with("audio/") => "audio".into(),
+            _ => "file".into(),
+        },
+        Media::Contact(_) => "contatto".into(),
+        Media::Poll(_) => "sondaggio".into(),
+        Media::Geo(_) | Media::GeoLive(_) | Media::Venue(_) => "posizione".into(),
+        Media::Dice(_) => "dado".into(),
+        Media::WebPage(_) => String::new(),
+        _ => "contenuto".into(),
+    }
+}
+
+fn service(a: &tl::enums::MessageAction) -> &'static str {
+    use tl::enums::MessageAction as A;
+    match a {
+        A::ChatCreate(_) => "gruppo creato",
+        A::ChatEditTitle(_) => "nome del gruppo cambiato",
+        A::ChatEditPhoto(_) | A::ChatDeletePhoto => "foto del gruppo cambiata",
+        A::ChatAddUser(_) | A::ChatJoinedByLink(_) | A::ChatJoinedByRequest => "è entrato nel gruppo",
+        A::ChatDeleteUser(_) => "è uscito dal gruppo",
+        A::PinMessage => "ha fissato un messaggio",
+        A::PhoneCall(_) => "chiamata",
+        A::ContactSignUp => "si è iscritto a Telegram",
+        _ => "azione",
+    }
+}
+
+fn forwarded(m: &Message) -> Option<String> {
+    let tl::enums::MessageFwdHeader::Header(h) = m.forward_header()?;
+    Some(h.from_name.or(h.post_author).unwrap_or_else(|| "inoltrato".into()))
+}
+
+pub fn msg(m: &Message) -> Msg {
+    let (text, (spans, links), service) = match m.action() {
+        Some(a) => (service(a).to_string(), Default::default(), true),
+        None => (m.text().to_string(), m.fmt_entities().map_or_else(Default::default, |e| spans(m.text(), e)), false),
+    };
+    let content = m.media();
+    let pictured = content.as_ref().filter(|x| !matches!(x, Media::Sticker(_)));
+    Msg {
+        chat: m.peer_id(),
+        id: m.id(),
+        out: m.outgoing(),
+        sender: if m.outgoing() { "Tu".into() } else { m.sender().map(peer_name).unwrap_or_default() },
+        date: m.date().as_second(),
+        edited: m.edit_date().is_some() && !m.edit_hide(),
+        text,
+        spans,
+        links,
+        file: matches!(content, Some(Media::Photo(_) | Media::Document(_))),
+        picture: pictured.and_then(|x| thumb(x, PICTURE)).as_ref().and_then(dims),
+        media: content.as_ref().map(media).filter(|s| !s.is_empty()),
+        reply_to: m.reply_to_message_id(),
+        forwarded: forwarded(m),
+        service,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf16_offsets_to_bytes() {
+        let text = "è 😀 ok";
+        let e = [tl::enums::MessageEntity::Bold(tl::types::MessageEntityBold { offset: 5, length: 2 })];
+        let (s, _) = spans(text, &e);
+        assert_eq!(&text[s[0].start..s[0].end], "ok");
+    }
+}

@@ -1,10 +1,11 @@
 //! The desktop portal (`org.freedesktop.portal.Desktop`), in place of
 //! xdg-desktop-portal and its document portal and permission store:
 //! ScreenCast, Screenshot, Settings, Inhibit, Notification, OpenURI and
-//! FileChooser, the last forwarded to davide-apps' backend. A cast source
-//! is chosen in the launcher box and streamed by `cast.rs`, settings are
-//! fixed (dark theme), inhibitors keep the screen on, notifications go to
-//! the compositor's own list, URIs and files open with `xdg-open`.
+//! FileChooser, the last forwarded to davide-chooser (`crates/apps`). A
+//! cast source is chosen in the launcher box and streamed by `cast.rs`,
+//! settings are fixed (dark theme), inhibitors keep the screen on,
+//! notifications go to the compositor's own list, URIs and files open
+//! with `xdg-open`.
 //!
 //! No sandboxed apps run here, so there are no document ids or stored
 //! permissions: files are handed over by path, a restore token is the
@@ -30,7 +31,7 @@ const SESSION: &str = "org.freedesktop.portal.Session";
 const REQUEST: &str = "org.freedesktop.portal.Request";
 const REGISTRY: &str = "org.freedesktop.host.portal.Registry";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
-/// davide-apps' file chooser backend.
+/// davide-chooser's name (crates/apps); kept from when it was davide-apps.
 const CHOOSER: &str = "org.freedesktop.impl.portal.desktop.davideapps";
 const CHOOSER_IFACE: &str = "org.freedesktop.impl.portal.FileChooser";
 const CHOOSER_REQUEST: &str = "org.freedesktop.impl.portal.Request";

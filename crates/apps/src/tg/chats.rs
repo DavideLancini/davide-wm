@@ -1,0 +1,981 @@
+//! The logged-in view's state: the chat list, the open chat's history,
+//! the composer and what the keys do to them. No drawing and no Wayland:
+//! keys come in as keysyms, commands for the back end go out.
+
+use std::collections::{HashMap, HashSet};
+
+use ::tg::{Chat, ChatId, Cmd, Event, Folder, Kind, Msg};
+use files::png::Image;
+
+use crate::keyboard::mods;
+use crate::textedit::{Editor, Effect};
+
+mod key {
+    pub const BACKSPACE: u32 = 0xff08;
+    pub const RETURN: u32 = 0xff0d;
+    pub const ESCAPE: u32 = 0xff1b;
+    pub const HOME: u32 = 0xff50;
+    pub const UP: u32 = 0xff52;
+    pub const DOWN: u32 = 0xff54;
+    pub const PAGE_UP: u32 = 0xff55;
+    pub const PAGE_DOWN: u32 = 0xff56;
+    pub const END: u32 = 0xff57;
+    pub const KP_ENTER: u32 = 0xff8d;
+    pub const DELETE: u32 = 0xffff;
+    pub const TAB: u32 = 0xff09;
+    pub const LEFT_TAB: u32 = 0xfe20;
+    pub const LEFT: u32 = 0xff51;
+    pub const RIGHT: u32 = 0xff53;
+}
+
+/// Where the keys go.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Focus {
+    Composer,
+    /// A message is selected; letters act on it.
+    Messages,
+    /// Typing filters the chat list; Enter opens (or forwards to) a chat.
+    Filter,
+    /// Typing a search in the open chat.
+    Search,
+}
+
+#[derive(Default)]
+pub struct History {
+    /// Oldest first.
+    pub messages: Vec<Msg>,
+    /// Nothing older to load.
+    pub complete: bool,
+    /// An older page is on its way.
+    pub loading: bool,
+}
+
+/// What can be done to a message.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Act {
+    Reply,
+    Edit,
+    Forward,
+    Copy,
+    /// Its first link, in the browser.
+    OpenLink,
+    /// Its photo or file, downloaded, with its application.
+    Open,
+    Delete,
+}
+
+impl Act {
+    pub fn label(self, armed: bool) -> &'static str {
+        match self {
+            Act::Reply => "Rispondi",
+            Act::Edit => "Modifica",
+            Act::Forward => "Inoltra",
+            Act::Copy => "Copia il testo",
+            Act::OpenLink => "Apri il link",
+            Act::Open => "Apri il file",
+            Act::Delete if armed => "Elimina davvero",
+            Act::Delete => "Elimina",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Act::Reply => "r",
+            Act::Edit => "e",
+            Act::Forward => "f",
+            Act::Copy => "c",
+            Act::OpenLink | Act::Open => "o",
+            Act::Delete => "Canc",
+        }
+    }
+}
+
+/// The menu of a message, opened with the right button.
+pub struct Menu {
+    pub msg: i32,
+    /// Its top left corner, in the window.
+    pub at: (i32, i32),
+    pub acts: Vec<Act>,
+    pub hover: Option<usize>,
+}
+
+/// A desktop notification to show for a message that arrived.
+pub struct Notice {
+    pub chat: ChatId,
+    pub title: String,
+    pub body: String,
+}
+
+/// What a key did, besides changing the state.
+#[derive(Default)]
+pub struct Reaction {
+    pub cmds: Vec<Cmd>,
+    pub copy: Option<String>,
+    /// A link for the browser.
+    pub open: Option<String>,
+    pub paste: bool,
+    /// The key was for none of this.
+    pub unhandled: bool,
+}
+
+impl Reaction {
+    fn cmd(cmd: Cmd) -> Reaction {
+        Reaction { cmds: vec![cmd], ..Reaction::default() }
+    }
+}
+
+pub struct Chats {
+    pub list: Vec<Chat>,
+    pub open: Option<ChatId>,
+    pub history: HashMap<ChatId, History>,
+    pub focus: Focus,
+    pub composer: Editor,
+    /// The chat filter, or the search's query.
+    pub filter: Editor,
+    /// The highlighted entry of the list, while filtering or with no chat
+    /// open.
+    pub picked: usize,
+    pub folders: Vec<Folder>,
+    /// The folder shown (an index of `folders`, one past them the
+    /// archive), else all the chats.
+    pub folder: Option<usize>,
+    /// First entry of the list on screen.
+    pub list_top: usize,
+    pub selected: Option<i32>,
+    /// Rows of the message view scrolled up from the bottom.
+    pub scroll: usize,
+    pub reply: Option<i32>,
+    pub editing: Option<i32>,
+    /// Messages to forward once a chat is picked: from, ids.
+    pub forward: Option<(ChatId, Vec<i32>)>,
+    /// A search's results, newest first, shown instead of the history.
+    pub found: Option<(String, Vec<Msg>)>,
+    /// Delete pressed once on this message: once more deletes it.
+    pub confirm: Option<i32>,
+    /// A line for the user: what happened, or what a key will do.
+    pub note: Option<String>,
+    /// The window has the keyboard: what arrives in the open chat is read.
+    pub active: bool,
+    pub menu: Option<Menu>,
+    /// Pictures of messages, as downloaded.
+    pub pictures: HashMap<(ChatId, i32), Image>,
+    /// Pictures asked for.
+    wanted: HashSet<(ChatId, i32)>,
+    /// Notifications to show.
+    pub notices: Vec<Notice>,
+}
+
+fn lower(s: &str) -> String {
+    s.to_lowercase()
+}
+
+impl Chats {
+    pub fn new() -> Chats {
+        Chats {
+            list: Vec::new(),
+            open: None,
+            history: HashMap::new(),
+            focus: Focus::Composer,
+            composer: Editor::new(),
+            filter: Editor::new(),
+            picked: 0,
+            folders: Vec::new(),
+            folder: None,
+            list_top: 0,
+            selected: None,
+            scroll: 0,
+            reply: None,
+            editing: None,
+            forward: None,
+            found: None,
+            confirm: None,
+            note: None,
+            active: false,
+            menu: None,
+            pictures: HashMap::new(),
+            wanted: HashSet::new(),
+            notices: Vec::new(),
+        }
+    }
+
+    /// The window got or lost the keyboard; getting it reads the open chat.
+    pub fn set_active(&mut self, active: bool) -> Vec<Cmd> {
+        self.active = active;
+        match self.open {
+            Some(o) if active => self.open_chat(o),
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn chat(&self, id: ChatId) -> Option<&Chat> {
+        self.list.iter().find(|c| c.id == id)
+    }
+
+    fn chat_mut(&mut self, id: ChatId) -> Option<&mut Chat> {
+        self.list.iter_mut().find(|c| c.id == id)
+    }
+
+    /// The editor the keys type into.
+    pub fn editor(&mut self) -> &mut Editor {
+        match self.focus {
+            Focus::Filter | Focus::Search => &mut self.filter,
+            _ => &mut self.composer,
+        }
+    }
+
+    /// Indices of the list's chats shown: those whose name has the filter's
+    /// text (in all the chats), else the folder's (its pinned ones first)
+    /// or the archive, else all but the archived.
+    pub fn visible(&self) -> Vec<usize> {
+        let f = lower(self.filter.text().trim());
+        if self.focus == Focus::Filter && !f.is_empty() {
+            return (0..self.list.len()).filter(|i| lower(&self.list[*i].name).contains(&f)).collect();
+        }
+        let archive = self.folder == Some(self.folders.len());
+        let Some(folder) = self.folder.and_then(|k| self.folders.get(k)) else {
+            return (0..self.list.len()).filter(|i| self.list[*i].archived == archive).collect();
+        };
+        let pinned = folder.pinned.iter().filter_map(|id| self.list.iter().position(|c| c.id == *id));
+        let rest = (0..self.list.len()).filter(|i| folder.holds(&self.list[*i]) && !folder.pinned.contains(&self.list[*i].id));
+        pinned.chain(rest).collect()
+    }
+
+    /// The tabs over the list: all the chats, the folders, the archive if
+    /// it has chats; each with its number of chats with unread messages.
+    pub fn tabs(&self) -> Vec<(String, usize)> {
+        let unread = |f: Option<&Folder>, archived: bool| self.list.iter().filter(|c| c.unread > 0 && f.map_or(c.archived == archived, |f| f.holds(c))).count();
+        let mut tabs = vec![("Tutte".to_string(), unread(None, false))];
+        tabs.extend(self.folders.iter().map(|f| (f.title.clone(), unread(Some(f), false))));
+        if self.list.iter().any(|c| c.archived) {
+            tabs.push(("Archivio".to_string(), unread(None, true)));
+        }
+        tabs
+    }
+
+    /// Shows tab `k` (0 all the chats, then the folders, the archive).
+    pub fn set_folder(&mut self, k: usize) {
+        self.folder = k.checked_sub(1).filter(|f| *f < self.tabs().len() - 1);
+        (self.list_top, self.picked) = (0, 0);
+    }
+
+    fn step_folder(&mut self, delta: isize) {
+        let n = self.tabs().len() as isize;
+        let at = self.folder.map_or(0, |f| f as isize + 1);
+        self.set_folder((at + delta).rem_euclid(n) as usize);
+    }
+
+    /// Closes the open chat; the list's highlight goes to it.
+    fn close_chat(&mut self) {
+        let Some(o) = self.open.take() else { return };
+        self.picked = self.visible().iter().position(|i| self.list[*i].id == o).unwrap_or(0);
+        (self.selected, self.scroll, self.reply, self.editing, self.found, self.confirm, self.menu) = (None, 0, None, None, None, None, None);
+        if !self.composer.text().is_empty() {
+            self.composer = Editor::new();
+        }
+    }
+
+    /// The messages the view shows: the search's results (oldest first) or
+    /// the open chat's history.
+    pub fn shown(&self) -> Vec<&Msg> {
+        if let Some((_, found)) = &self.found {
+            return found.iter().rev().collect();
+        }
+        self.open.and_then(|c| self.history.get(&c)).map_or_else(Vec::new, |h| h.messages.iter().collect())
+    }
+
+    pub fn message(&self, id: i32) -> Option<&Msg> {
+        let chat = self.open?;
+        self.history.get(&chat)?.messages.iter().find(|m| m.id == id).or_else(|| self.found.as_ref()?.1.iter().find(|m| m.id == id && m.chat == chat))
+    }
+
+    /// Opens a chat: its history (once), and marks it read while the
+    /// window has the keyboard.
+    pub fn open_chat(&mut self, id: ChatId) -> Vec<Cmd> {
+        let mut cmds = Vec::new();
+        if self.open != Some(id) {
+            self.open = Some(id);
+            (self.selected, self.scroll, self.reply, self.editing, self.found, self.confirm) = (None, 0, None, None, None, None);
+            if let std::collections::hash_map::Entry::Vacant(e) = self.history.entry(id) {
+                e.insert(History { loading: true, ..History::default() });
+                cmds.push(Cmd::Open(id));
+            }
+        }
+        let active = self.active;
+        if let Some(c) = self.chat_mut(id).filter(|c| active && c.unread > 0) {
+            c.unread = 0;
+            cmds.push(Cmd::Read(id));
+        }
+        cmds
+    }
+
+    /// The previous (`delta` < 0) or next chat in the list shown; with none
+    /// open, the highlighted one.
+    pub fn step_chat(&mut self, delta: isize) -> Vec<Cmd> {
+        let shown = self.visible();
+        if shown.is_empty() {
+            return Vec::new();
+        }
+        let at = self.open.and_then(|o| shown.iter().position(|i| self.list[*i].id == o));
+        let to = match at {
+            Some(i) => (i as isize + delta).clamp(0, shown.len() as isize - 1) as usize,
+            None => self.picked.min(shown.len() - 1),
+        };
+        let id = self.list[shown[to]].id;
+        self.open_chat(id)
+    }
+
+    /// Keeps the open (or highlighted) chat between `top` and `top + rows`.
+    pub fn keep_listed(&mut self, rows: usize) {
+        let at = match self.open {
+            Some(o) if self.focus != Focus::Filter => self.visible().iter().position(|i| self.list[*i].id == o),
+            _ => Some(self.picked),
+        };
+        let Some(at) = at else { return };
+        if at < self.list_top {
+            self.list_top = at;
+        } else if rows > 0 && at >= self.list_top + rows {
+            self.list_top = at + 1 - rows;
+        }
+    }
+
+    /// A message arrived or changed: the history, the list's preview and
+    /// order, the unread count.
+    fn message_in(&mut self, m: Msg, cmds: &mut Vec<Cmd>) {
+        let chat = m.chat;
+        let open = self.open == Some(chat);
+        let mut fresh = false;
+        if let Some(h) = self.history.get_mut(&chat) {
+            match h.messages.iter().position(|x| x.id == m.id) {
+                Some(i) => h.messages[i] = m.clone(),
+                None => {
+                    let at = h.messages.partition_point(|x| x.id < m.id);
+                    fresh = at == h.messages.len();
+                    h.messages.insert(at, m.clone());
+                }
+            }
+        }
+        let Some(i) = self.list.iter().position(|c| c.id == chat) else {
+            cmds.push(Cmd::Chats);
+            return;
+        };
+        let newer = self.list[i].last.as_ref().is_none_or(|l| m.id >= l.id);
+        if newer {
+            let is_new = self.list[i].last.as_ref().is_none_or(|l| m.id > l.id);
+            self.list[i].last = Some(m.clone());
+            if is_new {
+                fresh = true;
+                let c = &self.list[i];
+                if !m.out && !c.muted && !(open && self.active) {
+                    let body = if c.kind == Kind::User || m.sender.is_empty() { m.preview() } else { format!("{}: {}", m.sender, m.preview()) };
+                    self.notices.push(Notice { chat, title: c.name.clone(), body });
+                }
+                if !m.out && !(open && self.active) {
+                    self.list[i].unread += 1;
+                }
+                // Up to the first chat that is not pinned (or the top, if pinned).
+                let c = self.list.remove(i);
+                let to = if c.pinned { 0 } else { self.list.iter().position(|x| !x.pinned).unwrap_or(self.list.len()) };
+                self.list.insert(to, c);
+            }
+        }
+        if open && self.active && fresh && !m.out {
+            cmds.push(Cmd::Read(chat));
+        }
+    }
+
+    /// Applies an event of the logged-in view; returns what it asks the
+    /// back end for.
+    pub fn apply(&mut self, e: Event) -> Vec<Cmd> {
+        let mut cmds = Vec::new();
+        match e {
+            Event::Chats(list) => self.list = list,
+            Event::Folders(folders) => {
+                let archive = self.folder == Some(self.folders.len());
+                let shown = self.folder.and_then(|k| self.folders.get(k)).map(|f| f.id);
+                self.folders = folders;
+                self.folder = if archive { Some(self.folders.len()) } else { shown.and_then(|id| self.folders.iter().position(|f| f.id == id)) };
+            }
+            Event::History { chat, messages, older } => {
+                let h = self.history.entry(chat).or_default();
+                h.loading = false;
+                if older {
+                    h.complete = messages.is_empty();
+                    let first = h.messages.first().map_or(i32::MAX, |m| m.id);
+                    let mut page: Vec<Msg> = messages.into_iter().filter(|m| m.id < first).collect();
+                    page.append(&mut h.messages);
+                    h.messages = page;
+                } else {
+                    h.complete = messages.len() < 50;
+                    h.messages = messages;
+                }
+            }
+            Event::Message(m) => self.message_in(m, &mut cmds),
+            Event::Deleted { chat, ids } => {
+                for (id, h) in self.history.iter_mut() {
+                    if chat.is_none_or(|c| c == *id) {
+                        h.messages.retain(|m| !ids.contains(&m.id));
+                    }
+                }
+                if self.selected.is_some_and(|s| ids.contains(&s)) {
+                    self.selected = None;
+                    self.focus = Focus::Composer;
+                }
+            }
+            Event::Unread { chat, count } => {
+                if let Some(c) = self.chat_mut(chat) {
+                    c.unread = count;
+                }
+            }
+            Event::Picture { chat, id, picture } => {
+                self.pictures.insert((chat, id), Image { width: picture.width, height: picture.height, rgba: picture.rgba });
+            }
+            Event::Found { chat, query, messages } if self.open == Some(chat) => {
+                self.note = Some(format!("{} risultati per «{query}»; Esc torna alla chat", messages.len()));
+                self.found = Some((query, messages));
+                self.selected = None;
+                self.scroll = 0;
+            }
+            _ => {}
+        }
+        cmds
+    }
+
+    /// Moves the message selection by `delta` (up is negative); at the top,
+    /// asks for the page before.
+    fn select(&mut self, delta: isize) -> Vec<Cmd> {
+        let ids: Vec<i32> = self.shown().iter().filter(|m| !m.service).map(|m| m.id).collect();
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let at = self.selected.and_then(|s| ids.iter().position(|i| *i == s)).unwrap_or(ids.len());
+        let to = at as isize + delta;
+        if to >= ids.len() as isize {
+            self.selected = None;
+            self.focus = Focus::Composer;
+            return Vec::new();
+        }
+        self.selected = Some(ids[to.max(0) as usize]);
+        self.confirm = None;
+        if to <= 0 { self.older() } else { Vec::new() }
+    }
+
+    /// Asks for the pictures of these messages of the open chat, once.
+    pub fn want_pictures(&mut self, ids: impl IntoIterator<Item = i32>) -> Vec<Cmd> {
+        let Some(chat) = self.open else { return Vec::new() };
+        let mut cmds = Vec::new();
+        for id in ids {
+            if self.message(id).is_some_and(|m| m.picture.is_some()) && self.wanted.insert((chat, id)) {
+                cmds.push(Cmd::Picture { chat, id });
+            }
+        }
+        cmds
+    }
+
+    /// What can be done to a message, in the menu's order.
+    pub fn acts(m: &Msg) -> Vec<Act> {
+        let mut acts = Vec::new();
+        if !m.links.is_empty() {
+            acts.push(Act::OpenLink);
+        }
+        if m.file {
+            acts.push(Act::Open);
+        }
+        acts.extend([Act::Reply, Act::Forward]);
+        if m.out && !m.service {
+            acts.push(Act::Edit);
+        }
+        if !m.text.is_empty() {
+            acts.push(Act::Copy);
+        }
+        acts.push(Act::Delete);
+        acts
+    }
+
+    /// Opens the menu of message `id` at `at`.
+    pub fn open_menu(&mut self, id: i32, at: (i32, i32)) {
+        let Some(m) = self.message(id) else { return };
+        let acts = Chats::acts(m);
+        (self.selected, self.focus, self.confirm) = (Some(id), Focus::Messages, None);
+        self.menu = Some(Menu { msg: id, at, acts, hover: None });
+    }
+
+    /// Does `act` to message `id`.
+    pub fn act(&mut self, id: i32, act: Act) -> Reaction {
+        self.menu = None;
+        let Some(m) = self.message(id).cloned() else { return Reaction::default() };
+        let cmds = match act {
+            Act::Reply => {
+                (self.reply, self.editing, self.selected, self.focus) = (Some(id), None, None, Focus::Composer);
+                Vec::new()
+            }
+            Act::Edit if m.out && !m.service => {
+                self.composer = Editor::new();
+                self.composer.insert_text(&m.text);
+                (self.editing, self.reply, self.selected, self.focus) = (Some(id), None, None, Focus::Composer);
+                Vec::new()
+            }
+            Act::Edit => Vec::new(),
+            Act::Forward => {
+                self.forward = Some((m.chat, vec![id]));
+                (self.selected, self.focus, self.filter, self.picked) = (None, Focus::Filter, Editor::new(), 0);
+                self.note = Some("inoltra a: scegli la chat, Invio".into());
+                Vec::new()
+            }
+            Act::Copy => return Reaction { copy: Some(m.text.clone()), ..Reaction::default() },
+            Act::OpenLink => return Reaction { open: m.links.first().map(|l| l.url.clone()), ..Reaction::default() },
+            Act::Open if m.file => {
+                self.note = Some("scarico il file…".into());
+                vec![Cmd::Download { chat: m.chat, id }]
+            }
+            Act::Open => Vec::new(),
+            Act::Delete => {
+                if self.confirm == Some(id) {
+                    self.confirm = None;
+                    vec![Cmd::Delete { chat: m.chat, ids: vec![id] }]
+                } else {
+                    self.confirm = Some(id);
+                    self.note = Some("Canc di nuovo per eliminare il messaggio".into());
+                    Vec::new()
+                }
+            }
+        };
+        Reaction { cmds, ..Reaction::default() }
+    }
+
+    fn menu_key(&mut self, sym: u32, enter: bool) -> Option<Reaction> {
+        let menu = self.menu.as_mut()?;
+        let n = menu.acts.len();
+        match sym {
+            key::ESCAPE => self.menu = None,
+            key::UP => menu.hover = Some(menu.hover.map_or(n - 1, |h| (h + n - 1) % n)),
+            key::DOWN => menu.hover = Some(menu.hover.map_or(0, |h| (h + 1) % n)),
+            _ if enter => {
+                let (id, act) = (menu.msg, menu.hover.map(|h| menu.acts[h]));
+                return Some(match act {
+                    Some(a) => self.menu_act(id, a),
+                    None => Reaction::default(),
+                });
+            }
+            _ => {
+                self.menu = None;
+                return None;
+            }
+        }
+        Some(Reaction::default())
+    }
+
+    /// An act chosen in the menu: Delete asks to be chosen twice, with the
+    /// menu kept open.
+    pub fn menu_act(&mut self, id: i32, act: Act) -> Reaction {
+        let armed = self.confirm == Some(id);
+        if act == Act::Delete && !armed {
+            self.confirm = Some(id);
+            return Reaction::default();
+        }
+        self.act(id, act)
+    }
+
+    /// The page before the oldest loaded, unless all is or one is coming.
+    pub fn older(&mut self) -> Vec<Cmd> {
+        let Some(chat) = self.open else { return Vec::new() };
+        if self.found.is_some() {
+            return Vec::new();
+        }
+        let Some(h) = self.history.get_mut(&chat) else { return Vec::new() };
+        if h.complete || h.loading {
+            return Vec::new();
+        }
+        let Some(first) = h.messages.first() else { return Vec::new() };
+        h.loading = true;
+        vec![Cmd::Older { chat, before: first.id }]
+    }
+
+    /// Enter in the composer: sends, or saves the edit.
+    fn submit(&mut self) -> Vec<Cmd> {
+        let Some(chat) = self.open else { return Vec::new() };
+        let text = self.composer.text().trim_end().to_string();
+        if text.trim().is_empty() {
+            return Vec::new();
+        }
+        self.composer = Editor::new();
+        self.scroll = 0;
+        match self.editing.take() {
+            Some(id) => vec![Cmd::Edit { chat, id, text }],
+            None => vec![Cmd::Send { chat, text, reply_to: self.reply.take() }],
+        }
+    }
+
+    /// A key; `sym` with the modifiers `m`, typing `text`.
+    pub fn key(&mut self, sym: u32, base: Option<u32>, text: Option<char>, m: u32) -> Reaction {
+        let (ctrl, shift, alt) = (m & mods::CTRL != 0, m & mods::SHIFT != 0, m & mods::ALT != 0);
+        let enter = matches!(sym, key::RETURN | key::KP_ENTER);
+        self.note = None;
+        if let Some(r) = self.menu_key(sym, enter) {
+            return r;
+        }
+        if ctrl && base == Some(0x66) {
+            self.focus = if shift { Focus::Search } else { Focus::Filter };
+            self.filter = Editor::new();
+            self.picked = 0;
+            return Reaction::default();
+        }
+        if (ctrl && matches!(sym, key::TAB | key::LEFT_TAB)) || (alt && matches!(sym, key::LEFT | key::RIGHT)) {
+            self.step_folder(if sym == key::LEFT_TAB || shift || sym == key::LEFT { -1 } else { 1 });
+            return Reaction::default();
+        }
+        if (alt && matches!(sym, key::UP | key::DOWN)) || (ctrl && matches!(sym, key::PAGE_UP | key::PAGE_DOWN)) {
+            let delta = if matches!(sym, key::UP | key::PAGE_UP) { -1 } else { 1 };
+            return Reaction { cmds: self.step_chat(delta), ..Reaction::default() };
+        }
+        if self.open.is_none() && self.focus == Focus::Composer {
+            return self.list_key(sym, text, ctrl || alt, enter);
+        }
+        match self.focus {
+            Focus::Filter => self.filter_key(sym, text, m, enter),
+            Focus::Search => self.search_key(sym, text, m, enter),
+            Focus::Messages => self.message_key(sym, base, ctrl),
+            Focus::Composer => self.composer_key(sym, text, m, enter, shift),
+        }
+    }
+
+    fn edit(editor: &mut Editor, sym: u32, text: Option<char>, m: u32) -> Reaction {
+        match editor.key(sym, text, m) {
+            Effect::Unhandled => Reaction { unhandled: true, ..Reaction::default() },
+            Effect::Done => Reaction::default(),
+            Effect::Copy(t) => Reaction { copy: Some(t), ..Reaction::default() },
+            Effect::Paste => Reaction { paste: true, ..Reaction::default() },
+        }
+    }
+
+    fn filter_key(&mut self, sym: u32, text: Option<char>, m: u32, enter: bool) -> Reaction {
+        let shown = self.visible();
+        match sym {
+            key::ESCAPE => {
+                self.focus = Focus::Composer;
+                self.forward = None;
+                return Reaction::default();
+            }
+            key::UP | key::DOWN => {
+                self.picked = if sym == key::UP { self.picked.saturating_sub(1) } else { (self.picked + 1).min(shown.len().saturating_sub(1)) };
+                return Reaction::default();
+            }
+            _ if enter => {
+                let Some(&i) = shown.get(self.picked) else { return Reaction::default() };
+                let to = self.list[i].id;
+                self.focus = Focus::Composer;
+                if let Some((from, ids)) = self.forward.take() {
+                    self.note = Some(format!("inoltrato a {}", self.list[i].name));
+                    let mut cmds = vec![Cmd::Forward { from, ids, to }];
+                    cmds.extend(self.open_chat(to));
+                    return Reaction { cmds, ..Reaction::default() };
+                }
+                return Reaction { cmds: self.open_chat(to), ..Reaction::default() };
+            }
+            _ => {}
+        }
+        let r = Chats::edit(&mut self.filter, sym, text, m);
+        self.picked = 0;
+        self.list_top = 0;
+        r
+    }
+
+    fn search_key(&mut self, sym: u32, text: Option<char>, m: u32, enter: bool) -> Reaction {
+        if sym == key::ESCAPE {
+            self.focus = Focus::Composer;
+            return Reaction::default();
+        }
+        if enter {
+            let query = self.filter.text().trim().to_string();
+            self.focus = Focus::Composer;
+            return match (self.open, query.is_empty()) {
+                (Some(chat), false) => {
+                    self.note = Some(format!("cerco «{query}»…"));
+                    Reaction::cmd(Cmd::Search { chat, query })
+                }
+                _ => Reaction::default(),
+            };
+        }
+        Chats::edit(&mut self.filter, sym, text, m)
+    }
+
+    fn message_key(&mut self, sym: u32, base: Option<u32>, ctrl: bool) -> Reaction {
+        let Some(id) = self.selected else {
+            self.focus = Focus::Composer;
+            return Reaction::default();
+        };
+        let Some(m) = self.message(id) else {
+            self.focus = Focus::Composer;
+            return Reaction::default();
+        };
+        let (out, service, links, file) = (m.out, m.service, !m.links.is_empty(), m.file);
+        let letter = base.map(|b| if (0x41..=0x5a).contains(&b) { b | 0x20 } else { b });
+        let cmds = match (sym, letter) {
+            (key::UP, _) => self.select(-1),
+            (key::DOWN, _) => self.select(1),
+            (key::PAGE_UP, _) => self.select(-10),
+            (key::PAGE_DOWN, _) => self.select(10),
+            (key::HOME, _) => self.select(-(1 << 20)),
+            (key::END | key::ESCAPE, _) => {
+                (self.selected, self.focus, self.confirm) = (None, Focus::Composer, None);
+                Vec::new()
+            }
+            (key::DELETE, _) => return self.act(id, Act::Delete),
+            (_, Some(0x63)) => return self.act(id, Act::Copy),
+            (_, Some(0x72)) if !ctrl => return self.act(id, Act::Reply),
+            (_, Some(0x65)) if !ctrl && out && !service => return self.act(id, Act::Edit),
+            (_, Some(0x66)) if !ctrl => return self.act(id, Act::Forward),
+            (_, Some(0x6f)) if !ctrl && links => return self.act(id, Act::OpenLink),
+            (_, Some(0x6f)) if !ctrl && file => return self.act(id, Act::Open),
+            _ => return Reaction { unhandled: true, ..Reaction::default() },
+        };
+        Reaction { cmds, ..Reaction::default() }
+    }
+
+    /// With no chat open: arrows move the highlight, Enter opens, a letter
+    /// starts the filter, Esc leaves the folder.
+    fn list_key(&mut self, sym: u32, text: Option<char>, modified: bool, enter: bool) -> Reaction {
+        let n = self.visible().len();
+        match sym {
+            key::UP => self.picked = self.picked.saturating_sub(1),
+            key::DOWN => self.picked = (self.picked + 1).min(n.saturating_sub(1)),
+            key::PAGE_UP => self.picked = self.picked.saturating_sub(10),
+            key::PAGE_DOWN => self.picked = (self.picked + 10).min(n.saturating_sub(1)),
+            key::HOME => self.picked = 0,
+            key::END => self.picked = n.saturating_sub(1),
+            key::ESCAPE if self.folder.is_some() => self.set_folder(0),
+            _ if enter => return Reaction { cmds: self.step_chat(0), ..Reaction::default() },
+            _ => match text.filter(|c| !modified && !c.is_control() && !c.is_whitespace()) {
+                Some(c) => {
+                    (self.focus, self.filter, self.picked) = (Focus::Filter, Editor::new(), 0);
+                    self.filter.insert_text(&c.to_string());
+                }
+                None => return Reaction { unhandled: true, ..Reaction::default() },
+            },
+        }
+        Reaction::default()
+    }
+
+    fn composer_key(&mut self, sym: u32, text: Option<char>, m: u32, enter: bool, shift: bool) -> Reaction {
+        let empty = self.composer.text().is_empty();
+        match sym {
+            _ if enter && !shift => return Reaction { cmds: self.submit(), ..Reaction::default() },
+            key::ESCAPE if self.found.is_some() => {
+                self.found = None;
+                self.scroll = 0;
+                return Reaction::default();
+            }
+            key::ESCAPE if self.reply.is_some() || self.editing.is_some() => {
+                if self.editing.take().is_some() {
+                    self.composer = Editor::new();
+                }
+                self.reply = None;
+                return Reaction::default();
+            }
+            key::UP if empty => {
+                self.focus = Focus::Messages;
+                return Reaction { cmds: self.select(-1), ..Reaction::default() };
+            }
+            key::PAGE_UP | key::PAGE_DOWN if empty => {
+                self.scroll_by(if sym == key::PAGE_UP { 10 } else { -10 });
+                return Reaction { cmds: if sym == key::PAGE_UP { self.older() } else { Vec::new() }, ..Reaction::default() };
+            }
+            key::BACKSPACE if empty && self.reply.is_some() => {
+                self.reply = None;
+                return Reaction::default();
+            }
+            key::ESCAPE => {
+                self.close_chat();
+                return Reaction::default();
+            }
+            _ => {}
+        }
+        if enter {
+            // Shift+Enter: a new line.
+            return Chats::edit(&mut self.composer, key::RETURN, None, 0);
+        }
+        Chats::edit(&mut self.composer, sym, text, m)
+    }
+
+    pub fn scroll_by(&mut self, rows: isize) {
+        self.scroll = (self.scroll as isize + rows).max(0) as usize;
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+
+    pub fn msg(chat: ChatId, id: i32, out: bool, text: &str) -> Msg {
+        Msg { chat, id, out, sender: if out { "Tu".into() } else { "Anna".into() }, date: 1_764_590_400 + id as i64 * 60, edited: false, text: text.into(), spans: Vec::new(), links: Vec::new(), media: None, file: false, picture: None, reply_to: None, forwarded: None, service: false }
+    }
+
+    pub fn chat(id: i64, name: &str, unread: i32) -> Chat {
+        let id = ChatId::user(id).unwrap();
+        Chat { id, name: name.into(), kind: ::tg::Kind::User, unread, pinned: false, muted: false, archived: false, contact: true, bot: false, last: Some(msg(id, 1, false, "ciao")) }
+    }
+
+    fn type_text(c: &mut Chats, s: &str) {
+        for ch in s.chars() {
+            c.key(ch as u32, Some(ch as u32), Some(ch), 0);
+        }
+    }
+
+    #[test]
+    fn opening_reads_and_loads_once() {
+        let mut c = Chats::new();
+        c.active = true;
+        assert!(c.apply(Event::Chats(vec![chat(1, "Anna", 2), chat(2, "Bruno", 0)])).is_empty());
+        assert_eq!(c.open, None);
+        let a = c.list[0].id;
+        let cmds = c.key(key::RETURN, Some(key::RETURN), None, 0);
+        assert!(matches!(cmds.cmds[..], [Cmd::Open(x), Cmd::Read(y)] if x == a && y == a));
+        assert_eq!(c.list[0].unread, 0);
+        let cmds = c.step_chat(1);
+        assert!(matches!(cmds[..], [Cmd::Open(_)]));
+        assert!(c.step_chat(-1).is_empty());
+    }
+
+    #[test]
+    fn unread_until_the_window_has_the_keyboard() {
+        let mut c = Chats::new();
+        c.apply(Event::Chats(vec![chat(1, "Anna", 2)]));
+        let a = c.list[0].id;
+        let cmds = c.open_chat(a);
+        assert!(matches!(cmds[..], [Cmd::Open(_)]));
+        c.apply(Event::Message(msg(a, 9, false, "ci sei?")));
+        assert_eq!(c.list[0].unread, 3);
+        assert!(matches!(c.set_active(true)[..], [Cmd::Read(_)]));
+        assert_eq!(c.list[0].unread, 0);
+        assert!(matches!(c.apply(Event::Message(msg(a, 10, false, "ok")))[..], [Cmd::Read(_)]));
+    }
+
+    #[test]
+    fn new_messages_reorder_and_count() {
+        let mut c = Chats::new();
+        c.apply(Event::Chats(vec![chat(1, "Anna", 0), chat(2, "Bruno", 0)]));
+        c.open_chat(c.list[0].id);
+        let b = c.list[1].id;
+        let cmds = c.apply(Event::Message(msg(b, 5, false, "nuovo")));
+        assert!(cmds.is_empty());
+        assert_eq!(c.list[0].id, b);
+        assert_eq!(c.list[0].unread, 1);
+        // An edit of an older message changes nothing in the list.
+        c.apply(Event::Message(msg(b, 3, false, "vecchio")));
+        assert_eq!(c.list[0].last.as_ref().unwrap().id, 5);
+    }
+
+    #[test]
+    fn send_reply_edit() {
+        let mut c = Chats::new();
+        c.apply(Event::Chats(vec![chat(1, "Anna", 0)]));
+        c.open_chat(c.list[0].id);
+        let a = c.list[0].id;
+        c.apply(Event::History { chat: a, messages: vec![msg(a, 1, false, "ciao"), msg(a, 2, true, "ehi")], older: false });
+        // Up selects the last message, r replies to it.
+        c.key(key::UP, Some(key::UP), None, 0);
+        assert_eq!(c.selected, Some(2));
+        c.key(key::UP, Some(key::UP), None, 0);
+        c.key(0x72, Some(0x72), Some('r'), 0);
+        type_text(&mut c, "va bene");
+        let r = c.key(key::RETURN, Some(key::RETURN), None, 0);
+        assert!(matches!(&r.cmds[..], [Cmd::Send { reply_to: Some(1), text, .. }] if text == "va bene"));
+        // e on one's own message edits it.
+        c.key(key::UP, Some(key::UP), None, 0);
+        c.key(0x65, Some(0x65), Some('e'), 0);
+        assert_eq!(c.composer.text(), "ehi");
+        type_text(&mut c, "!");
+        let r = c.key(key::RETURN, Some(key::RETURN), None, 0);
+        assert!(matches!(&r.cmds[..], [Cmd::Edit { id: 2, text, .. }] if text == "ehi!"));
+    }
+
+    #[test]
+    fn filter_and_forward() {
+        let mut c = Chats::new();
+        c.apply(Event::Chats(vec![chat(1, "Anna", 0), chat(2, "Bruno", 0)]));
+        c.open_chat(c.list[0].id);
+        let (a, b) = (c.list[0].id, c.list[1].id);
+        c.apply(Event::History { chat: a, messages: vec![msg(a, 7, false, "da inoltrare")], older: false });
+        c.key(key::UP, Some(key::UP), None, 0);
+        c.key(0x66, Some(0x66), Some('f'), 0);
+        assert_eq!(c.focus, Focus::Filter);
+        type_text(&mut c, "bru");
+        assert_eq!(c.visible(), vec![1]);
+        let r = c.key(key::RETURN, Some(key::RETURN), None, 0);
+        assert!(matches!(&r.cmds[..], [Cmd::Forward { from, ids, to }, Cmd::Open(_)] if *from == a && ids == &[7] && *to == b));
+        assert_eq!(c.open, Some(b));
+    }
+
+    #[test]
+    fn menu_and_notices() {
+        let mut c = Chats::new();
+        c.apply(Event::Chats(vec![chat(1, "Anna", 0), chat(2, "Bruno", 0)]));
+        c.open_chat(c.list[0].id);
+        let (a, b) = (c.list[0].id, c.list[1].id);
+        let mut m = msg(a, 7, true, "vedi https://example.org");
+        m.links = vec![::tg::Anchor { start: 5, end: 24, url: "https://example.org".into() }];
+        c.apply(Event::History { chat: a, messages: vec![m], older: false });
+        c.open_menu(7, (10, 10));
+        assert_eq!(c.menu.as_ref().unwrap().acts, [Act::OpenLink, Act::Reply, Act::Forward, Act::Edit, Act::Copy, Act::Delete]);
+        // Delete asks twice, the menu staying open.
+        assert!(c.menu_act(7, Act::Delete).cmds.is_empty());
+        assert!(c.menu.is_some());
+        assert!(matches!(c.menu_act(7, Act::Delete).cmds[..], [Cmd::Delete { .. }]));
+        assert!(c.menu.is_none());
+        c.open_menu(7, (10, 10));
+        let r = c.key(key::RETURN, Some(key::RETURN), None, 0);
+        assert!(c.menu.is_some() && r.open.is_none());
+        c.key(key::DOWN, Some(key::DOWN), None, 0);
+        assert_eq!(c.key(key::RETURN, Some(key::RETURN), None, 0).open.as_deref(), Some("https://example.org"));
+        // Only what arrives elsewhere, or with no keyboard, notifies.
+        c.active = true;
+        c.apply(Event::Message(msg(a, 8, false, "qui")));
+        c.apply(Event::Message(msg(b, 9, false, "altrove")));
+        assert_eq!(c.notices.len(), 1);
+        assert_eq!((c.notices[0].title.as_str(), c.notices[0].body.as_str()), ("Bruno", "altrove"));
+    }
+
+    #[test]
+    fn folders_and_escape() {
+        let mut c = Chats::new();
+        let mut list = vec![chat(1, "Anna", 0), chat(2, "Gruppo", 1), chat(3, "Vecchia", 0), chat(4, "Bruno", 0)];
+        list[1].kind = Kind::Group;
+        list[2].archived = true;
+        c.apply(Event::Chats(list));
+        let bruno = c.list[3].id;
+        let groups = Folder { id: 7, title: "Gruppi".into(), groups: true, pinned: vec![bruno], ..Folder::default() };
+        c.apply(Event::Folders(vec![groups]));
+        assert_eq!(c.visible(), [0, 1, 3]);
+        assert_eq!(c.tabs(), [("Tutte".to_string(), 1), ("Gruppi".to_string(), 1), ("Archivio".to_string(), 0)]);
+        c.key(key::TAB, Some(key::TAB), None, mods::CTRL);
+        assert_eq!(c.visible(), [3, 1]);
+        // Down, Enter: the group; Esc closes it, Esc again leaves the folder.
+        c.key(key::DOWN, Some(key::DOWN), None, 0);
+        c.key(key::RETURN, Some(key::RETURN), None, 0);
+        assert_eq!(c.open, Some(c.list[1].id));
+        c.key(key::ESCAPE, Some(key::ESCAPE), None, 0);
+        assert_eq!((c.open, c.picked, c.folder), (None, 1, Some(0)));
+        c.key(key::ESCAPE, Some(key::ESCAPE), None, 0);
+        assert_eq!(c.folder, None);
+        c.key(key::LEFT_TAB, Some(key::TAB), None, mods::CTRL | mods::SHIFT);
+        assert_eq!(c.visible(), [2]);
+        c.key(key::ESCAPE, Some(key::ESCAPE), None, 0);
+        // A letter with no chat open starts the filter, over all the chats.
+        c.key(0x76, Some(0x76), Some('v'), 0);
+        assert_eq!((c.focus, c.visible()), (Focus::Filter, vec![2]));
+    }
+
+    #[test]
+    fn older_pages_go_before() {
+        let mut c = Chats::new();
+        c.apply(Event::Chats(vec![chat(1, "Anna", 0)]));
+        c.open_chat(c.list[0].id);
+        let a = c.list[0].id;
+        let page: Vec<Msg> = (51..=100).map(|i| msg(a, i, false, "x")).collect();
+        c.apply(Event::History { chat: a, messages: page, older: false });
+        assert!(matches!(c.older()[..], [Cmd::Older { before: 51, .. }]));
+        assert!(c.older().is_empty());
+        c.apply(Event::History { chat: a, messages: (1..=50).map(|i| msg(a, i, false, "x")).collect(), older: true });
+        let ids: Vec<i32> = c.shown().iter().map(|m| m.id).collect();
+        assert_eq!(ids, (1..=100).collect::<Vec<_>>());
+    }
+}
