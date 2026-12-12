@@ -112,28 +112,32 @@ fn hint<'a>(hints: &'a Value, key: &str) -> Option<&'a Value> {
     })
 }
 
+fn connect() -> Option<Bus> {
+    match Bus::session_owning(NAME, 2 | 4) {
+        Ok(Some(bus)) => Some(bus),
+        Ok(None) => {
+            log!("notifications: another server owns {NAME}");
+            None
+        }
+        Err(e) => {
+            log!("notifications: {e}");
+            None
+        }
+    }
+}
+
 impl Notifier {
     /// Takes the bus name; without it (another server running, no session
     /// bus) notifications stay off.
     pub fn start() -> io::Result<Notifier> {
-        let bus = match Bus::session() {
-            Ok(mut bus) => match bus.request_name(NAME, 2 | 4) {
-                Ok(true) => Some(bus),
-                Ok(false) => {
-                    log!("notifications: another server owns {NAME}");
-                    None
-                }
-                Err(e) => {
-                    log!("notifications: {e}");
-                    None
-                }
-            },
-            Err(e) => {
-                log!("notifications: no session bus: {e}");
-                None
-            }
-        };
-        Notifier::with(bus, Vec::new(), 1)
+        Notifier::with(connect(), Vec::new(), 1)
+    }
+
+    /// The bus came back (dbus-broker restarted): the name again, the
+    /// notifications kept.
+    pub fn reconnect(&mut self) -> bool {
+        self.bus = connect();
+        self.bus.is_some()
     }
 
     fn with(bus: Option<Bus>, list: Vec<Notification>, next_id: u32) -> io::Result<Notifier> {

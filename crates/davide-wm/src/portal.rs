@@ -131,6 +131,20 @@ pub struct Portal {
     inhibits: HashMap<String, u32>,
 }
 
+fn connect() -> Option<Bus> {
+    match Bus::session_owning(NAME, 4) {
+        Ok(Some(bus)) => Some(bus),
+        Ok(None) => {
+            log!("portal: {NAME} is taken");
+            None
+        }
+        Err(e) => {
+            log!("portal: {e}");
+            None
+        }
+    }
+}
+
 fn dict(entries: Vec<(&str, Value)>) -> Value {
     Value::dict(entries)
 }
@@ -230,27 +244,13 @@ const INTROSPECTION: &str = r#"<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS 
 </node>"#;
 
 impl Portal {
-    /// Takes the portal's name; without a session bus or the name, the
-    /// portal stays off.
-    pub fn start() -> Portal {
-        let bus = match Bus::session() {
-            Ok(mut bus) => match bus.request_name(NAME, 4) {
-                Ok(true) => Some(bus),
-                Ok(false) => {
-                    log!("portal: {NAME} is taken");
-                    None
-                }
-                Err(e) => {
-                    log!("portal: {e}");
-                    None
-                }
-            },
-            Err(e) => {
-                log!("portal: no session bus: {e}");
-                None
-            }
-        };
-        Portal { bus, ..Portal::off() }
+    /// The bus came back (dbus-broker restarted): the name again. Requests
+    /// and inhibitors belonged to the old connections; casts go on.
+    pub fn reconnect(&mut self) -> bool {
+        self.bus = connect();
+        self.pending.clear();
+        self.inhibits.clear();
+        self.bus.is_some()
     }
 
     pub fn off() -> Portal {
@@ -678,7 +678,8 @@ mod tests {
         let mut daemon = Command::new("dbus-daemon").args(["--session", "--nofork", &format!("--address={addr}")]).spawn().unwrap();
         std::thread::sleep(Duration::from_millis(300));
         std::env::set_var("DBUS_SESSION_BUS_ADDRESS", &addr);
-        let mut portal = Portal::start();
+        let mut portal = Portal::off();
+        assert!(portal.reconnect());
         assert!(portal.bus.is_some());
         let server = std::thread::spawn(move || {
             let mut actions = 0;

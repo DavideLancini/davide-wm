@@ -224,6 +224,20 @@ fn attributes_value(a: &[(String, String)]) -> Value {
     Value::Array("{ss}".into(), a.iter().map(|(k, v)| Value::DictEntry(Box::new(Value::Str(k.clone())), Box::new(Value::Str(v.clone())))).collect())
 }
 
+fn connect() -> Option<Bus> {
+    match Bus::session_owning(NAME, 4) {
+        Ok(Some(bus)) => Some(bus),
+        Ok(None) => {
+            log!("secrets: {NAME} is taken");
+            None
+        }
+        Err(e) => {
+            log!("secrets: {e}");
+            None
+        }
+    }
+}
+
 fn attributes_of(v: Option<&Value>) -> Vec<(String, String)> {
     let Some(Value::Array(_, entries)) = v.map(Value::unwrap_variant) else { return Vec::new() };
     entries
@@ -265,24 +279,15 @@ impl Secrets {
     /// Takes the name; without a session bus or the name (gnome-keyring
     /// still running), the service stays off.
     pub fn start() -> Secrets {
-        let bus = match Bus::session() {
-            Ok(mut bus) => match bus.request_name(NAME, 4) {
-                Ok(true) => Some(bus),
-                Ok(false) => {
-                    log!("secrets: {NAME} is taken");
-                    None
-                }
-                Err(e) => {
-                    log!("secrets: {e}");
-                    None
-                }
-            },
-            Err(e) => {
-                log!("secrets: no session bus: {e}");
-                None
-            }
-        };
-        Secrets { bus, key: None, items: Vec::new(), next_id: 1, sessions: 0, held: Vec::new(), asking: false, fresh: true }
+        Secrets { bus: connect(), key: None, items: Vec::new(), next_id: 1, sessions: 0, held: Vec::new(), asking: false, fresh: true }
+    }
+
+    /// The bus came back (dbus-broker restarted): the name again, the store
+    /// still open. Calls held for the old connection have no one to answer.
+    pub fn reconnect(&mut self) -> bool {
+        self.bus = connect();
+        self.held.clear();
+        self.bus.is_some()
     }
 
     pub fn bus_fd(&self) -> Option<std::os::fd::RawFd> {
@@ -730,6 +735,16 @@ mod tests {
         let opened = unlock("pw".into()).unwrap().unwrap();
         assert_eq!(opened.items[0].secret, b"other");
         assert!(unlock("no".into()).unwrap().is_none());
+        // The bus restarts (dbus-broker killed): the name comes back, still open.
+        daemon.kill().unwrap();
+        daemon.wait().unwrap();
+        let _ = std::fs::remove_file(dir.join("bus"));
+        daemon = Command::new("dbus-daemon").args(["--session", "--nofork", &format!("--address={addr}")]).spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(s.dispatch().is_empty() && s.bus.is_none());
+        assert!(s.reconnect());
+        let (ok, out, asked) = run(&mut s, &["lookup", "app", "dwm"], "");
+        assert!(ok && !asked && out == "other", "{out}");
         assert!(run(&mut s, &["clear", "app", "dwm"], "").0);
         assert!(!run(&mut s, &["lookup", "app", "dwm"], "").0);
         daemon.kill().unwrap();

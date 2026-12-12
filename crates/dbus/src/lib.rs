@@ -642,6 +642,12 @@ impl Bus {
         !self.queue.is_empty()
     }
 
+    /// A session bus connection owning `name`; None when another owns it.
+    pub fn session_owning(name: &str, flags: u32) -> Result<Option<Bus>, Error> {
+        let mut bus = Bus::session()?;
+        Ok(bus.request_name(name, flags)?.then_some(bus))
+    }
+
     /// Asks for a well-known name; true when we are its primary owner.
     /// `flags`: 1 allow replacement, 2 replace existing, 4 do not queue.
     pub fn request_name(&mut self, name: &str, flags: u32) -> Result<bool, Error> {

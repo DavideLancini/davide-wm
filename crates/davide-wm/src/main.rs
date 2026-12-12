@@ -219,6 +219,8 @@ struct App {
     /// A polkit password to check: user, cookie, password.
     password_job: Option<agents::Job>,
     secrets: Option<secrets::Secrets>,
+    /// The session bus went away under us: our names are retaken.
+    bus_lost: bool,
     /// Background Wi-Fi work: true lists networks; a network connects.
     wifi_job: Option<Option<wifi::Network>>,
     /// Switch to the next CPU level (on the worker: it runs sudo).
@@ -1963,6 +1965,7 @@ fn new_app(backend: Backend, state: State, socket: Socket, ipc: ipc::Ipc, main_m
         agents: None,
         password_job: None,
         secrets: None,
+        bus_lost: false,
         wifi_job: None,
         cpu_job: false,
         jobs: Vec::new(),
@@ -2077,6 +2080,41 @@ impl App {
             ep.delete(x.conn.raw_fd());
         }
         xwm::stop(&mut self.state);
+    }
+
+    /// After the session bus went away (dbus-broker restarted, e.g. killed
+    /// for memory): takes the names back, keeping what they serve, so the
+    /// keyring, portal and notifications come back without a new session.
+    /// `lost`: a dispatch just found its connection closed. Retried on each
+    /// battery tick until every service is back.
+    fn check_bus(&mut self, ep: &Epoll, lost: bool) {
+        self.bus_lost |= lost;
+        if !self.bus_lost {
+            return;
+        }
+        let mut back = true;
+        if self.notifier.bus_fd().is_none() {
+            back &= self.notifier.reconnect();
+            if let Some(fd) = self.notifier.bus_fd() {
+                let _ = ep.add(fd, TOKEN_NOTIFY_BUS);
+            }
+        }
+        if let Some(s) = self.secrets.as_mut().filter(|s| s.bus_fd().is_none()) {
+            back &= s.reconnect();
+            if let Some(fd) = s.bus_fd() {
+                let _ = ep.add(fd, TOKEN_SECRETS);
+            }
+        }
+        if self.portal.bus_fd().is_none() {
+            back &= self.portal.reconnect();
+            if let Some(fd) = self.portal.bus_fd() {
+                let _ = ep.add(fd, TOKEN_PORTAL);
+            }
+        }
+        if back {
+            log!("session bus: names taken back");
+            self.bus_lost = false;
+        }
     }
 
     /// Stops Xwayland after two checks in a row without X clients; the
@@ -2283,6 +2321,9 @@ fn finish(mut app: App, renderer: Renderer, exe: PathBuf) -> io::Result<Ctx> {
     ep.add(bar.raw_fd(), TOKEN_BAR)?;
     ep.add(app.display.timer_fd(), TOKEN_IDLE)?;
     ep.add(app.notifier.timer_fd(), TOKEN_NOTIFY_TIMER)?;
+    if app.notifier.bus_fd().is_none() {
+        app.notifier.reconnect();
+    }
     if let Some(fd) = app.notifier.bus_fd() {
         ep.add(fd, TOKEN_NOTIFY_BUS)?;
     }
@@ -2303,8 +2344,12 @@ fn finish(mut app: App, renderer: Renderer, exe: PathBuf) -> io::Result<Ctx> {
         ep.add(fd, TOKEN_AGENTS)?;
     }
     // Also when the name was taken (gnome-keyring) before the last upgrade.
-    if agents_wanted && app.secrets.as_ref().is_none_or(|s| s.bus_fd().is_none()) {
-        app.secrets = Some(secrets::Secrets::start());
+    match app.secrets.as_mut() {
+        Some(s) if s.bus_fd().is_none() => {
+            s.reconnect();
+        }
+        None if agents_wanted => app.secrets = Some(secrets::Secrets::start()),
+        _ => {}
     }
     if let Some(fd) = app.secrets.as_ref().and_then(|s| s.bus_fd()) {
         ep.add(fd, TOKEN_SECRETS)?;
@@ -2313,7 +2358,7 @@ fn finish(mut app: App, renderer: Renderer, exe: PathBuf) -> io::Result<Ctx> {
         app.secrets_actions(vec![secrets::Action::Ask]);
     }
     if app.portal.bus_fd().is_none() {
-        app.portal = portal::Portal::start();
+        app.portal.reconnect();
     }
     if let Some(fd) = app.portal.bus_fd() {
         ep.add(fd, TOKEN_PORTAL)?;
@@ -2665,6 +2710,7 @@ fn run_loop(ctx: &mut Ctx) -> io::Result<()> {
                         }
                     }
                     app.sync_notices();
+                    app.check_bus(ep, app.notifier.bus_fd().is_none());
                 }
                 TOKEN_NOTIFY_TIMER => {
                     if app.notifier.expire() {
@@ -2693,11 +2739,13 @@ fn run_loop(ctx: &mut Ctx) -> io::Result<()> {
                 TOKEN_SECRETS => {
                     let actions = app.secrets.as_mut().map(|s| s.dispatch()).unwrap_or_default();
                     app.secrets_actions(actions);
+                    app.check_bus(ep, app.secrets.as_ref().is_some_and(|s| s.bus_fd().is_none()));
                 }
                 TOKEN_BATTERY => {
                     event_loop::read_timer(&app.battery_timer);
                     app.battery_tick();
                     app.xwayland_idle_check(ep);
+                    app.check_bus(ep, false);
                     // Freed memory inside the heap goes back to the system.
                     unsafe { libc::malloc_trim(0) };
                 }
@@ -2709,6 +2757,7 @@ fn run_loop(ctx: &mut Ctx) -> io::Result<()> {
                     for a in app.portal.dispatch() {
                         app.portal_action(a);
                     }
+                    app.check_bus(ep, app.portal.bus_fd().is_none());
                 }
                 TOKEN_XWAYLAND_READY => app.xwayland_ready(ep)?,
                 TOKEN_XWAYLAND_EXIT => app.xwayland_exited(ep)?,
