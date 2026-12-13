@@ -169,6 +169,8 @@ pub struct Reaction {
     pub paste: bool,
     pub play: Option<PlayCmd>,
     pub record: Option<RecCmd>,
+    /// The file chooser is wanted, to send files.
+    pub attach: bool,
     /// The key was for none of this.
     pub unhandled: bool,
 }
@@ -224,6 +226,8 @@ pub struct Chats {
     pub notices: Vec<Notice>,
     pub playback: Option<Playback>,
     pub recording: Option<Recording>,
+    /// Files are being dragged over the window.
+    pub dropping: bool,
 }
 
 fn lower(s: &str) -> String {
@@ -260,6 +264,7 @@ impl Chats {
             notices: Vec::new(),
             playback: None,
             recording: None,
+            dropping: false,
         }
     }
 
@@ -494,6 +499,7 @@ impl Chats {
             Event::Picture { chat, id, picture } => {
                 self.pictures.insert((chat, id), Image { width: picture.width, height: picture.height, rgba: picture.rgba });
             }
+            Event::Note(text) => self.note = (!text.is_empty()).then_some(text),
             Event::Avatar { chat, picture } => {
                 self.avatars.insert(chat, Image { width: picture.width, height: picture.height, rgba: picture.rgba });
             }
@@ -591,6 +597,21 @@ impl Chats {
             }
         }
         Reaction::default()
+    }
+
+    /// Sends files to the open chat: the composer's text is their caption,
+    /// the reply pending is theirs.
+    pub fn send_files(&mut self, files: Vec<PathBuf>) -> Vec<Cmd> {
+        let Some(chat) = self.open.filter(|_| self.editing.is_none() && self.recording.is_none()) else { return Vec::new() };
+        let files: Vec<PathBuf> = files.into_iter().filter(|p| p.is_file()).collect();
+        if files.is_empty() {
+            self.note = Some("niente da inviare: servono dei file".into());
+            return Vec::new();
+        }
+        let caption = self.composer.text().trim_end().to_string();
+        self.composer = Editor::new();
+        self.scroll = 0;
+        vec![Cmd::SendFiles { chat, files, caption, reply_to: self.reply.take() }]
     }
 
     /// The button beside the composer: sends the text, else records.
@@ -1084,6 +1105,31 @@ pub mod tests {
         let r = c.player_event(PlayEvent::Failed("formato non supportato".into()));
         assert_eq!(r.open.as_deref(), Some("/x/5.flac"));
         assert!(c.playback.is_none());
+    }
+
+    #[test]
+    fn files_go_to_the_open_chat_with_the_text_as_caption() {
+        let mut c = Chats::new();
+        c.apply(Event::Chats(vec![chat(1, "Anna", 0)]));
+        // No chat open: nowhere to send.
+        assert!(c.send_files(vec!["/etc/hostname".into()]).is_empty());
+        let a = c.list[0].id;
+        c.open_chat(a);
+        type_text(&mut c, "ecco");
+        c.reply = Some(3);
+        let cmds = c.send_files(vec!["/etc/hostname".into(), "/nonexistent/x".into()]);
+        match &cmds[..] {
+            [Cmd::SendFiles { files, caption, reply_to: Some(3), .. }] => assert_eq!((files.len(), caption.as_str()), (1, "ecco")),
+            other => panic!("{}", other.len()),
+        }
+        assert!(c.composer.text().is_empty() && c.reply.is_none());
+        // Directories and missing files are not files.
+        assert!(c.send_files(vec!["/etc".into()]).is_empty());
+        assert!(c.note.is_some());
+        c.apply(Event::Note("invio di x…".into()));
+        assert_eq!(c.note.as_deref(), Some("invio di x…"));
+        c.apply(Event::Note(String::new()));
+        assert!(c.note.is_none());
     }
 
     #[test]

@@ -40,6 +40,7 @@ const SPINNER: char = '\u{f110}';
 const MIC: char = '\u{f130}';
 const SEND: char = '\u{f1d8}';
 const CLOSE: char = '\u{f00d}';
+const CLIP: char = '\u{f0c6}';
 
 pub struct Layout {
     /// The folders' column.
@@ -63,6 +64,8 @@ pub struct Layout {
     pub composer: Rect,
     /// The round button beside the composer: send, or record.
     pub action: Rect,
+    /// The paperclip before it: send files.
+    pub attach: Rect,
     /// Dropping the recording, while one runs.
     pub cancel: Option<Rect>,
 }
@@ -86,7 +89,8 @@ pub fn layout(c: &Chats, (w, h): (i32, i32), (cw, ch): (i32, i32)) -> Layout {
     let header = (rx, 0, rwid, 2 * ch + 2 * PAD);
     let search = (c.focus == Focus::Search).then_some((rx + PAD, header.3, rwid - 2 * PAD, field_h));
     let composer_h = COMPOSER_ROWS * ch + 4;
-    let composer = (rx + PAD, h - PAD - composer_h, rwid - 3 * PAD - BUTTON, composer_h);
+    let attach = (rx + PAD, h - PAD - BUTTON, BUTTON, BUTTON);
+    let composer = (rx + 2 * PAD + BUTTON, h - PAD - composer_h, rwid - 4 * PAD - 2 * BUTTON, composer_h);
     let action = (composer.0 + composer.2 + PAD, h - PAD - BUTTON, BUTTON, BUTTON);
     let cancel = c.recording.is_some().then_some((composer.0 + PAD, composer.1 + (composer_h - 30) / 2, 30, 30));
     let bar = (c.reply.is_some() || c.editing.is_some()).then_some((rx + PAD, composer.1 - ch - 6, rwid - 2 * PAD, ch + 4));
@@ -105,6 +109,7 @@ pub fn layout(c: &Chats, (w, h): (i32, i32), (cw, ch): (i32, i32)) -> Layout {
         bar,
         composer,
         action,
+        attach,
         cancel,
     }
 }
@@ -804,6 +809,19 @@ pub fn draw(c: &mut Canvas, g: &mut Glyphs, chats: &Chats, size: (i32, i32), acc
         None => chats.composer.draw_round(c, g, l.composer, composer_focus, placeholder),
     }
     draw_action(c, g, chats, l.action);
+    let (ax, ay, ad, _) = l.attach;
+    c.disc(ax, ay, ad, None, theme::FIELD);
+    glyph(c, g, CLIP, (ax, ay, ad), ad / 2, theme::DIM);
+    if chats.dropping {
+        let (px, py, pw, ph) = (l.header.0, l.header.3, l.header.2, h - l.header.3);
+        for (x, y, w, h) in [(px + 4, py + 4, pw - 8, 3), (px + 4, py + ph - 7, pw - 8, 3), (px + 4, py + 4, 3, ph - 8), (px + pw - 7, py + 4, 3, ph - 8)] {
+            c.fill(x, y, w, h, theme::ACCENT);
+        }
+        let text = "Rilascia i file per inviarli";
+        let tw = cells(text) as i32 * cw;
+        c.fill_round(px + (pw - tw) / 2 - 16, py + ph / 2 - ch, tw + 32, 2 * ch, RADIUS, corner::ALL, theme::PILL);
+        g.draw_text(c, (px + (pw - tw) / 2, py + ph / 2 - ch / 2), text, usize::MAX, theme::ACCENT, true);
+    }
     if let Some(m) = &chats.menu {
         draw_menu(c, g, chats, m, size);
     }

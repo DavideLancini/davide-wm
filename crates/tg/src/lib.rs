@@ -65,6 +65,9 @@ pub enum Cmd {
     Download { chat: ChatId, id: i32 },
     /// The profile picture of a chat or of a sender.
     Avatar(ChatId),
+    /// Files sent one message each (a photo when it is a small picture),
+    /// the first with the caption and the reply.
+    SendFiles { chat: ChatId, files: Vec<PathBuf>, caption: String, reply_to: Option<i32> },
     /// A recorded voice message (an Ogg Opus file), sent.
     SendVoice { chat: ChatId, path: PathBuf, seconds: u32, waveform: Vec<u8>, reply_to: Option<i32> },
 }
@@ -108,6 +111,8 @@ pub enum Event {
     /// Messages matching a search, newest first.
     Found { chat: ChatId, query: String, messages: Vec<Msg> },
     Picture { chat: ChatId, id: i32, picture: Picture },
+    /// What the back end is doing for the user, or nothing (empty).
+    Note(String),
     /// A profile picture, a few dozen pixels across.
     Avatar { chat: ChatId, picture: Picture },
     /// A download is done, at this path.
@@ -302,6 +307,29 @@ async fn api(dir: &Path, cmds: &mut UnboundedReceiver<Cmd>, out: &Out) -> Option
                 Err(e) => out.send(Event::Error(e.to_string())),
             }
         }
+    }
+}
+
+/// A file's type from its name, for what Telegram shows each kind as.
+fn mime_of(path: &Path) -> &'static str {
+    match path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("png") => "image/png",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("mp4" | "m4v") => "video/mp4",
+        Some("mkv") => "video/x-matroska",
+        Some("webm") => "video/webm",
+        Some("mov") => "video/quicktime",
+        Some("mp3") => "audio/mpeg",
+        Some("ogg" | "oga" | "opus") => "audio/ogg",
+        Some("flac") => "audio/flac",
+        Some("m4a") => "audio/mp4",
+        Some("wav") => "audio/wav",
+        Some("pdf") => "application/pdf",
+        Some("zip") => "application/zip",
+        Some("txt" | "md" | "log") => "text/plain",
+        _ => "application/octet-stream",
     }
 }
 
@@ -516,6 +544,15 @@ impl Link {
                 let link = self.clone();
                 tokio::spawn(async move { link.avatar(chat).await });
             }
+            Cmd::SendFiles { chat, files, caption, reply_to } => {
+                let link = self.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = link.send_files(chat, files, caption, reply_to).await {
+                        link.out.send(Event::Note(String::new()));
+                        link.out.send(Event::Error(e));
+                    }
+                });
+            }
             Cmd::SendVoice { chat, path, seconds, waveform, reply_to } => {
                 let data = std::fs::read(&path).map_err(|e| e.to_string())?;
                 let name = path.file_name().map_or_else(|| "voice.ogg".into(), |n| n.to_string_lossy().into_owned());
@@ -576,7 +613,29 @@ impl Link {
         }
     }
 
-        /// The profile picture of `chat`, from the cache or downloaded into it.
+        /// Uploads and sends `files` to `chat`, one message each.
+    async fn send_files(&self, chat: ChatId, files: Vec<PathBuf>, caption: String, reply_to: Option<i32>) -> Result<(), String> {
+        let peer = self.peer(chat).await?;
+        for (k, path) in files.iter().enumerate() {
+            let name = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+            let size = std::fs::metadata(path).map_err(|e| format!("{name}: {e}"))?.len();
+            if !path.is_file() || size == 0 {
+                return Err(format!("{name}: non è un file da inviare"));
+            }
+            self.out.send(Event::Note(format!("invio di {name}…")));
+            let up = self.client.upload_file(path).await.map_err(|e| format!("{name}: {e}"))?;
+            let mime = mime_of(path);
+            let msg = InputMessage::new().text(if k == 0 { caption.as_str() } else { "" }).reply_to(if k == 0 { reply_to } else { None });
+            // Pictures up to 10 MB go as photos (compressed), the rest as files.
+            let msg = if mime.starts_with("image/") && mime != "image/gif" && size <= 10 << 20 { msg.photo(up) } else { msg.document(up).mime_type(mime) };
+            let m = self.client.send_message(peer, msg).await.map_err(|e| describe(&e))?;
+            self.out.send(Event::Message(chat::msg(&m)));
+        }
+        self.out.send(Event::Note(String::new()));
+        Ok(())
+    }
+
+    /// The profile picture of `chat`, from the cache or downloaded into it.
     /// A list's chats know their photo; a sender is asked about, at most
     /// once a day. Failures stay quiet: the chat keeps its initial.
     async fn avatar(&self, chat: ChatId) {
@@ -714,6 +773,13 @@ async fn login(client: &Client, hash: &str, cmds: &mut UnboundedReceiver<Cmd>, o
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn files_are_typed_by_their_names() {
+        assert_eq!(mime_of(Path::new("/a/Foto.JPG")), "image/jpeg");
+        assert_eq!(mime_of(Path::new("clip.mp4")), "video/mp4");
+        assert_eq!(mime_of(Path::new("archivio.tar.xz")), "application/octet-stream");
+    }
 
     /// Reaches Telegram with a made-up api_id: a fresh session gets its
     /// authorization key and asks for the phone number; Telegram refuses

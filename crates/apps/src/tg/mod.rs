@@ -86,15 +86,24 @@ pub struct Tg {
     player: Option<Player>,
     /// Records a voice message, while one is.
     recorder: Option<Recorder>,
+    /// The file chooser is wanted: the bus service asks it.
+    attach_wanted: bool,
+    /// The drag over the window that carries files: its offer.
+    drop: Option<u32>,
 }
 
 impl Default for Tg {
     fn default() -> Tg {
-        Tg { windows: Vec::new(), backend: None, step: Step::Starting, field: Editor::new(), error: None, chats: Chats::new(), notified: Vec::new(), notices: Vec::new(), player: None, recorder: None }
+        Tg { windows: Vec::new(), backend: None, step: Step::Starting, field: Editor::new(), error: None, chats: Chats::new(), notified: Vec::new(), notices: Vec::new(), player: None, recorder: None, attach_wanted: false, drop: None }
     }
 }
 
 impl Tg {
+    /// Whether the paperclip was pressed since last asked.
+    pub fn take_attach(&mut self) -> bool {
+        std::mem::take(&mut self.attach_wanted)
+    }
+
     pub fn take_notices(&mut self) -> Vec<Notice> {
         std::mem::take(&mut self.notices)
     }
@@ -199,9 +208,29 @@ impl Program for Tg {
     }
 
     fn pasted(c: &mut Client<Tg>, s: &mut State, surface: u32, kind: PasteKind, data: &[u8]) {
-        if let PasteKind::Text = kind {
-            c.tg_pasted(s, surface, data);
+        match kind {
+            PasteKind::Text => c.tg_pasted(s, surface, data),
+            PasteKind::Drop { offer, .. } => {
+                c.send(Msg::new(offer, wl_data_offer::req::FINISH));
+                c.send(Msg::new(offer, wl_data_offer::req::DESTROY));
+                c.offers.remove(&offer);
+                c.flush();
+                c.tg_files(s, "text/uri-list", data);
+            }
+            PasteKind::Files(mime) => c.tg_files(s, &mime, data),
         }
+    }
+
+    fn drag_enter(c: &mut Client<Tg>, s: &mut State, serial: u32, _surface: u32, _pos: (f64, f64), offer: u32) {
+        c.tg_drag_enter(s, serial, offer);
+    }
+
+    fn drag_leave(c: &mut Client<Tg>, s: &mut State) {
+        c.tg_drag_leave(s);
+    }
+
+    fn drag_drop(c: &mut Client<Tg>, s: &mut State) {
+        c.tg_drag_drop(s);
     }
 }
 
@@ -534,11 +563,83 @@ impl Client<Tg> {
         if r.paste {
             self.tg_paste(i);
         }
+        if r.attach {
+            self.app.attach_wanted = true;
+        }
         if let Some(p) = r.play {
             self.tg_play(p);
         }
         if let Some(rec) = r.record {
             self.tg_record(rec);
+        }
+    }
+
+    /// Files chosen, dropped or pasted: sent to the open chat.
+    pub(crate) fn tg_attached(&mut self, s: &mut State, paths: Vec<std::path::PathBuf>) {
+        for cmd in self.app.chats.send_files(paths) {
+            self.tg_send(cmd);
+        }
+        if !self.app.windows.is_empty() {
+            self.tg_damage(s, 0);
+        }
+    }
+
+    /// A paste or drop of `mime` data: a list of files, or an image.
+    fn tg_files(&mut self, s: &mut State, mime: &str, data: &[u8]) {
+        let files = match mime {
+            "image/png" | "image/jpeg" => {
+                let ext = if mime == "image/png" { "png" } else { "jpg" };
+                let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                let path = ::tg::cache().join("paste").join(format!("immagine-{stamp}.{ext}"));
+                match path.parent().map(std::fs::create_dir_all).transpose().and_then(|_| std::fs::write(&path, data)) {
+                    Ok(()) => vec![path],
+                    Err(e) => return self.app.chats.note = Some(format!("immagine: {e}")),
+                }
+            }
+            _ => {
+                let text = String::from_utf8_lossy(data);
+                let uris: Vec<String> = text.lines().map(str::trim).filter(|l| l.starts_with("file://")).map(str::to_string).collect();
+                crate::bus::paths(&uris)
+            }
+        };
+        self.tg_attached(s, files);
+    }
+
+    fn tg_drag_enter(&mut self, s: &mut State, serial: u32, offer: u32) {
+        let mimes = self.offers.get(&offer).cloned().unwrap_or_default();
+        let files = matches!(self.app.step, Step::Ready(_)) && self.app.chats.open.is_some() && mimes.iter().any(|m| m == "text/uri-list");
+        self.send(Msg::new(offer, wl_data_offer::req::ACCEPT).uint(serial).opt_str(files.then_some("text/uri-list")));
+        if files {
+            self.send(Msg::new(offer, wl_data_offer::req::SET_ACTIONS).uint(1).uint(1));
+        }
+        self.flush();
+        self.app.drop = files.then_some(offer);
+        self.app.chats.dropping = files;
+        if !self.app.windows.is_empty() {
+            self.tg_damage(s, 0);
+        }
+    }
+
+    fn tg_drag_leave(&mut self, s: &mut State) {
+        if let Some(offer) = self.app.drop.take() {
+            self.offers.remove(&offer);
+            self.send(Msg::new(offer, wl_data_offer::req::DESTROY));
+            self.flush();
+        }
+        self.app.chats.dropping = false;
+        if !self.app.windows.is_empty() {
+            self.tg_damage(s, 0);
+        }
+    }
+
+    fn tg_drag_drop(&mut self, s: &mut State) {
+        self.app.chats.dropping = false;
+        if let (Some(offer), Some(w)) = (self.app.drop.take(), self.app.windows.first()) {
+            let surface = w.surface;
+            self.receive(offer, "text/uri-list", surface, PasteKind::Drop { dest: std::path::PathBuf::new(), action: 1, offer });
+        }
+        if !self.app.windows.is_empty() {
+            self.tg_damage(s, 0);
         }
     }
 
@@ -665,8 +766,19 @@ impl Client<Tg> {
         }
         let Some(offer) = self.clipboard else { return };
         let mimes = self.offers.get(&offer).cloned().unwrap_or_default();
-        if let Some(mime) = TEXT_TYPES.into_iter().find(|m| mimes.iter().any(|x| x == m)) {
-            let surface = self.app.windows[i].surface;
+        let has = |m: &str| mimes.iter().any(|x| x == m);
+        let surface = self.app.windows[i].surface;
+        let chat = matches!(self.app.step, Step::Ready(_)) && self.app.chats.open.is_some();
+        // Files copied in a file manager, or a picture with no text with it, go to the chat.
+        if chat && has("x-special/gnome-copied-files") {
+            return self.receive(offer, "x-special/gnome-copied-files", surface, PasteKind::Files("text/uri-list".into()));
+        }
+        if chat && !TEXT_TYPES.into_iter().any(has) {
+            if let Some(mime) = ["image/png", "image/jpeg"].into_iter().find(|m| has(m)) {
+                return self.receive(offer, mime, surface, PasteKind::Files(mime.into()));
+            }
+        }
+        if let Some(mime) = TEXT_TYPES.into_iter().find(|m| has(m)) {
             self.receive(offer, mime, surface, PasteKind::Text);
         }
     }
@@ -779,6 +891,10 @@ impl Client<Tg> {
                     self.tg_send(cmd);
                 }
             }
+            return true;
+        }
+        if self.app.chats.open.is_some() && draw::contains(l.attach, x, y) {
+            self.app.attach_wanted = true;
             return true;
         }
         if self.app.chats.open.is_some() && draw::contains(l.action, x, y) {
@@ -1052,6 +1168,7 @@ mod tests {
             ("tg-none", Step::Ready("Davide Lancini".into()), None, ""),
             ("tg-group", Step::Ready("Davide Lancini".into()), None, ""),
             ("tg-rec", Step::Ready("Davide Lancini".into()), None, ""),
+            ("tg-drop", Step::Ready("Davide Lancini".into()), None, ""),
         ];
         for (name, step, error, text) in shots {
             a.app.test_step(step, error);
@@ -1061,12 +1178,16 @@ mod tests {
             if name == "tg-none" {
                 a.app.test_close();
             }
-            if name == "tg-group" || name == "tg-rec" {
+            if name == "tg-group" || name == "tg-rec" || name == "tg-drop" {
                 a.app.test_close();
                 a.app.test_group();
             }
             if name == "tg-rec" {
                 a.app.test_recording();
+            }
+            if name == "tg-drop" {
+                a.app.chats.dropping = true;
+                a.app.chats.note = Some("invio di relazione.pdf…".into());
             }
             a.tg_configure(&mut s, 0, 1);
             a.app.test_type(text);
