@@ -3,10 +3,12 @@
 //! keys come in as keysyms, commands for the back end go out.
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 
 use ::tg::{Chat, ChatId, Cmd, Event, Folder, Kind, Msg};
 use files::png::Image;
 
+use crate::audio::{PlayEvent, RecordEvent};
 use crate::keyboard::mods;
 use crate::textedit::{Editor, Effect};
 
@@ -50,9 +52,58 @@ pub struct History {
     pub loading: bool,
 }
 
+/// What the sound player is asked to do.
+#[derive(Debug, PartialEq)]
+pub enum PlayCmd {
+    Play(PathBuf),
+    Pause,
+    Resume,
+    Seek(f64),
+    Stop,
+}
+
+/// What the recorder is asked to do.
+#[derive(Debug, PartialEq)]
+pub enum RecCmd {
+    Start,
+    /// Stop, and send what was recorded.
+    Finish,
+    Cancel,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PlayState {
+    /// The file is being downloaded.
+    Loading,
+    Playing,
+    Paused,
+}
+
+/// The audio message being played (one at a time).
+pub struct Playback {
+    pub chat: ChatId,
+    pub id: i32,
+    pub state: PlayState,
+    /// Seconds played, and in all.
+    pub pos: f64,
+    pub total: f64,
+    path: Option<PathBuf>,
+}
+
+/// The voice message being recorded.
+pub struct Recording {
+    pub chat: ChatId,
+    pub reply_to: Option<i32>,
+    pub secs: f64,
+    /// How loud each recent moment was, 0–1, the last 100 ms each.
+    pub levels: Vec<f32>,
+}
+
 /// What can be done to a message.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Act {
+    /// Plays or pauses its audio.
+    Play,
     Reply,
     Edit,
     Forward,
@@ -67,6 +118,7 @@ pub enum Act {
 impl Act {
     pub fn label(self, armed: bool) -> &'static str {
         match self {
+            Act::Play => "Riproduci / pausa",
             Act::Reply => "Rispondi",
             Act::Edit => "Modifica",
             Act::Forward => "Inoltra",
@@ -80,6 +132,7 @@ impl Act {
 
     pub fn key(self) -> &'static str {
         match self {
+            Act::Play => "Spazio",
             Act::Reply => "r",
             Act::Edit => "e",
             Act::Forward => "f",
@@ -114,6 +167,8 @@ pub struct Reaction {
     /// A link for the browser.
     pub open: Option<String>,
     pub paste: bool,
+    pub play: Option<PlayCmd>,
+    pub record: Option<RecCmd>,
     /// The key was for none of this.
     pub unhandled: bool,
 }
@@ -167,6 +222,8 @@ pub struct Chats {
     avatars_wanted: HashSet<ChatId>,
     /// Notifications to show.
     pub notices: Vec<Notice>,
+    pub playback: Option<Playback>,
+    pub recording: Option<Recording>,
 }
 
 fn lower(s: &str) -> String {
@@ -201,6 +258,8 @@ impl Chats {
             avatars: HashMap::new(),
             avatars_wanted: HashSet::new(),
             notices: Vec::new(),
+            playback: None,
+            recording: None,
         }
     }
 
@@ -449,6 +508,135 @@ impl Chats {
         cmds
     }
 
+    /// Plays or pauses the audio of message `id`; another one starts over.
+    pub fn toggle_audio(&mut self, id: i32) -> Reaction {
+        let Some(m) = self.message(id).cloned() else { return Reaction::default() };
+        let Some(a) = &m.audio else { return Reaction::default() };
+        if let Some(p) = self.playback.as_mut().filter(|p| p.chat == m.chat && p.id == id) {
+            let play = match p.state {
+                PlayState::Playing => PlayCmd::Pause,
+                PlayState::Paused => PlayCmd::Resume,
+                PlayState::Loading => return Reaction::default(),
+            };
+            p.state = if play == PlayCmd::Pause { PlayState::Paused } else { PlayState::Playing };
+            return Reaction { play: Some(play), ..Reaction::default() };
+        }
+        self.playback = Some(Playback { chat: m.chat, id, state: PlayState::Loading, pos: 0.0, total: a.seconds as f64, path: None });
+        Reaction { cmds: vec![Cmd::Download { chat: m.chat, id }], play: Some(PlayCmd::Stop), ..Reaction::default() }
+    }
+
+    /// A click on the waveform of message `id`, `frac` of the way along.
+    pub fn seek_audio(&mut self, id: i32, frac: f64) -> Reaction {
+        match self.playback.as_mut().filter(|p| p.id == id && p.state != PlayState::Loading) {
+            Some(p) => {
+                p.pos = frac.clamp(0.0, 1.0) * p.total;
+                Reaction { play: Some(PlayCmd::Seek(p.pos)), ..Reaction::default() }
+            }
+            None => self.toggle_audio(id),
+        }
+    }
+
+    /// The file of an audio message arrived: true if it is to be played.
+    pub fn take_loading(&mut self, chat: ChatId, id: i32, path: &std::path::Path) -> bool {
+        match self.playback.as_mut().filter(|p| p.chat == chat && p.id == id && p.state == PlayState::Loading) {
+            Some(p) => {
+                p.path = Some(path.to_path_buf());
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// What the player reports.
+    pub fn player_event(&mut self, e: PlayEvent) -> Reaction {
+        match e {
+            PlayEvent::Started { total } => {
+                if let Some(p) = &mut self.playback {
+                    p.state = PlayState::Playing;
+                    p.pos = 0.0;
+                    if total > 0.0 {
+                        p.total = total;
+                    }
+                }
+            }
+            PlayEvent::Position(t) => {
+                if let Some(p) = &mut self.playback {
+                    p.pos = t;
+                }
+            }
+            PlayEvent::Paused(paused) => {
+                if let Some(p) = &mut self.playback {
+                    p.state = if paused { PlayState::Paused } else { PlayState::Playing };
+                }
+            }
+            PlayEvent::Ended => {
+                if let Some(p) = self.playback.take() {
+                    // A voice message is followed by the next one, as in the other clients.
+                    let next = self.history.get(&p.chat).and_then(|h| {
+                        let at = h.messages.iter().position(|m| m.id == p.id)?;
+                        h.messages.get(at + 1).filter(|m| !m.out && m.audio.as_ref().is_some_and(|a| a.voice)).map(|m| m.id)
+                    });
+                    if let Some(id) = next.filter(|_| p.total > 0.0) {
+                        return self.toggle_audio(id);
+                    }
+                }
+            }
+            PlayEvent::Failed(why) => {
+                let path = self.playback.take().and_then(|p| p.path);
+                match path.filter(|_| why.starts_with("formato")) {
+                    // Not one of ours: the file's own application.
+                    Some(path) => return Reaction { open: Some(path.to_string_lossy().into_owned()), ..Reaction::default() },
+                    None => self.note = Some(why),
+                }
+            }
+        }
+        Reaction::default()
+    }
+
+    /// The button beside the composer: sends the text, else records.
+    pub fn action_button(&mut self) -> Reaction {
+        if self.recording.is_some() {
+            return Reaction { record: Some(RecCmd::Finish), ..Reaction::default() };
+        }
+        if !self.composer.text().trim().is_empty() {
+            return Reaction { cmds: self.submit(), ..Reaction::default() };
+        }
+        let Some(chat) = self.open.filter(|_| self.editing.is_none()) else { return Reaction::default() };
+        self.recording = Some(Recording { chat, reply_to: self.reply.take(), secs: 0.0, levels: Vec::new() });
+        Reaction { record: Some(RecCmd::Start), play: Some(PlayCmd::Stop), ..Reaction::default() }
+    }
+
+    pub fn record_cancel(&mut self) -> Reaction {
+        self.recording = None;
+        Reaction { record: Some(RecCmd::Cancel), ..Reaction::default() }
+    }
+
+    /// What the recorder reports; a finished recording goes out.
+    pub fn record_event(&mut self, e: RecordEvent) -> Vec<Cmd> {
+        match e {
+            RecordEvent::Level { secs, level } => {
+                if let Some(r) = &mut self.recording {
+                    r.secs = secs;
+                    r.levels.push(level);
+                    let extra = r.levels.len().saturating_sub(100);
+                    r.levels.drain(..extra);
+                }
+            }
+            RecordEvent::Done { path, seconds, waveform } => match self.recording.take() {
+                Some(r) => return vec![Cmd::SendVoice { chat: r.chat, path, seconds, waveform, reply_to: r.reply_to }],
+                None => {
+                    let _ = std::fs::remove_file(path);
+                }
+            },
+            RecordEvent::Cancelled => self.recording = None,
+            RecordEvent::Failed(why) => {
+                self.recording = None;
+                self.note = Some(why);
+            }
+        }
+        Vec::new()
+    }
+
     /// Moves the message selection by `delta` (up is negative); at the top,
     /// asks for the page before.
     fn select(&mut self, delta: isize) -> Vec<Cmd> {
@@ -491,6 +679,9 @@ impl Chats {
         if !m.links.is_empty() {
             acts.push(Act::OpenLink);
         }
+        if m.audio.is_some() {
+            acts.push(Act::Play);
+        }
         if m.file {
             acts.push(Act::Open);
         }
@@ -518,6 +709,7 @@ impl Chats {
         self.menu = None;
         let Some(m) = self.message(id).cloned() else { return Reaction::default() };
         let cmds = match act {
+            Act::Play => return self.toggle_audio(id),
             Act::Reply => {
                 (self.reply, self.editing, self.selected, self.focus) = (Some(id), None, None, Focus::Composer);
                 Vec::new()
@@ -627,6 +819,16 @@ impl Chats {
         if let Some(r) = self.menu_key(sym, enter) {
             return r;
         }
+        if self.recording.is_some() {
+            return match sym {
+                _ if enter => Reaction { record: Some(RecCmd::Finish), ..Reaction::default() },
+                key::ESCAPE => self.record_cancel(),
+                _ => Reaction::default(),
+            };
+        }
+        if ctrl && base == Some(0x72) && self.open.is_some() {
+            return self.action_button();
+        }
         if ctrl && base == Some(0x66) {
             self.focus = if shift { Focus::Search } else { Focus::Filter };
             self.filter = Editor::new();
@@ -721,7 +923,7 @@ impl Chats {
             self.focus = Focus::Composer;
             return Reaction::default();
         };
-        let (out, service, links, file) = (m.out, m.service, !m.links.is_empty(), m.file);
+        let (out, service, links, file, audio) = (m.out, m.service, !m.links.is_empty(), m.file, m.audio.is_some());
         let letter = base.map(|b| if (0x41..=0x5a).contains(&b) { b | 0x20 } else { b });
         let cmds = match (sym, letter) {
             (key::UP, _) => self.select(-1),
@@ -734,6 +936,7 @@ impl Chats {
                 Vec::new()
             }
             (key::DELETE, _) => return self.act(id, Act::Delete),
+            (0x20, _) if audio => return self.toggle_audio(id),
             (_, Some(0x63)) => return self.act(id, Act::Copy),
             (_, Some(0x72)) if !ctrl => return self.act(id, Act::Reply),
             (_, Some(0x65)) if !ctrl && out && !service => return self.act(id, Act::Edit),
@@ -832,6 +1035,78 @@ pub mod tests {
         for ch in s.chars() {
             c.key(ch as u32, Some(ch as u32), Some(ch), 0);
         }
+    }
+
+    fn voice(chat: ChatId, id: i32, out: bool) -> Msg {
+        let mut m = msg(chat, id, out, "");
+        m.audio = Some(::tg::Audio { voice: true, seconds: 5, title: String::new(), waveform: vec![3; 10] });
+        m.file = true;
+        m
+    }
+
+    #[test]
+    fn audio_plays_after_its_download_and_goes_on_to_the_next() {
+        let mut c = Chats::new();
+        c.apply(Event::Chats(vec![chat(1, "Anna", 0)]));
+        let a = c.list[0].id;
+        c.open_chat(a);
+        c.apply(Event::History { chat: a, messages: vec![voice(a, 5, false), voice(a, 6, false), voice(a, 7, true)], older: false });
+        let r = c.toggle_audio(5);
+        assert!(matches!(&r.cmds[..], [Cmd::Download { id: 5, .. }]));
+        assert_eq!(c.playback.as_ref().map(|p| p.state), Some(PlayState::Loading));
+        // Asking again while it downloads does nothing; another file's arrival is not ours.
+        assert!(c.toggle_audio(5).cmds.is_empty());
+        assert!(!c.take_loading(a, 6, std::path::Path::new("/x/6.ogg")));
+        assert!(c.take_loading(a, 5, std::path::Path::new("/x/5.ogg")));
+        c.player_event(PlayEvent::Started { total: 4.5 });
+        assert_eq!(c.playback.as_ref().map(|p| (p.state, p.total)), Some((PlayState::Playing, 4.5)));
+        assert_eq!(c.toggle_audio(5).play, Some(PlayCmd::Pause));
+        assert_eq!(c.toggle_audio(5).play, Some(PlayCmd::Resume));
+        assert_eq!(c.seek_audio(5, 0.5).play, Some(PlayCmd::Seek(2.25)));
+        // The end starts the next incoming voice message, not one of ours.
+        let r = c.player_event(PlayEvent::Ended);
+        assert!(matches!(&r.cmds[..], [Cmd::Download { id: 6, .. }]));
+        c.take_loading(a, 6, std::path::Path::new("/x/6.ogg"));
+        c.player_event(PlayEvent::Started { total: 5.0 });
+        assert!(c.player_event(PlayEvent::Ended).cmds.is_empty());
+        assert!(c.playback.is_none());
+    }
+
+    #[test]
+    fn an_unsupported_file_goes_to_its_application() {
+        let mut c = Chats::new();
+        c.apply(Event::Chats(vec![chat(1, "Anna", 0)]));
+        let a = c.list[0].id;
+        c.open_chat(a);
+        c.apply(Event::History { chat: a, messages: vec![voice(a, 5, false)], older: false });
+        c.toggle_audio(5);
+        c.take_loading(a, 5, std::path::Path::new("/x/5.flac"));
+        let r = c.player_event(PlayEvent::Failed("formato non supportato".into()));
+        assert_eq!(r.open.as_deref(), Some("/x/5.flac"));
+        assert!(c.playback.is_none());
+    }
+
+    #[test]
+    fn the_button_sends_text_else_records_a_voice_message() {
+        let mut c = Chats::new();
+        c.apply(Event::Chats(vec![chat(1, "Anna", 0)]));
+        let a = c.list[0].id;
+        c.open_chat(a);
+        type_text(&mut c, "ciao");
+        assert!(matches!(&c.action_button().cmds[..], [Cmd::Send { text, .. }] if text == "ciao"));
+        // Empty: it records, and the keys now end it.
+        let r = c.action_button();
+        assert_eq!((r.record, c.recording.is_some()), (Some(RecCmd::Start), true));
+        assert_eq!(c.key(0x61, Some(0x61), Some('a'), 0).record, None);
+        assert!(c.composer.text().is_empty());
+        assert_eq!(c.key(key::RETURN, Some(key::RETURN), None, 0).record, Some(RecCmd::Finish));
+        let done = RecordEvent::Done { path: "/x/v.ogg".into(), seconds: 3, waveform: vec![1, 2] };
+        assert!(matches!(&c.record_event(done)[..], [Cmd::SendVoice { seconds: 3, .. }]));
+        assert!(c.recording.is_none());
+        // Esc drops it.
+        c.action_button();
+        assert_eq!(c.key(key::ESCAPE, Some(key::ESCAPE), None, 0).record, Some(RecCmd::Cancel));
+        assert!(c.recording.is_none());
     }
 
     #[test]

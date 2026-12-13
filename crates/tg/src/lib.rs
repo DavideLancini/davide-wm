@@ -131,7 +131,7 @@ pub fn dir() -> PathBuf {
 }
 
 /// The download directory, `$XDG_CACHE_HOME/davide-apps/tg`.
-fn cache() -> PathBuf {
+pub fn cache() -> PathBuf {
     let cache = std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
@@ -526,6 +526,7 @@ impl Link {
                     .attribute(Attribute::Voice { duration: Duration::from_secs(seconds as u64), waveform: Some(pack_waveform(&waveform)) })
                     .reply_to(reply_to);
                 let m = self.client.send_message(self.peer(chat).await?, msg).await.map_err(e)?;
+                let _ = std::fs::remove_file(&path);
                 self.out.send(Event::Message(chat::msg(&m)));
             }
             Cmd::Download { chat, id } => {

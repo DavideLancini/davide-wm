@@ -17,6 +17,7 @@ pub fn program() -> String {
     std::path::Path::new(&arg).file_name().map_or_else(|| "apps".into(), |n| n.to_string_lossy().into_owned())
 }
 
+pub mod audio;
 pub mod bus;
 pub mod canvas;
 pub mod client;

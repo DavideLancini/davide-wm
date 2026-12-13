@@ -14,13 +14,14 @@ use std::time::{Duration, Instant};
 use ::tg::{ChatId, Cmd, Event};
 use wire::*;
 
+use crate::audio::{Player, Recorder};
 use crate::client::{quote, Client, PasteKind, Program, State};
 use crate::canvas::Canvas;
 use crate::glyphs::Glyphs;
 use crate::keyboard::mods;
 use crate::textedit::{Editor, Effect};
 use crate::theme;
-use chats::{Chats, Focus, Reaction};
+use chats::{Chats, Focus, PlayCmd, Reaction, RecCmd};
 
 const APP_ID: &str = "davide-tg";
 const TITLE: &str = "Telegram";
@@ -81,11 +82,15 @@ pub struct Tg {
     /// Chats notified about; a notification's key is the index.
     notified: Vec<ChatId>,
     notices: Vec<Notice>,
+    /// Plays audio messages; started the first time one does.
+    player: Option<Player>,
+    /// Records a voice message, while one is.
+    recorder: Option<Recorder>,
 }
 
 impl Default for Tg {
     fn default() -> Tg {
-        Tg { windows: Vec::new(), backend: None, step: Step::Starting, field: Editor::new(), error: None, chats: Chats::new(), notified: Vec::new(), notices: Vec::new() }
+        Tg { windows: Vec::new(), backend: None, step: Step::Starting, field: Editor::new(), error: None, chats: Chats::new(), notified: Vec::new(), notices: Vec::new(), player: None, recorder: None }
     }
 }
 
@@ -180,12 +185,16 @@ impl Program for Tg {
         c.tg_active(active);
     }
 
-    /// The back end's wake-up pipe, while it runs.
+    /// The wake-up pipes of the back end, the player and the recorder.
     fn fds(&self) -> Vec<std::os::fd::RawFd> {
-        self.backend.as_ref().map(::tg::Tg::fd).into_iter().collect()
+        let sound = self.player.as_ref().map(Player::fd).into_iter().chain(self.recorder.as_ref().map(Recorder::fd));
+        self.backend.as_ref().map(::tg::Tg::fd).into_iter().chain(sound).collect()
     }
 
-    fn fd_ready(c: &mut Client<Tg>, s: &mut State, _fd: std::os::fd::RawFd) {
+    fn fd_ready(c: &mut Client<Tg>, s: &mut State, fd: std::os::fd::RawFd) {
+        if c.app.player.as_ref().is_some_and(|p| p.fd() == fd) || c.app.recorder.as_ref().is_some_and(|r| r.fd() == fd) {
+            return c.tg_sound(s);
+        }
         c.tg_ready(s);
     }
 
@@ -405,6 +414,10 @@ impl Client<Tg> {
         self.destroy_toplevel(s, (w.surface, w.xdg, w.toplevel));
         let c = &mut self.app.chats;
         (c.active, c.menu) = (false, None);
+        if c.recording.is_some() {
+            let r = c.record_cancel();
+            self.tg_react(0, r);
+        }
         if !matches!(self.app.step, Step::Ready(_)) {
             self.tg_disconnect();
         }
@@ -459,7 +472,10 @@ impl Client<Tg> {
                 t.set_step(Step::Ready(name));
             }
             Event::Error(e) => t.error = Some(e),
-            Event::Downloaded { path, .. } => {
+            Event::Downloaded { chat, id, path } => {
+                if t.chats.take_loading(chat, id, &path) {
+                    return self.tg_play(PlayCmd::Play(path));
+                }
                 t.chats.note = None;
                 self.spawn(&format!("xdg-open {}", quote(&path.to_string_lossy())));
             }
@@ -517,6 +533,68 @@ impl Client<Tg> {
         }
         if r.paste {
             self.tg_paste(i);
+        }
+        if let Some(p) = r.play {
+            self.tg_play(p);
+        }
+        if let Some(rec) = r.record {
+            self.tg_record(rec);
+        }
+    }
+
+    fn tg_play(&mut self, cmd: PlayCmd) {
+        if self.app.player.is_none() {
+            if cmd == PlayCmd::Stop {
+                return;
+            }
+            match Player::new() {
+                Ok(p) => self.app.player = Some(p),
+                Err(e) => return self.app.chats.note = Some(format!("audio: {e}")),
+            }
+        }
+        let Some(p) = self.app.player.as_mut() else { return };
+        match cmd {
+            PlayCmd::Play(path) => p.play(path),
+            PlayCmd::Pause => p.pause(),
+            PlayCmd::Resume => p.resume(),
+            PlayCmd::Seek(t) => p.seek(t),
+            PlayCmd::Stop => p.stop(),
+        }
+    }
+
+    fn tg_record(&mut self, cmd: RecCmd) {
+        match cmd {
+            RecCmd::Start => match Recorder::start(&::tg::cache().join("voice")) {
+                Ok(r) => self.app.recorder = Some(r),
+                Err(e) => {
+                    self.app.chats.recording = None;
+                    self.app.chats.note = Some(format!("registrazione: {e}"));
+                }
+            },
+            RecCmd::Finish => self.app.recorder.iter().for_each(Recorder::finish),
+            RecCmd::Cancel => self.app.recorder.iter().for_each(Recorder::cancel),
+        }
+    }
+
+    /// The player's and the recorder's news.
+    pub(crate) fn tg_sound(&mut self, s: &mut State) {
+        let played = self.app.player.as_ref().map(Player::take).unwrap_or_default();
+        for e in played {
+            let r = self.app.chats.player_event(e);
+            self.tg_react(0, r);
+        }
+        let recorded = self.app.recorder.as_ref().map(Recorder::take).unwrap_or_default();
+        for e in recorded {
+            let over = !matches!(e, crate::audio::RecordEvent::Level { .. });
+            for cmd in self.app.chats.record_event(e) {
+                self.tg_send(cmd);
+            }
+            if over {
+                self.app.recorder = None;
+            }
+        }
+        if !self.app.windows.is_empty() {
+            self.tg_damage(s, 0);
         }
     }
 
@@ -703,10 +781,31 @@ impl Client<Tg> {
             }
             return true;
         }
+        if self.app.chats.open.is_some() && draw::contains(l.action, x, y) {
+            let r = self.app.chats.action_button();
+            self.tg_react(i, r);
+            return true;
+        }
+        if l.cancel.is_some_and(|r| draw::contains(r, x, y)) {
+            let r = self.app.chats.record_cancel();
+            self.tg_react(i, r);
+            return true;
+        }
         if draw::contains(l.view, x, y) {
             if let Some((id, row)) = self.tg_message_at(i, x, y) {
                 let col = ((x - l.view.0 as f64) / cw as f64).max(0.0) as usize;
+                let rel = (x - (l.view.0 + row.indent as i32 * cw) as f64) as i32;
+                let cell = self.cell();
                 let c = &mut self.app.chats;
+                if row.audio {
+                    let r = match draw::audio_hit(&row, rel, cell) {
+                        Some(draw::AudioHit::Seek(f)) => c.seek_audio(id, f),
+                        Some(draw::AudioHit::Button) => c.toggle_audio(id),
+                        None => Reaction::default(),
+                    };
+                    self.tg_react(i, r);
+                    return true;
+                }
                 let url = col.checked_sub(row.indent).and_then(|col| row.link_at(col)).and_then(|k| c.message(id)?.links.get(k)).map(|a| a.url.clone());
                 let r = match (url, row.picture) {
                     (Some(url), _) => Reaction { open: Some(url), ..Reaction::default() },
@@ -872,7 +971,7 @@ impl Tg {
         self.chats.apply(Event::Chats(list));
         self.chats.open_chat(g);
         let people = [(11, "Marco Bianchi"), (12, "Giulia"), (13, "Zio Piero")];
-        let mut said = |id: i32, who: Option<usize>, text: &str, t: i64| {
+        let said = |id: i32, who: Option<usize>, text: &str, t: i64| {
             let mut m = msg(g, id, who.is_none(), text);
             if let Some(w) = who {
                 m.sender = people[w].1.into();
@@ -891,10 +990,30 @@ impl Tg {
         let mut svc = said(6, None, "ha fissato un messaggio", 90_100);
         (svc.service, svc.sender) = (true, "Giulia".into());
         messages.push(svc);
+        let mut voice = said(7, Some(1), "", 90_200);
+        voice.media = Some("messaggio vocale".into());
+        voice.audio = Some(::tg::Audio { voice: true, seconds: 23, title: String::new(), waveform: (0..63).map(|i| ((i as f32 * 0.7).sin().abs() * 28.0) as u8 + 2).collect() });
+        let mut mine = said(8, None, "", 90_260);
+        mine.media = Some("messaggio vocale".into());
+        mine.audio = Some(::tg::Audio { voice: true, seconds: 8, title: String::new(), waveform: (0..63).map(|i| ((i as f32 * 0.3).cos().abs() * 20.0) as u8 + 4).collect() });
+        let mut song = said(9, Some(0), "", 90_300);
+        song.media = Some("audio".into());
+        song.audio = Some(::tg::Audio { voice: false, seconds: 213, title: "Nuvole — Quartetto".into(), waveform: Vec::new() });
+        messages.extend([voice, mine, song]);
         self.chats.apply(Event::History { chat: g, messages, older: false });
         let face = |hue: u8| ::tg::Picture { width: 80, height: 80, rgba: (0..80 * 80).flat_map(|p| [hue, (p % 80 * 3) as u8, (p / 80 * 3) as u8, 255]).collect() };
+        self.chats.toggle_audio(7);
+        self.chats.player_event(crate::audio::PlayEvent::Started { total: 23.0 });
+        self.chats.player_event(crate::audio::PlayEvent::Position(9.0));
         self.chats.apply(Event::Avatar { chat: ::tg::ChatId::user(11).unwrap(), picture: face(200) });
         self.chats.apply(Event::Avatar { chat: g, picture: face(40) });
+    }
+
+    /// A recording under way in the open chat.
+    pub fn test_recording(&mut self) {
+        let chat = self.chats.open.unwrap();
+        let levels = (0..60).map(|i| ((i as f32 * 0.4).sin().abs() * 0.8).max(0.05)).collect();
+        self.chats.recording = Some(chats::Recording { chat, reply_to: None, secs: 7.3, levels });
     }
 
     /// Esc until no chat is open.
@@ -932,6 +1051,7 @@ mod tests {
             ("tg", Step::Ready("Davide Lancini".into()), None, "Perfetto, ci vediamo"),
             ("tg-none", Step::Ready("Davide Lancini".into()), None, ""),
             ("tg-group", Step::Ready("Davide Lancini".into()), None, ""),
+            ("tg-rec", Step::Ready("Davide Lancini".into()), None, ""),
         ];
         for (name, step, error, text) in shots {
             a.app.test_step(step, error);
@@ -941,9 +1061,12 @@ mod tests {
             if name == "tg-none" {
                 a.app.test_close();
             }
-            if name == "tg-group" {
+            if name == "tg-group" || name == "tg-rec" {
                 a.app.test_close();
                 a.app.test_group();
+            }
+            if name == "tg-rec" {
+                a.app.test_recording();
             }
             a.tg_configure(&mut s, 0, 1);
             a.app.test_type(text);

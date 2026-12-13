@@ -3,9 +3,9 @@
 //! and hit testing share it), `rows` lays the messages out in text rows
 //! (a bubble spans several, a picture too) and `draw` paints them.
 
-use ::tg::{Chat, ChatId, Kind, Msg, Style};
+use ::tg::{Audio, Chat, ChatId, Kind, Msg, Style};
 
-use super::chats::{Act, Chats, Focus, Menu};
+use super::chats::{Act, Chats, Focus, Menu, PlayState, Recording};
 use crate::canvas::{corner, Canvas, Color};
 use crate::glyphs::Glyphs;
 use crate::textedit::{cells, wrap};
@@ -28,6 +28,18 @@ const BUBBLE_COLS: usize = 60;
 const RADIUS: i32 = 10;
 /// Diameter of a sender's picture beside a group's messages.
 const AVATAR_MSG: i32 = 32;
+/// Diameter of the button beside the composer.
+const BUTTON: i32 = 44;
+/// Cells an audio message's player spans.
+const AUDIO_COLS: usize = 30;
+
+// Font Awesome glyphs of the Nerd Font.
+const PLAY: char = '\u{f04b}';
+const PAUSE: char = '\u{f04c}';
+const SPINNER: char = '\u{f110}';
+const MIC: char = '\u{f130}';
+const SEND: char = '\u{f1d8}';
+const CLOSE: char = '\u{f00d}';
 
 pub struct Layout {
     /// The folders' column.
@@ -49,6 +61,10 @@ pub struct Layout {
     /// The reply/edit line over the composer.
     pub bar: Option<Rect>,
     pub composer: Rect,
+    /// The round button beside the composer: send, or record.
+    pub action: Rect,
+    /// Dropping the recording, while one runs.
+    pub cancel: Option<Rect>,
 }
 
 /// Width of the folders' column: the longest name, and room for the badge.
@@ -70,7 +86,9 @@ pub fn layout(c: &Chats, (w, h): (i32, i32), (cw, ch): (i32, i32)) -> Layout {
     let header = (rx, 0, rwid, 2 * ch + 2 * PAD);
     let search = (c.focus == Focus::Search).then_some((rx + PAD, header.3, rwid - 2 * PAD, field_h));
     let composer_h = COMPOSER_ROWS * ch + 4;
-    let composer = (rx + PAD, h - PAD - composer_h, rwid - 2 * PAD, composer_h);
+    let composer = (rx + PAD, h - PAD - composer_h, rwid - 3 * PAD - BUTTON, composer_h);
+    let action = (composer.0 + composer.2 + PAD, h - PAD - BUTTON, BUTTON, BUTTON);
+    let cancel = c.recording.is_some().then_some((composer.0 + PAD, composer.1 + (composer_h - 30) / 2, 30, 30));
     let bar = (c.reply.is_some() || c.editing.is_some()).then_some((rx + PAD, composer.1 - ch - 6, rwid - 2 * PAD, ch + 4));
     let view_y = header.3 + search.map_or(0, |f| f.3 + PAD);
     let view_bottom = bar.map_or(composer.1, |b| b.1) - 4;
@@ -86,6 +104,8 @@ pub fn layout(c: &Chats, (w, h): (i32, i32), (cw, ch): (i32, i32)) -> Layout {
         view: (rx + PAD, view_y, rwid - 2 * PAD, view_bottom - view_y),
         bar,
         composer,
+        action,
+        cancel,
     }
 }
 
@@ -195,11 +215,15 @@ pub struct Row {
     pub quote: bool,
     /// Whose picture goes beside the row.
     pub avatar: Option<ChatId>,
+    /// The row is an audio message's player.
+    pub audio: bool,
+    /// Cells the content takes, when it is not its text's.
+    pub span: Option<usize>,
 }
 
 impl Row {
     fn new(msg: Option<i32>, indent: usize, pieces: Vec<(String, Look)>) -> Row {
-        Row { msg, indent, pieces, picture: None, bubble: None, stamp: None, quote: false, avatar: None }
+        Row { msg, indent, pieces, picture: None, bubble: None, stamp: None, quote: false, avatar: None, audio: false, span: None }
     }
 
     /// The link of the piece at column `col` (from the row's indent).
@@ -216,6 +240,9 @@ impl Row {
 
     /// Cells the content takes from the row's indent.
     fn width(&self, cw: i32) -> usize {
+        if let Some(n) = self.span {
+            return n;
+        }
         match self.picture {
             Some(b) => (b.size.0 + cw - 1) as usize / cw.max(1) as usize,
             None => self.pieces.iter().map(|p| cells(&p.0)).sum(),
@@ -385,7 +412,15 @@ pub fn rows(c: &Chats, cols: usize, (cw, ch): (i32, i32)) -> Vec<Row> {
             row.quote = true;
             body.push(row);
         }
-        if let Some(media) = m.media.as_ref().filter(|x| m.picture.is_none() || x.as_str() != "foto") {
+        if let Some(a) = &m.audio {
+            if !a.voice && !a.title.is_empty() {
+                body.push(Row::new(id, 0, vec![(clip(&format!("♪ {}", a.title), maxw), Look::plain(theme::FG))]));
+            }
+            let mut r = Row::new(id, 0, Vec::new());
+            (r.audio, r.span) = (true, Some(maxw.min(AUDIO_COLS)));
+            body.push(r);
+        }
+        if let Some(media) = m.media.as_ref().filter(|x| m.audio.is_none() && (m.picture.is_none() || x.as_str() != "foto")) {
             body.push(Row::new(id, 0, vec![(clip(&format!("[{media}]"), maxw), Look::plain(theme::CODE))]));
         }
         if let Some(p) = m.picture {
@@ -403,7 +438,7 @@ pub fn rows(c: &Chats, cols: usize, (cw, ch): (i32, i32)) -> Vec<Row> {
         let stamp = format!("{}{}", if m.edited { "✎ " } else { "" }, hm(m.date));
         let sw = cells(&stamp);
         match body.last_mut() {
-            Some(last) if last.picture.is_none() && !last.quote && last.indent + last.width(cw) + 1 + sw <= maxw => last.stamp = Some(stamp),
+            Some(last) if last.picture.is_none() && !last.quote && !last.audio && last.indent + last.width(cw) + 1 + sw <= maxw => last.stamp = Some(stamp),
             _ => {
                 let mut r = Row::new(id, 0, Vec::new());
                 r.stamp = Some(stamp);
@@ -450,6 +485,114 @@ fn draw_pieces(c: &mut Canvas, g: &mut Glyphs, (x, y): (i32, i32), pieces: &[(St
         }
         col += cells(s);
     }
+}
+
+/// Where an audio row's controls are, in pixels from its left edge: the
+/// button's diameter, the waveform's start and its width.
+fn audio_geometry(span: usize, (cw, ch): (i32, i32)) -> (i32, i32, i32) {
+    let d = ch - 2;
+    let wave_x = d + 8;
+    (d, wave_x, (span as i32 * cw - wave_x - 6 * cw - 4).max(8))
+}
+
+/// What a click on an audio row reaches.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AudioHit {
+    /// The play/pause button.
+    Button,
+    /// The waveform, this far along (0–1).
+    Seek(f64),
+}
+
+/// The part of an audio row at `rel` pixels from its left edge.
+pub fn audio_hit(row: &Row, rel: i32, cell: (i32, i32)) -> Option<AudioHit> {
+    let (_, wx, ww) = audio_geometry(row.span?, cell);
+    if rel < wx - 2 {
+        Some(AudioHit::Button)
+    } else if rel < wx + ww {
+        Some(AudioHit::Seek((rel - wx) as f64 / ww as f64))
+    } else {
+        None
+    }
+}
+
+/// "m:ss".
+fn clock(secs: f64) -> String {
+    let t = secs.max(0.0) as u32;
+    format!("{}:{:02}", t / 60, t % 60)
+}
+
+/// A glyph of about `size` pixels centred in the `d`×`d` box at (x, y).
+fn glyph(c: &mut Canvas, g: &mut Glyphs, ch: char, (x, y, d): (i32, i32, i32), size: i32, color: Color) {
+    if let Some(m) = g.icon(ch, size) {
+        c.mask(x + (d - size) / 2, y + (d - size) / 2, &m, color);
+    }
+}
+
+/// An audio message's player: the button, the waveform with what was
+/// played lit, the time.
+fn draw_audio(c: &mut Canvas, g: &mut Glyphs, chats: &Chats, m: &Msg, a: &Audio, (x, y, w): (i32, i32, i32)) {
+    let (cw, ch) = g.cell;
+    let (d, wx, ww) = audio_geometry((w / cw) as usize, g.cell);
+    let live = chats.playback.as_ref().filter(|p| p.chat == m.chat && p.id == m.id);
+    let (button, ink) = if m.out { (theme::FG, theme::BUBBLE_OUT) } else { (theme::ACCENT, theme::BG) };
+    c.disc(x, y + 1, d, None, button);
+    let icon = match live.map(|p| p.state) {
+        Some(PlayState::Playing) => PAUSE,
+        Some(PlayState::Loading) => SPINNER,
+        _ => PLAY,
+    };
+    glyph(c, g, icon, (x + if icon == PLAY { 1 } else { 0 }, y + 1, d), d / 2, ink);
+    let frac = live.filter(|p| p.total > 0.0).map_or(0.0, |p| (p.pos / p.total).clamp(0.0, 1.0));
+    let (lit, unlit) = if m.out { (theme::FG, theme::DIM_OUT) } else { (theme::ACCENT, theme::DIM) };
+    let bars = (ww / 4).max(1);
+    for i in 0..bars {
+        // A voice message has its waveform; music a plain strip.
+        let hh = match a.waveform.len() {
+            0 => 5,
+            n => 3 + a.waveform[(i as usize * n / bars as usize).min(n - 1)] as i32 * (ch - 8) / 31,
+        };
+        let color = if (i as f64 + 0.5) / bars as f64 <= frac { lit } else { unlit };
+        c.fill_round(x + wx + i * 4, y + (ch - hh) / 2, 3, hh, 1, corner::ALL, color);
+    }
+    let t = clock(live.map_or(a.seconds as f64, |p| p.pos));
+    g.draw_text(c, (x + w - cells(&t) as i32 * cw, y), &t, usize::MAX, if m.out { theme::DIM_OUT } else { theme::DIM }, false);
+}
+
+/// The composer while recording: the time, how loud it is, how to end it.
+fn draw_recording(c: &mut Canvas, g: &mut Glyphs, rec: &Recording, (x, y, w, h): Rect, cancel: Option<Rect>) {
+    let (cw, ch) = g.cell;
+    c.fill_round(x, y, w, h, 10, corner::ALL, theme::FIELD);
+    if let Some(r) = cancel {
+        c.disc(r.0, r.1, r.2, None, theme::LINE);
+        glyph(c, g, CLOSE, (r.0, r.1, r.2), r.2 / 2, theme::FG);
+    }
+    let cy = y + h / 2;
+    let dot_x = x + 56;
+    c.disc(dot_x, cy - 6, 12, None, theme::ERROR);
+    let t = clock(rec.secs);
+    g.draw_text(c, (dot_x + 22, cy - ch / 2), &t, usize::MAX, theme::FG, true);
+    let hint = "Invio invia · Esc annulla";
+    let hint_w = cells(hint) as i32 * cw;
+    let right = if w > 560 { x + w - hint_w - 16 } else { x + w - 8 };
+    if w > 560 {
+        g.draw_text(c, (right, cy - ch / 2), hint, usize::MAX, theme::DIM, false);
+    }
+    let left = dot_x + 22 + (cells(&t) as i32 + 2) * cw;
+    let n = ((right - 12 - left) / 4).max(0) as usize;
+    for k in 0..n {
+        // The newest at the right, older ones before it.
+        let level = rec.levels.len().checked_sub(n - k).map_or(0.0, |i| rec.levels[i]);
+        let hh = 3 + (level * (h - 24) as f32) as i32;
+        c.fill_round(left + k as i32 * 4, cy - hh / 2, 3, hh, 1, corner::ALL, theme::ACCENT);
+    }
+}
+
+/// The round button: a plane to send, a microphone to record.
+fn draw_action(c: &mut Canvas, g: &mut Glyphs, chats: &Chats, (x, y, d, _): Rect) {
+    let send = chats.recording.is_some() || !chats.composer.text().trim().is_empty();
+    c.disc(x, y, d, None, theme::ACCENT);
+    glyph(c, g, if send { SEND } else { MIC }, (x, y, d), d / 2, theme::BG);
 }
 
 /// A chat's (or a sender's) picture in a circle at (x, y), else its
@@ -609,6 +752,11 @@ pub fn draw(c: &mut Canvas, g: &mut Glyphs, chats: &Chats, size: (i32, i32), acc
             let name = chats.chat(id).map_or_else(|| row.pieces.first().map_or("", |p| p.0.as_str()), |c| c.name.as_str());
             avatar(c, g, chats, id, name, (vx, y + 2, AVATAR_MSG));
         }
+        if row.audio {
+            if let Some((m, a)) = row.msg.and_then(|id| chats.message(id)).and_then(|m| Some((m, m.audio.as_ref()?))) {
+                draw_audio(c, g, chats, m, a, (x, y, row.width(cw) as i32 * cw));
+            }
+        }
         if let (Some(b), Some(id)) = (row.picture, row.msg) {
             let top = y - b.band * ch + 2;
             let band = (x, y.max(vy), b.size.0, (y + ch).min(vy + vh) - y.max(vy));
@@ -651,7 +799,11 @@ pub fn draw(c: &mut Canvas, g: &mut Glyphs, chats: &Chats, size: (i32, i32), acc
     }
     let composer_focus = focused && matches!(chats.focus, Focus::Composer);
     let placeholder = if chats.open.is_some() { "Scrivi un messaggio… (Invio invia, Maiusc+Invio a capo)" } else { "" };
-    chats.composer.draw_round(c, g, l.composer, composer_focus, placeholder);
+    match &chats.recording {
+        Some(rec) => draw_recording(c, g, rec, l.composer, l.cancel),
+        None => chats.composer.draw_round(c, g, l.composer, composer_focus, placeholder),
+    }
+    draw_action(c, g, chats, l.action);
     if let Some(m) = &chats.menu {
         draw_menu(c, g, chats, m, size);
     }
