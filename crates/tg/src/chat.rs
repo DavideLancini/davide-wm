@@ -144,6 +144,18 @@ pub struct Span {
     pub style: Style,
 }
 
+/// What an audio message or file carries.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Audio {
+    /// A voice message, not a music file.
+    pub voice: bool,
+    pub seconds: u32,
+    /// "title — performer", or the file's name.
+    pub title: String,
+    /// A voice message's waveform, 0–31 a sample.
+    pub waveform: Vec<u8>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Msg {
     pub chat: ChatId,
@@ -151,6 +163,8 @@ pub struct Msg {
     /// Sent by this account.
     pub out: bool,
     pub sender: String,
+    /// Who sent it, for the picture beside it.
+    pub sender_id: Option<ChatId>,
     /// Unix time.
     pub date: i64,
     pub edited: bool,
@@ -166,6 +180,7 @@ pub struct Msg {
     pub reply_to: Option<i32>,
     /// Whose message this one forwards.
     pub forwarded: Option<String>,
+    pub audio: Option<Audio>,
     /// A service message (joined, pinned, …): `text` describes it.
     pub service: bool,
 }
@@ -327,6 +342,45 @@ fn service(a: &tl::enums::MessageAction) -> &'static str {
     }
 }
 
+/// A voice message's waveform: 5-bit samples, packed.
+fn unpack_waveform(bytes: &[u8]) -> Vec<u8> {
+    (0..bytes.len() * 8 / 5)
+        .map(|i| {
+            let (byte, bit) = (i * 5 / 8, i * 5 % 8);
+            let word = bytes[byte] as u16 | bytes.get(byte + 1).map_or(0, |b| (*b as u16) << 8);
+            ((word >> bit) & 31) as u8
+        })
+        .collect()
+}
+
+/// The audio a document carries, if it is one.
+fn audio(m: &Media) -> Option<Audio> {
+    let Media::Document(d) = m else { return None };
+    let Some(tl::enums::Document::Document(doc)) = d.raw.document.as_ref() else { return None };
+    let a = doc.attributes.iter().find_map(|a| match a {
+        tl::enums::DocumentAttribute::Audio(a) => Some(a),
+        _ => None,
+    });
+    let audio_type = d.mime_type().is_some_and(|t| t.starts_with("audio/"));
+    if a.is_none() && !audio_type {
+        return None;
+    }
+    let title = match a {
+        Some(a) => match (a.title.as_deref(), a.performer.as_deref()) {
+            (Some(t), Some(p)) => format!("{t} — {p}"),
+            (Some(t), None) => t.to_string(),
+            _ => d.name().unwrap_or_default().to_string(),
+        },
+        None => d.name().unwrap_or_default().to_string(),
+    };
+    Some(Audio {
+        voice: a.is_some_and(|a| a.voice),
+        seconds: a.map_or(0, |a| a.duration.max(0) as u32),
+        title,
+        waveform: a.and_then(|a| a.waveform.as_deref()).map(unpack_waveform).unwrap_or_default(),
+    })
+}
+
 fn forwarded(m: &Message) -> Option<String> {
     let tl::enums::MessageFwdHeader::Header(h) = m.forward_header()?;
     Some(h.from_name.or(h.post_author).unwrap_or_else(|| "inoltrato".into()))
@@ -344,6 +398,8 @@ pub fn msg(m: &Message) -> Msg {
         id: m.id(),
         out: m.outgoing(),
         sender: if m.outgoing() { "Tu".into() } else { m.sender().map(peer_name).unwrap_or_default() },
+        sender_id: m.sender_id(),
+        audio: content.as_ref().and_then(audio),
         date: m.date().as_second(),
         edited: m.edit_date().is_some() && !m.edit_hide(),
         text,
@@ -361,6 +417,18 @@ pub fn msg(m: &Message) -> Msg {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waveform_unpacks_five_bits_a_sample() {
+        // 31, 0, 17 and 5 packed little-endian, then padding.
+        let samples = [31u16, 0, 17, 5];
+        let mut bits = 0u32;
+        for (i, s) in samples.iter().enumerate() {
+            bits |= (*s as u32) << (i * 5);
+        }
+        let bytes = bits.to_le_bytes();
+        assert_eq!(&unpack_waveform(&bytes[..3])[..4], &[31, 0, 17, 5]);
+    }
 
     #[test]
     fn utf16_offsets_to_bytes() {

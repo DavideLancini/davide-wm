@@ -161,6 +161,10 @@ pub struct Chats {
     pub pictures: HashMap<(ChatId, i32), Image>,
     /// Pictures asked for.
     wanted: HashSet<(ChatId, i32)>,
+    /// Profile pictures, as downloaded.
+    pub avatars: HashMap<ChatId, Image>,
+    /// Profile pictures asked for.
+    avatars_wanted: HashSet<ChatId>,
     /// Notifications to show.
     pub notices: Vec<Notice>,
 }
@@ -194,6 +198,8 @@ impl Chats {
             menu: None,
             pictures: HashMap::new(),
             wanted: HashSet::new(),
+            avatars: HashMap::new(),
+            avatars_wanted: HashSet::new(),
             notices: Vec::new(),
         }
     }
@@ -429,6 +435,9 @@ impl Chats {
             Event::Picture { chat, id, picture } => {
                 self.pictures.insert((chat, id), Image { width: picture.width, height: picture.height, rgba: picture.rgba });
             }
+            Event::Avatar { chat, picture } => {
+                self.avatars.insert(chat, Image { width: picture.width, height: picture.height, rgba: picture.rgba });
+            }
             Event::Found { chat, query, messages } if self.open == Some(chat) => {
                 self.note = Some(format!("{} risultati per «{query}»; Esc torna alla chat", messages.len()));
                 self.found = Some((query, messages));
@@ -469,6 +478,11 @@ impl Chats {
             }
         }
         cmds
+    }
+
+    /// Asks for the profile pictures of these chats, once each.
+    pub fn want_avatars(&mut self, ids: impl IntoIterator<Item = ChatId>) -> Vec<Cmd> {
+        ids.into_iter().filter(|id| self.avatars_wanted.insert(*id)).map(Cmd::Avatar).collect()
     }
 
     /// What can be done to a message, in the menu's order.
@@ -806,7 +820,7 @@ pub mod tests {
     use super::*;
 
     pub fn msg(chat: ChatId, id: i32, out: bool, text: &str) -> Msg {
-        Msg { chat, id, out, sender: if out { "Tu".into() } else { "Anna".into() }, date: 1_764_590_400 + id as i64 * 60, edited: false, text: text.into(), spans: Vec::new(), links: Vec::new(), media: None, file: false, picture: None, reply_to: None, forwarded: None, service: false }
+        Msg { chat, id, out, sender: if out { "Tu".into() } else { "Anna".into() }, sender_id: None, date: 1_764_590_400 + id as i64 * 60, edited: false, text: text.into(), spans: Vec::new(), links: Vec::new(), media: None, file: false, picture: None, reply_to: None, forwarded: None, audio: None, service: false }
     }
 
     pub fn chat(id: i64, name: &str, unread: i32) -> Chat {

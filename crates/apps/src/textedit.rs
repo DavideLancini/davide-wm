@@ -5,7 +5,7 @@
 
 use unicode_width::UnicodeWidthChar;
 
-use crate::canvas::Canvas;
+use crate::canvas::{corner, Canvas};
 use crate::glyphs::Glyphs;
 use crate::keyboard::mods;
 use crate::theme;
@@ -482,13 +482,28 @@ impl Editor {
 
     /// Draws the field in the box at (x, y), `placeholder` in it while empty.
     pub fn draw(&self, c: &mut Canvas, g: &mut Glyphs, (x, y, w, h): (i32, i32, i32, i32), focused: bool, placeholder: &str) {
-        let (cw, ch) = g.cell;
         c.fill(x, y, w, h, theme::BG);
         let border = if focused { theme::ACCENT } else { theme::LINE };
         c.fill(x, y, w, 1, border);
         c.fill(x, y + h - 1, w, 1, border);
         c.fill(x, y, 1, h, border);
         c.fill(x + w - 1, y, 1, h, border);
+        self.draw_content(c, g, (x, y), focused, placeholder);
+    }
+
+    /// The field as a rounded panel, lit by an outline while focused.
+    pub fn draw_round(&self, c: &mut Canvas, g: &mut Glyphs, (x, y, w, h): (i32, i32, i32, i32), focused: bool, placeholder: &str) {
+        if focused {
+            c.fill_round(x, y, w, h, 10, corner::ALL, theme::ACCENT);
+            c.fill_round(x + 1, y + 1, w - 2, h - 2, 9, corner::ALL, theme::FIELD);
+        } else {
+            c.fill_round(x, y, w, h, 10, corner::ALL, theme::FIELD);
+        }
+        self.draw_content(c, g, (x, y), focused, placeholder);
+    }
+
+    fn draw_content(&self, c: &mut Canvas, g: &mut Glyphs, (x, y): (i32, i32), focused: bool, placeholder: &str) {
+        let (cw, ch) = g.cell;
         let (tx, ty) = (x + cw, y + 2);
         if self.text.is_empty() {
             g.draw_text(c, (tx, ty), placeholder, self.cols, theme::DIM, false);

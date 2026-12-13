@@ -365,8 +365,16 @@ impl Client<Tg> {
             }
         }
         let first = draw::first_row(n, view, c.scroll);
-        let shown: Vec<i32> = rows[first..(first + view).min(n)].iter().filter(|r| r.picture.is_some()).filter_map(|r| r.msg).collect();
+        let visible = &rows[first..(first + view).min(n)];
+        let shown: Vec<i32> = visible.iter().filter(|r| r.picture.is_some()).filter_map(|r| r.msg).collect();
         let mut cmds = c.want_pictures(shown);
+        let listed = c.visible();
+        let top = c.list_top.min(listed.len().saturating_sub(1));
+        let entries = (l.list.3 / l.entry_h).max(1) as usize + 1;
+        let mut faces: Vec<::tg::ChatId> = listed.iter().skip(top).take(entries).map(|i| c.list[*i].id).collect();
+        faces.extend(c.open);
+        faces.extend(visible.iter().filter_map(|r| r.avatar));
+        cmds.extend(c.want_avatars(faces));
         if first == 0 {
             cmds.extend(c.older());
         }
@@ -451,7 +459,7 @@ impl Client<Tg> {
                 t.set_step(Step::Ready(name));
             }
             Event::Error(e) => t.error = Some(e),
-            Event::Downloaded(path) => {
+            Event::Downloaded { path, .. } => {
                 t.chats.note = None;
                 self.spawn(&format!("xdg-open {}", quote(&path.to_string_lossy())));
             }
@@ -672,7 +680,7 @@ impl Client<Tg> {
     fn tg_click(&mut self, i: usize, x: f64, y: f64) -> bool {
         let cw = self.cell().0;
         let l = self.tg_layout(i);
-        if let Some(k) = l.tabs.iter().position(|r| draw::contains(*r, x, y)) {
+        if let Some(k) = l.rail_items.iter().position(|r| draw::contains(*r, x, y)) {
             self.app.chats.set_folder(k);
             return true;
         }
@@ -854,6 +862,41 @@ impl Tg {
         self.chats.menu.as_mut().unwrap().hover = Some(0);
     }
 
+    /// A group's conversation: runs of messages from three people, one with
+    /// a photo, a day change, a service message, a long one.
+    pub fn test_group(&mut self) {
+        use chats::tests::{chat, msg};
+        let mut list = vec![chat(1, "Anna Rossi", 0), chat(2, "Famiglia", 3), chat(3, "Notizie tech", 12)];
+        list[1].kind = ::tg::Kind::Group;
+        let g = list[1].id;
+        self.chats.apply(Event::Chats(list));
+        self.chats.open_chat(g);
+        let people = [(11, "Marco Bianchi"), (12, "Giulia"), (13, "Zio Piero")];
+        let mut said = |id: i32, who: Option<usize>, text: &str, t: i64| {
+            let mut m = msg(g, id, who.is_none(), text);
+            if let Some(w) = who {
+                m.sender = people[w].1.into();
+                m.sender_id = ::tg::ChatId::user(people[w].0);
+            }
+            m.date = 1_764_590_400 + t;
+            m
+        };
+        let mut messages = vec![
+            said(1, Some(0), "Ciao a tutti, domenica pranzo da me?", 0),
+            said(2, Some(0), "Porto io il dolce", 30),
+            said(3, Some(1), "Io ci sono! A che ora?", 120),
+            said(4, None, "Alle 13 va bene per tutti? Così abbiamo il tempo di fare con calma, senza correre.", 400),
+            said(5, Some(2), "Va bene, porto il vino", 90_000),
+        ];
+        let mut svc = said(6, None, "ha fissato un messaggio", 90_100);
+        (svc.service, svc.sender) = (true, "Giulia".into());
+        messages.push(svc);
+        self.chats.apply(Event::History { chat: g, messages, older: false });
+        let face = |hue: u8| ::tg::Picture { width: 80, height: 80, rgba: (0..80 * 80).flat_map(|p| [hue, (p % 80 * 3) as u8, (p / 80 * 3) as u8, 255]).collect() };
+        self.chats.apply(Event::Avatar { chat: ::tg::ChatId::user(11).unwrap(), picture: face(200) });
+        self.chats.apply(Event::Avatar { chat: g, picture: face(40) });
+    }
+
     /// Esc until no chat is open.
     pub fn test_close(&mut self) {
         while self.chats.open.is_some() {
@@ -882,12 +925,13 @@ mod tests {
         let mut s = State::default();
         a.request(Open);
         let surface = a.app.windows[0].surface;
-        a.app.set_pending(a.app.windows[0].toplevel(), (1100, 640));
+        a.app.set_pending(a.app.windows[0].toplevel(), (1100, 760));
         a.tg_configure(&mut s, 0, 1);
         let shots = [
             ("tg-login", Step::Password(Some("il gatto".into())), Some("password errata"), "segreta 123"),
             ("tg", Step::Ready("Davide Lancini".into()), None, "Perfetto, ci vediamo"),
             ("tg-none", Step::Ready("Davide Lancini".into()), None, ""),
+            ("tg-group", Step::Ready("Davide Lancini".into()), None, ""),
         ];
         for (name, step, error, text) in shots {
             a.app.test_step(step, error);
@@ -897,12 +941,16 @@ mod tests {
             if name == "tg-none" {
                 a.app.test_close();
             }
+            if name == "tg-group" {
+                a.app.test_close();
+                a.app.test_group();
+            }
             a.tg_configure(&mut s, 0, 1);
             a.app.test_type(text);
-            let mut px = vec![0u32; 1100 * 640];
-            a.draw_tg(&mut Canvas::new(&mut px, 1100, 640), surface, true);
+            let mut px = vec![0u32; 1100 * 760];
+            a.draw_tg(&mut Canvas::new(&mut px, 1100, 760), surface, true);
             let rgba: Vec<u8> = px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();
-            std::fs::write(out.join(format!("{name}.png")), files::png::encode(1100, 640, &rgba, &[])).unwrap();
+            std::fs::write(out.join(format!("{name}.png")), files::png::encode(1100, 760, &rgba, &[])).unwrap();
         }
     }
 

@@ -1,12 +1,12 @@
-//! The logged-in view: the chat list on the left, the open chat's messages
-//! and the composer on the right. `layout` places the boxes (drawing and
-//! hit testing share it), `rows` lays the messages out in text rows (a
-//! picture spans several).
+//! The logged-in view: the folders' column, the chat list, and the open
+//! chat's messages with the composer. `layout` places the boxes (drawing
+//! and hit testing share it), `rows` lays the messages out in text rows
+//! (a bubble spans several, a picture too) and `draw` paints them.
 
-use ::tg::{Chat, Kind, Msg, Style};
+use ::tg::{Chat, ChatId, Kind, Msg, Style};
 
 use super::chats::{Act, Chats, Focus, Menu};
-use crate::canvas::{Canvas, Color};
+use crate::canvas::{corner, Canvas, Color};
 use crate::glyphs::Glyphs;
 use crate::textedit::{cells, wrap};
 use crate::theme;
@@ -19,23 +19,29 @@ const PAD: i32 = 8;
 const LIST_COLS: i32 = 34;
 /// Rows of the composer.
 const COMPOSER_ROWS: i32 = 3;
-/// Cells messages are indented by under their header.
-const INDENT: usize = 2;
 /// Largest a picture is shown, in pixels.
 const PICTURE_W: i32 = 400;
 const PICTURE_H: i32 = 300;
+/// Widest a bubble's content gets, in cells.
+const BUBBLE_COLS: usize = 60;
+/// The corners of the bubbles and of the selected entry.
+const RADIUS: i32 = 10;
+/// Diameter of a sender's picture beside a group's messages.
+const AVATAR_MSG: i32 = 32;
 
 pub struct Layout {
+    /// The folders' column.
+    pub rail: Rect,
+    /// An item for each of `Chats::tabs`: all the chats, the folders, the archive.
+    pub rail_items: Vec<Rect>,
     /// The title over the list.
     pub title: Rect,
-    /// The folders' tabs, all the chats first, wrapped over the list.
-    pub tabs: Vec<Rect>,
     /// The filter field, while filtering.
     pub filter: Option<Rect>,
     /// The list's entries.
     pub list: Rect,
     pub entry_h: i32,
-    /// The open chat's name and the line under it.
+    /// The open chat's picture, name and the line under it.
     pub header: Rect,
     /// The search field, while typing a search.
     pub search: Option<Rect>,
@@ -45,50 +51,42 @@ pub struct Layout {
     pub composer: Rect,
 }
 
+/// Width of the folders' column: the longest name, and room for the badge.
+fn rail_width(c: &Chats, cw: i32) -> i32 {
+    let longest = c.tabs().iter().map(|t| cells(&t.0) as i32).max().unwrap_or(5);
+    (longest + 5).clamp(11, 20) * cw
+}
+
 pub fn layout(c: &Chats, (w, h): (i32, i32), (cw, ch): (i32, i32)) -> Layout {
-    let lw = (LIST_COLS * cw).min(w / 3).max(12 * cw);
-    let title = (0, 0, lw, ch + 2 * PAD);
+    let rw = rail_width(c, cw);
+    let lw = (LIST_COLS * cw).min((w - rw) / 3).max(14 * cw);
+    let list_x = rw;
+    let title = (list_x, 0, lw, ch + 2 * PAD);
     let field_h = ch + 4;
-    let mut tabs = Vec::new();
-    let (mut tx, mut ty) = (PAD, title.3);
-    if !c.folders.is_empty() {
-        for t in c.tabs() {
-            let tw = (cells(&tab_text(&t)) as i32 + 2) * cw;
-            if tx > PAD && tx + tw > lw - PAD {
-                (tx, ty) = (PAD, ty + ch + 10);
-            }
-            tabs.push((tx, ty, tw.min(lw - 2 * PAD), ch + 6));
-            tx += tw + 4;
-        }
-    }
-    let tabs_bottom = tabs.last().map_or(title.3, |t| t.1 + t.3 + PAD);
-    let filter = (c.focus == Focus::Filter).then_some((PAD, tabs_bottom, lw - 2 * PAD, field_h));
-    let list_y = tabs_bottom + filter.map_or(0, |f| f.3 + PAD);
-    let (rx, rw) = (lw + 1, w - lw - 1);
-    let header = (rx, 0, rw, 2 * ch + 2 * PAD);
-    let search = (c.focus == Focus::Search).then_some((rx + PAD, header.3, rw - 2 * PAD, field_h));
+    let rail_items = (0..c.tabs().len() as i32).map(|k| (4, PAD + k * (ch + 16), rw - 8, ch + 12)).collect();
+    let filter = (c.focus == Focus::Filter).then_some((list_x + PAD, title.3, lw - 2 * PAD, field_h));
+    let list_y = title.3 + filter.map_or(0, |f| f.3 + PAD);
+    let (rx, rwid) = (list_x + lw + 1, w - list_x - lw - 1);
+    let header = (rx, 0, rwid, 2 * ch + 2 * PAD);
+    let search = (c.focus == Focus::Search).then_some((rx + PAD, header.3, rwid - 2 * PAD, field_h));
     let composer_h = COMPOSER_ROWS * ch + 4;
-    let composer = (rx + PAD, h - PAD - composer_h, rw - 2 * PAD, composer_h);
-    let bar = (c.reply.is_some() || c.editing.is_some()).then_some((rx + PAD, composer.1 - ch - 6, rw - 2 * PAD, ch + 4));
+    let composer = (rx + PAD, h - PAD - composer_h, rwid - 2 * PAD, composer_h);
+    let bar = (c.reply.is_some() || c.editing.is_some()).then_some((rx + PAD, composer.1 - ch - 6, rwid - 2 * PAD, ch + 4));
     let view_y = header.3 + search.map_or(0, |f| f.3 + PAD);
     let view_bottom = bar.map_or(composer.1, |b| b.1) - 4;
     Layout {
+        rail: (0, 0, rw, h),
+        rail_items,
         title,
-        tabs,
         filter,
-        list: (0, list_y, lw, h - list_y),
-        entry_h: 2 * ch + 8,
+        list: (list_x, list_y, lw, h - list_y),
+        entry_h: 2 * ch + 12,
         header,
         search,
-        view: (rx + PAD, view_y, rw - 2 * PAD, view_bottom - view_y),
+        view: (rx + PAD, view_y, rwid - 2 * PAD, view_bottom - view_y),
         bar,
         composer,
     }
-}
-
-/// A tab's text: the name, and the chats with unread messages.
-fn tab_text((name, unread): &(String, usize)) -> String {
-    if *unread > 0 { format!("{name} {unread}") } else { name.clone() }
 }
 
 /// The menu's box, kept inside the window, and the height of its items.
@@ -163,17 +161,45 @@ pub struct Band {
     pub size: (i32, i32),
 }
 
+/// What fills a bubble: whose it is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BubbleKind {
+    In,
+    Out,
+    /// A day separator or a service message, centred.
+    Pill,
+}
+
+/// The bubble a row is part of, in cells from the view's left edge.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Bubble {
+    pub left: usize,
+    pub width: usize,
+    pub kind: BubbleKind,
+    /// The bubble's first and last row (their corners are round).
+    pub top: bool,
+    pub bottom: bool,
+}
+
 /// A row of the message view: the message it belongs to, its pieces.
 pub struct Row {
     pub msg: Option<i32>,
+    /// Cells from the view's left edge to the text.
     pub indent: usize,
     pub pieces: Vec<(String, Look)>,
     pub picture: Option<Band>,
+    pub bubble: Option<Bubble>,
+    /// The time, at the bubble's right edge.
+    pub stamp: Option<String>,
+    /// A bar at the left of the text: a quoted message.
+    pub quote: bool,
+    /// Whose picture goes beside the row.
+    pub avatar: Option<ChatId>,
 }
 
 impl Row {
     fn new(msg: Option<i32>, indent: usize, pieces: Vec<(String, Look)>) -> Row {
-        Row { msg, indent, pieces, picture: None }
+        Row { msg, indent, pieces, picture: None, bubble: None, stamp: None, quote: false, avatar: None }
     }
 
     /// The link of the piece at column `col` (from the row's indent).
@@ -186,6 +212,14 @@ impl Row {
             }
         }
         None
+    }
+
+    /// Cells the content takes from the row's indent.
+    fn width(&self, cw: i32) -> usize {
+        match self.picture {
+            Some(b) => (b.size.0 + cw - 1) as usize / cw.max(1) as usize,
+            None => self.pieces.iter().map(|p| cells(&p.0)).sum(),
+        }
     }
 }
 
@@ -225,23 +259,29 @@ fn short_date(t: i64, now: i64) -> String {
 }
 
 fn look_at(m: &Msg, p: usize) -> Look {
+    let link = if m.out { theme::LINK_OUT } else { theme::ACCENT };
     let mut l = Look::plain(theme::FG);
     for s in m.spans.iter().filter(|s| s.start <= p && p < s.end) {
         match s.style {
             Style::Bold => l.bold = true,
             Style::Code => l.color = theme::CODE,
-            Style::Link => (l.color, l.under) = (theme::ACCENT, true),
+            Style::Link => (l.color, l.under) = (link, true),
             Style::Underline => l.under = true,
             Style::Strike => l.strike = true,
             Style::Spoiler => l.hidden = true,
-            Style::Quote => l.color = theme::DIM,
+            Style::Quote => l.color = dim(m.out),
             Style::Italic => {}
         }
     }
     if let Some(k) = m.links.iter().position(|a| a.start <= p && p < a.end) {
-        (l.color, l.under, l.link) = (theme::ACCENT, true, Some(k));
+        (l.color, l.under, l.link) = (link, true, Some(k));
     }
     l
+}
+
+/// The faint colour on a bubble.
+fn dim(out: bool) -> Color {
+    if out { theme::DIM_OUT } else { theme::DIM }
 }
 
 /// A wrapped line of a message's text, cut where its look changes.
@@ -257,11 +297,54 @@ fn styled(m: &Msg, start: usize, end: usize) -> Vec<(String, Look)> {
     out
 }
 
+/// `s` cut to `room` cells, with an ellipsis if it was longer.
+fn clip(s: &str, room: usize) -> String {
+    let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cells(&s) <= room {
+        return s;
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for ch in s.chars() {
+        let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + w + 1 > room {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out.push('…');
+    out
+}
+
+/// The colour of a person's name and of their picture without a photo.
+fn person(id: Option<ChatId>, name: &str) -> Color {
+    let n = id.map_or_else(|| name.bytes().fold(0u64, |a, b| a.wrapping_mul(31).wrapping_add(b as u64)), |i| i.bot_api_dialog_id_unchecked().unsigned_abs());
+    theme::PEOPLE[(n % theme::PEOPLE.len() as u64) as usize]
+}
+
+/// A centred row on a pill: a day or a service message.
+fn pill(cols: usize, id: Option<i32>, text: String) -> Row {
+    let w = cells(&text).min(cols.saturating_sub(2));
+    let left = cols.saturating_sub(w + 2) / 2;
+    let mut r = Row::new(id, left + 1, vec![(clip(&text, w), Look::plain(theme::DIM))]);
+    r.bubble = Some(Bubble { left, width: w + 2, kind: BubbleKind::Pill, top: true, bottom: true });
+    r
+}
+
+/// Same sender, a few minutes apart: shown as one run, without a name or a gap.
+fn continues(prev: &Msg, m: &Msg) -> bool {
+    !prev.service && prev.out == m.out && prev.sender_id == m.sender_id && m.date - prev.date < 300 && local(prev.date).2 == local(m.date).2
+}
+
 /// The messages shown, as rows `cols` cells of `cell` pixels wide.
 pub fn rows(c: &Chats, cols: usize, (cw, ch): (i32, i32)) -> Vec<Row> {
-    let mut rows = Vec::new();
+    let mut rows: Vec<Row> = Vec::new();
+    let group = c.open.and_then(|o| c.chat(o)).is_some_and(|x| x.kind == Kind::Group);
+    let gutter = if group { ((AVATAR_MSG + 8 + cw - 1) / cw) as usize } else { 0 };
+    let maxw = cols.saturating_sub(gutter + 3).clamp(8, BUBBLE_COLS);
     let mut day = None;
-    let width = cols.saturating_sub(INDENT).max(1);
+    let mut prev: Option<&Msg> = None;
     for m in c.shown() {
         let (y, mo, d, _, _) = local(m.date);
         if day != Some((y, mo, d)) {
@@ -269,41 +352,71 @@ pub fn rows(c: &Chats, cols: usize, (cw, ch): (i32, i32)) -> Vec<Row> {
             if !rows.is_empty() {
                 rows.push(Row::new(None, 0, Vec::new()));
             }
-            rows.push(Row::new(None, 0, vec![(format!("── {d} {} {y} ──", MONTHS[(mo - 1) as usize]), Look::plain(theme::DIM))]));
+            rows.push(pill(cols, None, format!("{d} {} {y}", MONTHS[(mo - 1) as usize])));
+            prev = None;
         }
-        rows.push(Row::new(None, 0, Vec::new()));
         let id = Some(m.id);
         if m.service {
+            rows.push(Row::new(None, 0, Vec::new()));
             let who = if m.sender.is_empty() { String::new() } else { format!("{} ", m.sender) };
-            rows.push(Row::new(id, 0, vec![(format!("· {who}{} · {}", m.text, hm(m.date)), Look::plain(theme::DIM))]));
+            rows.push(pill(cols, id, format!("{who}{} · {}", m.text, hm(m.date))));
+            prev = None;
             continue;
         }
-        let name = if m.out { "Tu".to_string() } else if m.sender.is_empty() { "…".into() } else { m.sender.clone() };
-        let mut head = vec![(name, Look::bold(if m.out { theme::DIM } else { theme::ACCENT })), (format!("  {}", hm(m.date)), Look::plain(theme::DIM))];
-        if m.edited {
-            head.push((" · modificato".into(), Look::plain(theme::DIM)));
+        let run = prev.is_some_and(|p| continues(p, m));
+        if !run {
+            rows.push(Row::new(None, 0, Vec::new()));
         }
-        rows.push(Row::new(id, 0, head));
+        prev = Some(m);
+        let faint = Look::plain(dim(m.out));
+        let mut body: Vec<Row> = Vec::new();
+        if !m.out && group && !run {
+            let name = if m.sender.is_empty() { "…" } else { m.sender.as_str() };
+            let mut r = Row::new(id, 0, vec![(clip(name, maxw), Look::bold(person(m.sender_id, name)))]);
+            r.avatar = m.sender_id;
+            body.push(r);
+        }
         if let Some(f) = &m.forwarded {
-            rows.push(Row::new(id, INDENT, vec![(format!("↪ inoltrato da {f}"), Look::plain(theme::DIM))]));
+            body.push(Row::new(id, 0, vec![(clip(&format!("↪ inoltrato da {f}"), maxw), faint)]));
         }
         if let Some(r) = m.reply_to {
             let quoted = c.message(r).map_or_else(|| "un messaggio".to_string(), |q| format!("{}: {}", q.sender, q.preview()));
-            rows.push(Row::new(id, INDENT, vec![(format!("↳ {quoted}"), Look::plain(theme::DIM))]));
+            let mut row = Row::new(id, 1, vec![(clip(&quoted, maxw - 1), faint)]);
+            row.quote = true;
+            body.push(row);
         }
         if let Some(media) = m.media.as_ref().filter(|x| m.picture.is_none() || x.as_str() != "foto") {
-            rows.push(Row::new(id, INDENT, vec![(format!("[{media}]"), Look::plain(theme::CODE))]));
+            body.push(Row::new(id, 0, vec![(clip(&format!("[{media}]"), maxw), Look::plain(theme::CODE))]));
         }
         if let Some(p) = m.picture {
-            let size = shown_size(p, width as i32 * cw);
+            let size = shown_size(p, maxw as i32 * cw);
             for band in 0..(size.1 + 4 + ch - 1) / ch.max(1) {
-                rows.push(Row { picture: Some(Band { band, size }), ..Row::new(id, INDENT, Vec::new()) });
+                body.push(Row { picture: Some(Band { band, size }), ..Row::new(id, 0, Vec::new()) });
             }
         }
         if !m.text.is_empty() {
-            for l in wrap(&m.text, width) {
-                rows.push(Row::new(id, INDENT, styled(m, l.start, l.end)));
+            for l in wrap(&m.text, maxw) {
+                body.push(Row::new(id, 0, styled(m, l.start, l.end)));
             }
+        }
+        // The time goes on the last row when there is room, else under it.
+        let stamp = format!("{}{}", if m.edited { "✎ " } else { "" }, hm(m.date));
+        let sw = cells(&stamp);
+        match body.last_mut() {
+            Some(last) if last.picture.is_none() && !last.quote && last.indent + last.width(cw) + 1 + sw <= maxw => last.stamp = Some(stamp),
+            _ => {
+                let mut r = Row::new(id, 0, Vec::new());
+                r.stamp = Some(stamp);
+                body.push(r);
+            }
+        }
+        let inner = body.iter().map(|r| r.indent + r.width(cw) + if r.stamp.is_some() && !r.pieces.is_empty() { 1 + sw } else if r.stamp.is_some() { sw } else { 0 }).max().unwrap_or(sw).min(maxw);
+        let (left, kind) = if m.out { (cols.saturating_sub(inner + 2), BubbleKind::Out) } else { (gutter, BubbleKind::In) };
+        let last = body.len() - 1;
+        for (k, mut r) in body.into_iter().enumerate() {
+            r.indent += left + 1;
+            r.bubble = Some(Bubble { left, width: inner + 2, kind, top: k == 0, bottom: k == last });
+            rows.push(r);
         }
     }
     rows
@@ -339,26 +452,43 @@ fn draw_pieces(c: &mut Canvas, g: &mut Glyphs, (x, y): (i32, i32), pieces: &[(St
     }
 }
 
-fn entry(c: &mut Canvas, g: &mut Glyphs, chat: &Chat, (x, y, w): (i32, i32, i32), now: i64) {
+/// A chat's (or a sender's) picture in a circle at (x, y), else its
+/// initial on a colour of its own.
+fn avatar(c: &mut Canvas, g: &mut Glyphs, chats: &Chats, id: ChatId, name: &str, (x, y, d): (i32, i32, i32)) {
+    let img = chats.avatars.get(&id);
+    c.disc(x, y, d, img, person(Some(id), name));
+    if img.is_none() {
+        let initial = name.chars().find(|ch| ch.is_alphanumeric()).map_or('?', |ch| ch.to_uppercase().next().unwrap_or(ch));
+        let size = d * 11 / 20;
+        if let Some(m) = g.icon(initial, size) {
+            c.mask(x + (d - size) / 2, y + (d - size) / 2, &m, theme::BG);
+        }
+    }
+}
+
+fn entry(c: &mut Canvas, g: &mut Glyphs, chats: &Chats, chat: &Chat, (x, y, w, h): Rect, now: i64) {
     let (cw, ch) = g.cell;
-    let cols = ((w - 2 * PAD) / cw).max(1) as usize;
+    let av = h - 12;
+    avatar(c, g, chats, chat.id, &chat.name, (x + PAD, y + 6, av));
+    let tx = x + 2 * PAD + av;
+    let cols = ((w - PAD - (tx - x)) / cw).max(1) as usize;
     let date = chat.last.as_ref().map_or_else(String::new, |m| short_date(m.date, now));
     let badge = if chat.unread > 0 { chat.unread.to_string() } else { String::new() };
     let right = cells(&date);
-    g.draw_text(c, (x + PAD, y + 4), &chat.name, cols.saturating_sub(right + 1), theme::FG, chat.unread > 0);
-    g.draw_text(c, (x + w - PAD - right as i32 * cw, y + 4), &date, right, theme::DIM, false);
-    let bw = if badge.is_empty() { 0 } else { cells(&badge) as i32 * cw + 8 };
+    g.draw_text(c, (tx, y + 8), &chat.name, cols.saturating_sub(right + 1), theme::FG, chat.unread > 0);
+    g.draw_text(c, (x + w - PAD - right as i32 * cw, y + 8), &date, right, theme::DIM, false);
+    let bw = if badge.is_empty() { 0 } else { (cells(&badge) as i32 + 1) * cw + 4 };
     if bw > 0 {
         let bx = x + w - PAD - bw;
-        c.fill(bx, y + ch + 5, bw, ch - 2, if chat.muted { theme::LINE } else { theme::ACCENT });
-        g.draw_text(c, (bx + 4, y + ch + 4), &badge, usize::MAX, if chat.muted { theme::FG } else { theme::BG }, true);
+        c.fill_round(bx, y + ch + 8, bw, ch - 2, (ch - 2) / 2, corner::ALL, if chat.muted { theme::LINE } else { theme::ACCENT });
+        g.draw_text(c, (bx + cw / 2 + 2, y + ch + 7), &badge, usize::MAX, if chat.muted { theme::FG } else { theme::BG }, true);
     }
     let preview = chat.last.as_ref().map_or_else(String::new, |m| {
         let who = if m.out { "Tu: ".to_string() } else if chat.kind == Kind::Group && !m.sender.is_empty() && !m.service { format!("{}: ", m.sender.split(' ').next().unwrap_or("")) } else { String::new() };
         format!("{who}{}", m.preview())
     });
     let room = cols.saturating_sub(if bw > 0 { (bw / cw) as usize + 2 } else { 0 });
-    g.draw_text(c, (x + PAD, y + ch + 4), &preview, room, theme::DIM, false);
+    g.draw_text(c, (tx, y + ch + 7), &preview, room, theme::DIM, false);
 }
 
 /// Draws the logged-in view.
@@ -368,26 +498,32 @@ pub fn draw(c: &mut Canvas, g: &mut Glyphs, chats: &Chats, size: (i32, i32), acc
     let (cw, ch) = g.cell;
     let l = layout(chats, size, g.cell);
     c.fill(0, 0, w, h, theme::BG);
-    c.fill(0, 0, l.list.2, h, theme::PANEL);
-    c.fill(l.list.2, 0, 1, h, theme::LINE);
+    c.fill(0, 0, l.rail.2, h, theme::RAIL);
+    c.fill(l.list.0, 0, l.list.2, h, theme::PANEL);
+    c.fill(l.rail.2 - 1, 0, 1, h, theme::LINE);
+    c.fill(l.list.0 + l.list.2, 0, 1, h, theme::LINE);
 
-    let title = if account.is_empty() { "Telegram".to_string() } else { format!("Telegram · {account}") };
-    g.draw_text(c, (PAD, PAD), &title, ((l.title.2 - 2 * PAD) / cw).max(1) as usize, theme::FG, true);
+    let title = if account.is_empty() { "Telegram".to_string() } else { account.to_string() };
+    g.draw_text(c, (l.title.0 + PAD, PAD), &title, ((l.title.2 - 2 * PAD) / cw).max(1) as usize, theme::FG, true);
     let current = chats.folder.map_or(0, |f| f + 1);
-    for (k, (t, r)) in chats.tabs().iter().zip(&l.tabs).enumerate() {
+    for (k, (t, r)) in chats.tabs().iter().zip(&l.rail_items).enumerate() {
         if k == current {
-            c.fill(r.0, r.1, r.2, r.3, theme::SELECTED);
+            c.fill_round(r.0, r.1, r.2, r.3, RADIUS, corner::ALL, theme::SELECTED);
         }
-        let room = (r.2 / cw - 2).max(1) as usize;
+        let badge = if t.1 > 0 { t.1.to_string() } else { String::new() };
+        let bw = if badge.is_empty() { 0 } else { (cells(&badge) as i32 + 1) * cw };
+        let room = ((r.2 - bw) / cw - 1).max(1) as usize;
         let color = if k == current { theme::FG } else { theme::DIM };
-        g.draw_text(c, (r.0 + cw, r.1 + 3), &t.0, room, color, k == current);
-        if t.1 > 0 {
-            let n = t.1.to_string();
-            g.draw_text(c, (r.0 + r.2 - (cells(&n) as i32 + 1) * cw, r.1 + 3), &n, usize::MAX, theme::ACCENT, true);
+        let ty = r.1 + (r.3 - ch) / 2;
+        g.draw_text(c, (r.0 + cw / 2 + 2, ty), &t.0, room, color, k == current);
+        if bw > 0 {
+            let bx = r.0 + r.2 - bw - 4;
+            c.fill_round(bx, ty + 2, bw, ch - 4, (ch - 4) / 2, corner::ALL, if k == current { theme::FG } else { theme::ACCENT });
+            g.draw_text(c, (bx + cw / 2, ty + 1), &badge, usize::MAX, theme::BG, true);
         }
     }
     if let Some(f) = l.filter {
-        chats.filter.draw(c, g, f, focused, if chats.forward.is_some() { "inoltra a…" } else { "cerca una chat…" });
+        chats.filter.draw_round(c, g, f, focused, if chats.forward.is_some() { "inoltra a…" } else { "cerca una chat…" });
     }
     let shown = chats.visible();
     let entries = (l.list.3 / l.entry_h).max(1) as usize;
@@ -400,18 +536,25 @@ pub fn draw(c: &mut Canvas, g: &mut Glyphs, chats: &Chats, size: (i32, i32), acc
             _ => k == chats.picked,
         };
         if lit {
-            c.fill(0, y, l.list.2, l.entry_h, theme::SELECTED);
+            c.fill_round(l.list.0 + 4, y + 2, l.list.2 - 8, l.entry_h - 4, RADIUS, corner::ALL, theme::SELECTED);
         }
-        entry(c, g, chat, (0, y, l.list.2), now);
+        entry(c, g, chats, chat, (l.list.0, y, l.list.2, l.entry_h), now);
     }
     if chats.list.is_empty() {
-        g.draw_text(c, (PAD, l.list.1 + 4), "caricamento delle chat…", usize::MAX, theme::DIM, false);
+        g.draw_text(c, (l.list.0 + PAD, l.list.1 + 4), "caricamento delle chat…", usize::MAX, theme::DIM, false);
     }
 
-    let (hx, _, hw, _) = l.header;
-    let hroom = ((hw - 2 * PAD) / cw).max(1) as usize;
-    let name = chats.open.and_then(|o| chats.chat(o)).map_or("", |c| c.name.as_str());
-    g.draw_text(c, (hx + PAD, PAD), name, hroom, theme::FG, true);
+    let (hx, _, hw, hh) = l.header;
+    let open_chat = chats.open.and_then(|o| chats.chat(o));
+    let mut tx = hx + PAD;
+    if let Some(chat) = open_chat {
+        let d = hh - 2 * PAD + 4;
+        avatar(c, g, chats, chat.id, &chat.name, (tx, PAD - 2, d));
+        tx += d + PAD;
+    }
+    let hroom = ((hx + hw - PAD - tx) / cw).max(1) as usize;
+    let name = open_chat.map_or("", |c| c.name.as_str());
+    g.draw_text(c, (tx, PAD), name, hroom, theme::FG, true);
     let hint = match chats.focus {
         Focus::Composer if chats.open.is_none() => "↑↓ scegli · Invio apri · lettere: cerca · Ctrl+Tab cartella · Esc tutte le chat",
         Focus::Messages => "r rispondi · e modifica · f inoltra · c copia · o apri · Canc elimina",
@@ -424,10 +567,10 @@ pub fn draw(c: &mut Canvas, g: &mut Glyphs, chats: &Chats, size: (i32, i32), acc
         (None, Some(n)) => (n.as_str(), theme::FG),
         _ => (hint, theme::DIM),
     };
-    g.draw_text(c, (hx + PAD, PAD + ch + 4), line, hroom, color, false);
-    c.fill(hx, l.header.3 - 1, hw, 1, theme::LINE);
+    g.draw_text(c, (tx, PAD + ch + 4), line, hroom, color, false);
+    c.fill(hx, hh - 1, hw, 1, theme::LINE);
     if let Some(f) = l.search {
-        chats.filter.draw(c, g, f, focused, "cerca nella chat…");
+        chats.filter.draw_round(c, g, f, focused, "cerca nella chat…");
     }
 
     let (vx, vy, vw, vh) = l.view;
@@ -438,21 +581,45 @@ pub fn draw(c: &mut Canvas, g: &mut Glyphs, chats: &Chats, size: (i32, i32), acc
     let loading = chats.open.and_then(|o| chats.history.get(&o)).is_some_and(|h| h.loading);
     for (k, row) in all.iter().enumerate().skip(first).take(view_rows) {
         let y = vy + vh - (all.len().min(first + view_rows) - k) as i32 * ch;
-        if row.msg.is_some() && row.msg == chats.selected {
-            c.fill(vx - 4, y, vw + 8, ch, if chats.confirm == chats.selected { theme::ERROR } else { theme::SELECTED });
+        if let Some(b) = &row.bubble {
+            let armed = row.msg.is_some() && row.msg == chats.confirm;
+            let picked = row.msg.is_some() && row.msg == chats.selected;
+            let color = match b.kind {
+                _ if armed => theme::ERROR,
+                BubbleKind::Pill => theme::PILL,
+                _ if picked => theme::BUBBLE_SELECTED,
+                BubbleKind::Out => theme::BUBBLE_OUT,
+                BubbleKind::In => theme::BUBBLE_IN,
+            };
+            let corners = if b.top { corner::TOP } else { 0 } | if b.bottom { corner::BOTTOM } else { 0 };
+            let (y0, y1) = (y + b.top as i32, y + ch - b.bottom as i32);
+            c.fill_round(vx + b.left as i32 * cw, y0, b.width as i32 * cw, y1 - y0, RADIUS, corners, color);
         }
-        draw_pieces(c, g, (vx + row.indent as i32 * cw, y), &row.pieces, cols.saturating_sub(row.indent));
+        let x = vx + row.indent as i32 * cw;
+        if row.quote {
+            c.fill(x - cw / 2 - 1, y + 2, 2, ch - 4, theme::ACCENT);
+        }
+        let bubble_right = row.bubble.map_or(cols, |b| b.left + b.width - 1);
+        draw_pieces(c, g, (x, y), &row.pieces, bubble_right.saturating_sub(row.indent));
+        if let (Some(stamp), Some(b)) = (&row.stamp, &row.bubble) {
+            let faint = if b.kind == BubbleKind::Out { theme::DIM_OUT } else { theme::DIM };
+            g.draw_text(c, (vx + (b.left + b.width - 1 - cells(stamp)) as i32 * cw, y), stamp, usize::MAX, faint, false);
+        }
+        if let Some(id) = row.avatar {
+            let name = chats.chat(id).map_or_else(|| row.pieces.first().map_or("", |p| p.0.as_str()), |c| c.name.as_str());
+            avatar(c, g, chats, id, name, (vx, y + 2, AVATAR_MSG));
+        }
         if let (Some(b), Some(id)) = (row.picture, row.msg) {
-            let (px, top) = (vx + row.indent as i32 * cw, y - b.band * ch + 2);
-            let band = (px, y.max(vy), b.size.0, (y + ch).min(vy + vh) - y.max(vy));
+            let top = y - b.band * ch + 2;
+            let band = (x, y.max(vy), b.size.0, (y + ch).min(vy + vh) - y.max(vy));
             match chats.open.and_then(|o| chats.pictures.get(&(o, id))) {
-                Some(img) => c.image_in(px, top, b.size.0, b.size.1, img, band),
+                Some(img) => c.image_in(x, top, b.size.0, b.size.1, img, band),
                 None => {
                     let (bx, by, bw, bh) = band;
                     let (y0, y1) = (by.max(top), (by + bh).min(top + b.size.1));
                     c.fill(bx, y0, bw, y1 - y0, theme::PANEL);
                     if b.band == 0 {
-                        g.draw_text(c, (px + PAD, y + 2), "…", usize::MAX, theme::DIM, false);
+                        g.draw_text(c, (x + PAD, y + 2), "…", usize::MAX, theme::DIM, false);
                     }
                 }
             }
@@ -484,7 +651,7 @@ pub fn draw(c: &mut Canvas, g: &mut Glyphs, chats: &Chats, size: (i32, i32), acc
     }
     let composer_focus = focused && matches!(chats.focus, Focus::Composer);
     let placeholder = if chats.open.is_some() { "Scrivi un messaggio… (Invio invia, Maiusc+Invio a capo)" } else { "" };
-    chats.composer.draw(c, g, l.composer, composer_focus, placeholder);
+    chats.composer.draw_round(c, g, l.composer, composer_focus, placeholder);
     if let Some(m) = &chats.menu {
         draw_menu(c, g, chats, m, size);
     }
@@ -504,10 +671,34 @@ mod tests {
         let mut long = msg(a, 2, true, "una riga abbastanza lunga da andare a capo");
         long.reply_to = Some(1);
         c.apply(::tg::Event::History { chat: a, messages: vec![msg(a, 1, false, "ciao"), long], older: false });
-        let rows = rows(&c, 20, (8, 16));
+        let rows = rows(&c, 24, (8, 16));
         let text: Vec<String> = rows.iter().map(|r| r.pieces.iter().map(|p| p.0.as_str()).collect()).collect();
-        assert!(text[0].starts_with("── "));
-        assert!(text.iter().any(|t| t.starts_with("↳ Anna: ciao")));
-        assert!(rows.iter().filter(|r| r.msg == Some(2) && r.indent == INDENT).count() >= 3);
+        assert_eq!(rows[0].bubble.map(|b| b.kind), Some(BubbleKind::Pill));
+        assert!(rows.iter().any(|r| r.quote && text[rows.iter().position(|x| std::ptr::eq(x, r)).unwrap()].starts_with("Anna: ciao")));
+        // The outgoing message is right-aligned, its bubble ending at the edge.
+        let out: Vec<&Row> = rows.iter().filter(|r| r.msg == Some(2)).collect();
+        assert!(out.len() >= 4);
+        let b = out[0].bubble.unwrap();
+        assert_eq!((b.kind, b.left + b.width), (BubbleKind::Out, 24));
+        assert!(out[0].bubble.unwrap().top && out.last().unwrap().bubble.unwrap().bottom);
+        assert!(out.last().unwrap().stamp.is_some() || out.iter().any(|r| r.stamp.is_some()));
+    }
+
+    #[test]
+    fn a_run_of_messages_shares_a_gap_and_a_name() {
+        let mut c = Chats::new();
+        let mut g = chat(1, "Famiglia", 0);
+        g.kind = ::tg::Kind::Group;
+        c.apply(::tg::Event::Chats(vec![g]));
+        let id = c.list[0].id;
+        c.open_chat(id);
+        let (mut a, mut b) = (msg(id, 1, false, "uno"), msg(id, 2, false, "due"));
+        (a.sender_id, b.sender_id) = (Some(id), Some(id));
+        c.apply(::tg::Event::History { chat: id, messages: vec![a, b], older: false });
+        let rows = rows(&c, 40, (8, 16));
+        // One name, one picture; no blank row between the two bubbles.
+        assert_eq!(rows.iter().filter(|r| r.avatar.is_some()).count(), 1);
+        let first_of_two = rows.iter().position(|r| r.msg == Some(2)).unwrap();
+        assert_eq!(rows[first_of_two - 1].msg, Some(1));
     }
 }

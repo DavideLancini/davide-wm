@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use grammers_client::media::Attribute;
 use grammers_client::message::InputMessage;
 use grammers_client::sender::{ConnectionParams, UpdatesConfiguration};
 use grammers_client::session::types::PeerRef;
@@ -24,7 +25,7 @@ use grammers_client::update::Update;
 use grammers_client::{tl, Client, InvocationError, SenderPool, SignInError};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
-pub use chat::{Anchor, Chat, ChatId, Folder, Kind, Msg, Span, Style};
+pub use chat::{Anchor, Audio, Chat, ChatId, Folder, Kind, Msg, Span, Style};
 use session::FileSession;
 
 /// Wait before trying again to reach Telegram.
@@ -62,6 +63,10 @@ pub enum Cmd {
     Picture { chat: ChatId, id: i32 },
     /// A message's photo or file, downloaded whole, to open.
     Download { chat: ChatId, id: i32 },
+    /// The profile picture of a chat or of a sender.
+    Avatar(ChatId),
+    /// A recorded voice message (an Ogg Opus file), sent.
+    SendVoice { chat: ChatId, path: PathBuf, seconds: u32, waveform: Vec<u8>, reply_to: Option<i32> },
 }
 
 /// A decoded picture: RGBA, row-major.
@@ -74,6 +79,7 @@ pub struct Picture {
 
 /// What the window is told, each step replacing the one before.
 #[derive(Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum Event {
     /// No api_id and api_hash saved yet.
     NeedApi,
@@ -102,8 +108,10 @@ pub enum Event {
     /// Messages matching a search, newest first.
     Found { chat: ChatId, query: String, messages: Vec<Msg> },
     Picture { chat: ChatId, id: i32, picture: Picture },
+    /// A profile picture, a few dozen pixels across.
+    Avatar { chat: ChatId, picture: Picture },
     /// A download is done, at this path.
-    Downloaded(PathBuf),
+    Downloaded { chat: ChatId, id: i32, path: PathBuf },
 }
 
 /// The running back end; dropping it ends the connection and the thread.
@@ -264,7 +272,7 @@ async fn run(dir: PathBuf, mut cmds: UnboundedReceiver<Cmd>, out: Out) {
         let SenderPool { runner, handle, updates } = SenderPool::with_configuration(Arc::clone(&session), id, params);
         let client = Client::new(handle);
         let pool = tokio::spawn(runner.run());
-        let link = Link { client: client.clone(), session: Arc::clone(&session), out: out.clone(), me: Default::default() };
+        let link = Link { client: client.clone(), session: Arc::clone(&session), out: out.clone(), me: Default::default(), photos: Default::default(), fetching: Arc::new(tokio::sync::Semaphore::new(4)) };
         let end = account(&link, &hash, &mut cmds, updates).await;
         drop((link, client));
         let _ = pool.await;
@@ -297,12 +305,55 @@ async fn api(dir: &Path, cmds: &mut UnboundedReceiver<Cmd>, out: &Out) -> Option
     }
 }
 
+/// A profile picture's file in the cache: the chat and the photo's id.
+fn avatar_file(chat: ChatId, photo_id: i64) -> PathBuf {
+    cache().join("avatars").join(format!("{}_{photo_id}.jpg", chat.bot_api_dialog_id_unchecked()))
+}
+
+/// How long a sender's picture is trusted without asking Telegram.
+const AVATAR_TTL: Duration = Duration::from_secs(24 * 3600);
+
+/// The newest cached picture of `chat` (any photo id) and its age.
+fn cached_avatar(chat: ChatId) -> Option<(PathBuf, Duration)> {
+    let prefix = format!("{}_", chat.bot_api_dialog_id_unchecked());
+    std::fs::read_dir(cache().join("avatars"))
+        .ok()?
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+        .filter_map(|e| Some((e.path(), e.metadata().ok()?.modified().ok()?.elapsed().unwrap_or_default())))
+        .min_by_key(|(_, age)| *age)
+}
+
+fn photo_id(p: &grammers_client::media::ChatPhoto) -> i64 {
+    match &p.raw {
+        tl::enums::InputFileLocation::InputPeerPhotoFileLocation(l) => l.photo_id,
+        _ => 0,
+    }
+}
+
+/// A voice message's waveform, 5-bit samples packed little-endian.
+fn pack_waveform(samples: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; (samples.len() * 5).div_ceil(8) + 1];
+    for (i, s) in samples.iter().enumerate() {
+        let (byte, bit) = (i * 5 / 8, i * 5 % 8);
+        let word = ((*s & 31) as u16) << bit;
+        out[byte] |= word as u8;
+        out[byte + 1] |= (word >> 8) as u8;
+    }
+    out.truncate((samples.len() * 5).div_ceil(8));
+    out
+}
+
 /// What the account's commands work with.
 #[derive(Clone)]
 struct Link {
     client: Client,
     session: Arc<FileSession>,
     out: Out,
+    /// The profile pictures of the listed chats, as the list gave them.
+    photos: Arc<std::sync::Mutex<std::collections::HashMap<ChatId, grammers_client::media::ChatPhoto>>>,
+    /// Profile pictures being fetched at once.
+    fetching: Arc<tokio::sync::Semaphore>,
     /// The account's own chat, once logged in.
     me: Arc<std::sync::OnceLock<ChatId>>,
 }
@@ -385,7 +436,12 @@ impl Link {
         let mut chats = Vec::new();
         loop {
             match it.next().await {
-                Ok(Some(d)) => chats.push(chat::chat(&d)),
+                Ok(Some(d)) => {
+                    if let Ok(Some(photo)) = d.peer().photo(false).await {
+                        self.photos.lock().unwrap().insert(d.peer_id(), photo);
+                    }
+                    chats.push(chat::chat(&d));
+                }
                 Ok(None) => break,
                 Err(e) => return self.out.send(Event::Error(describe(&e))),
             }
@@ -456,6 +512,22 @@ impl Link {
                 let link = self.clone();
                 tokio::spawn(async move { link.picture(chat, id).await });
             }
+            Cmd::Avatar(chat) => {
+                let link = self.clone();
+                tokio::spawn(async move { link.avatar(chat).await });
+            }
+            Cmd::SendVoice { chat, path, seconds, waveform, reply_to } => {
+                let data = std::fs::read(&path).map_err(|e| e.to_string())?;
+                let name = path.file_name().map_or_else(|| "voice.ogg".into(), |n| n.to_string_lossy().into_owned());
+                let up = self.client.upload_stream(&mut std::io::Cursor::new(&data), data.len(), name).await.map_err(|e| e.to_string())?;
+                let msg = InputMessage::new()
+                    .document(up)
+                    .mime_type("audio/ogg")
+                    .attribute(Attribute::Voice { duration: Duration::from_secs(seconds as u64), waveform: Some(pack_waveform(&waveform)) })
+                    .reply_to(reply_to);
+                let m = self.client.send_message(self.peer(chat).await?, msg).await.map_err(e)?;
+                self.out.send(Event::Message(chat::msg(&m)));
+            }
             Cmd::Download { chat, id } => {
                 let link = self.clone();
                 tokio::spawn(async move {
@@ -503,6 +575,47 @@ impl Link {
         }
     }
 
+        /// The profile picture of `chat`, from the cache or downloaded into it.
+    /// A list's chats know their photo; a sender is asked about, at most
+    /// once a day. Failures stay quiet: the chat keeps its initial.
+    async fn avatar(&self, chat: ChatId) {
+        let Ok(_slot) = self.fetching.acquire().await else { return };
+        let known = self.photos.lock().unwrap().get(&chat).cloned();
+        let path = match known {
+            Some(p) => {
+                let path = avatar_file(chat, photo_id(&p));
+                if !path.exists() {
+                    let Ok(data) = self.fetch(&p).await else { return };
+                    let _ = save(&path, &data);
+                }
+                Some(path)
+            }
+            None => match cached_avatar(chat).filter(|(_, age)| *age < AVATAR_TTL) {
+                Some((path, _)) => Some(path),
+                None => {
+                    let Ok(peer) = self.peer(chat).await else { return };
+                    let Ok(peer) = self.client.resolve_peer(peer).await else { return };
+                    match peer.photo(false).await {
+                        Ok(Some(p)) => {
+                            let Ok(data) = self.fetch(&p).await else { return };
+                            let path = avatar_file(chat, photo_id(&p));
+                            let _ = save(&path, &data);
+                            Some(path)
+                        }
+                        Ok(None) => None,
+                        Err(_) => return,
+                    }
+                }
+            },
+        };
+        let Some(mut img) = path.and_then(|p| std::fs::read(p).ok()).and_then(|d| jpeg::decode(&d).ok()) else { return };
+        // Shown at most a few dozen pixels across: half the size, a quarter of the memory.
+        if img.width >= 120 {
+            img = jpeg::halve(&img);
+        }
+        self.out.send(Event::Avatar { chat, picture: Picture { width: img.width as u32, height: img.height as u32, rgba: img.pixels } });
+    }
+
     /// Message `id`'s photo or file in the cache, downloaded if missing.
     async fn download(&self, chat: ChatId, id: i32) -> Result<(), String> {
         use grammers_client::media::Media;
@@ -517,7 +630,7 @@ impl Link {
             let data = self.fetch(&media).await?;
             save(&path, &data).map_err(|e| e.to_string())?;
         }
-        self.out.send(Event::Downloaded(path));
+        self.out.send(Event::Downloaded { chat, id, path });
         Ok(())
     }
 
