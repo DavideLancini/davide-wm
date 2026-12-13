@@ -63,6 +63,8 @@ pub enum Cmd {
     Picture { chat: ChatId, id: i32 },
     /// A message's photo or file, downloaded whole, to open.
     Download { chat: ChatId, id: i32 },
+    /// A message's photo or file, copied to this path (downloaded first).
+    Save { chat: ChatId, id: i32, to: PathBuf },
     /// The profile picture of a chat or of a sender.
     Avatar(ChatId),
     /// Files sent one message each (a photo when it is a small picture),
@@ -540,6 +542,15 @@ impl Link {
                 let link = self.clone();
                 tokio::spawn(async move { link.picture(chat, id).await });
             }
+            Cmd::Save { chat, id, to } => {
+                let link = self.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = link.save(chat, id, to).await {
+                        link.out.send(Event::Note(String::new()));
+                        link.out.send(Event::Error(e));
+                    }
+                });
+            }
             Cmd::Avatar(chat) => {
                 let link = self.clone();
                 tokio::spawn(async move { link.avatar(chat).await });
@@ -678,6 +689,22 @@ impl Link {
 
     /// Message `id`'s photo or file in the cache, downloaded if missing.
     async fn download(&self, chat: ChatId, id: i32) -> Result<(), String> {
+        let path = self.cached(chat, id).await?;
+        self.out.send(Event::Downloaded { chat, id, path });
+        Ok(())
+    }
+
+    /// Message `id`'s file copied to `to`.
+    async fn save(&self, chat: ChatId, id: i32, to: PathBuf) -> Result<(), String> {
+        self.out.send(Event::Note("scarico il file…".into()));
+        let from = self.cached(chat, id).await?;
+        tokio::fs::copy(&from, &to).await.map_err(|e| format!("{}: {e}", to.display()))?;
+        self.out.send(Event::Note(format!("salvato in {}", to.display())));
+        Ok(())
+    }
+
+    /// The path of message `id`'s photo or file in the cache, downloaded if missing.
+    async fn cached(&self, chat: ChatId, id: i32) -> Result<PathBuf, String> {
         use grammers_client::media::Media;
         let media = self.media(chat, id).await?;
         let name = match &media {
@@ -690,8 +717,7 @@ impl Link {
             let data = self.fetch(&media).await?;
             save(&path, &data).map_err(|e| e.to_string())?;
         }
-        self.out.send(Event::Downloaded { chat, id, path });
-        Ok(())
+        Ok(path)
     }
 
     fn update(&self, u: Update) {

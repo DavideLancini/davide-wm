@@ -112,6 +112,8 @@ pub enum Act {
     OpenLink,
     /// Its photo or file, downloaded, with its application.
     Open,
+    /// Its photo or file, saved where the file chooser says.
+    Save,
     Delete,
 }
 
@@ -125,6 +127,7 @@ impl Act {
             Act::Copy => "Copia il testo",
             Act::OpenLink => "Apri il link",
             Act::Open => "Apri il file",
+            Act::Save => "Salva con nome…",
             Act::Delete if armed => "Elimina davvero",
             Act::Delete => "Elimina",
         }
@@ -138,6 +141,7 @@ impl Act {
             Act::Forward => "f",
             Act::Copy => "c",
             Act::OpenLink | Act::Open => "o",
+            Act::Save => "s",
             Act::Delete => "Canc",
         }
     }
@@ -171,6 +175,8 @@ pub struct Reaction {
     pub record: Option<RecCmd>,
     /// The file chooser is wanted, to send files.
     pub attach: bool,
+    /// A file to save: the chooser is wanted for its destination (chat, message, name).
+    pub save: Option<(ChatId, i32, String)>,
     /// The key was for none of this.
     pub unhandled: bool,
 }
@@ -705,6 +711,7 @@ impl Chats {
         }
         if m.file {
             acts.push(Act::Open);
+            acts.push(Act::Save);
         }
         acts.extend([Act::Reply, Act::Forward]);
         if m.out && !m.service {
@@ -755,6 +762,10 @@ impl Chats {
                 vec![Cmd::Download { chat: m.chat, id }]
             }
             Act::Open => Vec::new(),
+            Act::Save => {
+                let Some(name) = m.file_name.clone().filter(|_| m.file) else { return Reaction::default() };
+                return Reaction { save: Some((m.chat, id, name)), ..Reaction::default() };
+            }
             Act::Delete => {
                 if self.confirm == Some(id) {
                     self.confirm = None;
@@ -964,6 +975,7 @@ impl Chats {
             (_, Some(0x66)) if !ctrl => return self.act(id, Act::Forward),
             (_, Some(0x6f)) if !ctrl && links => return self.act(id, Act::OpenLink),
             (_, Some(0x6f)) if !ctrl && file => return self.act(id, Act::Open),
+            (_, Some(0x73)) if !ctrl && file => return self.act(id, Act::Save),
             _ => return Reaction { unhandled: true, ..Reaction::default() },
         };
         Reaction { cmds, ..Reaction::default() }
@@ -1044,7 +1056,7 @@ pub mod tests {
     use super::*;
 
     pub fn msg(chat: ChatId, id: i32, out: bool, text: &str) -> Msg {
-        Msg { chat, id, out, sender: if out { "Tu".into() } else { "Anna".into() }, sender_id: None, date: 1_764_590_400 + id as i64 * 60, edited: false, text: text.into(), spans: Vec::new(), links: Vec::new(), media: None, file: false, picture: None, reply_to: None, forwarded: None, audio: None, service: false }
+        Msg { chat, id, out, sender: if out { "Tu".into() } else { "Anna".into() }, sender_id: None, date: 1_764_590_400 + id as i64 * 60, edited: false, text: text.into(), spans: Vec::new(), links: Vec::new(), media: None, file: false, file_name: None, picture: None, reply_to: None, forwarded: None, audio: None, service: false }
     }
 
     pub fn chat(id: i64, name: &str, unread: i32) -> Chat {
@@ -1105,6 +1117,22 @@ pub mod tests {
         let r = c.player_event(PlayEvent::Failed("formato non supportato".into()));
         assert_eq!(r.open.as_deref(), Some("/x/5.flac"));
         assert!(c.playback.is_none());
+    }
+
+    #[test]
+    fn a_file_is_saved_under_its_name() {
+        let mut c = Chats::new();
+        c.apply(Event::Chats(vec![chat(1, "Anna", 0)]));
+        let a = c.list[0].id;
+        c.open_chat(a);
+        let mut doc = msg(a, 9, false, "");
+        (doc.file, doc.file_name) = (true, Some("relazione.pdf".into()));
+        c.apply(Event::History { chat: a, messages: vec![doc, msg(a, 10, false, "solo testo")], older: false });
+        assert!(Chats::acts(c.message(9).unwrap()).contains(&Act::Save));
+        assert!(!Chats::acts(c.message(10).unwrap()).contains(&Act::Save));
+        let r = c.act(9, Act::Save);
+        assert_eq!(r.save, Some((a, 9, "relazione.pdf".into())));
+        assert!(c.act(10, Act::Save).save.is_none());
     }
 
     #[test]

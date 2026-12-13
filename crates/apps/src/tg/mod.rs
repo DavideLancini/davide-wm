@@ -87,21 +87,21 @@ pub struct Tg {
     /// Records a voice message, while one is.
     recorder: Option<Recorder>,
     /// The file chooser is wanted: the bus service asks it.
-    attach_wanted: bool,
+    chooser: Option<Want>,
     /// The drag over the window that carries files: its offer.
     drop: Option<u32>,
 }
 
 impl Default for Tg {
     fn default() -> Tg {
-        Tg { windows: Vec::new(), backend: None, step: Step::Starting, field: Editor::new(), error: None, chats: Chats::new(), notified: Vec::new(), notices: Vec::new(), player: None, recorder: None, attach_wanted: false, drop: None }
+        Tg { windows: Vec::new(), backend: None, step: Step::Starting, field: Editor::new(), error: None, chats: Chats::new(), notified: Vec::new(), notices: Vec::new(), player: None, recorder: None, chooser: None, drop: None }
     }
 }
 
 impl Tg {
-    /// Whether the paperclip was pressed since last asked.
-    pub fn take_attach(&mut self) -> bool {
-        std::mem::take(&mut self.attach_wanted)
+    /// What the file chooser is wanted for, since last asked.
+    pub fn take_chooser(&mut self) -> Option<Want> {
+        self.chooser.take()
     }
 
     pub fn take_notices(&mut self) -> Vec<Notice> {
@@ -116,6 +116,15 @@ impl Tg {
         k as u64
     }
 
+}
+
+/// What the file chooser is wanted for.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Want {
+    /// Files to send to the open chat.
+    Send,
+    /// A destination for a message's file: chat, message, the name to offer.
+    Save { chat: ChatId, id: i32, name: String },
 }
 
 /// The tg window, asked for.
@@ -564,13 +573,24 @@ impl Client<Tg> {
             self.tg_paste(i);
         }
         if r.attach {
-            self.app.attach_wanted = true;
+            self.app.chooser = Some(Want::Send);
+        }
+        if let Some((chat, id, name)) = r.save {
+            self.app.chooser = Some(Want::Save { chat, id, name });
         }
         if let Some(p) = r.play {
             self.tg_play(p);
         }
         if let Some(rec) = r.record {
             self.tg_record(rec);
+        }
+    }
+
+    /// A destination chosen for a message's file: it is saved there.
+    pub(crate) fn tg_saved(&mut self, s: &mut State, chat: ChatId, id: i32, to: std::path::PathBuf) {
+        self.tg_send(Cmd::Save { chat, id, to });
+        if !self.app.windows.is_empty() {
+            self.tg_damage(s, 0);
         }
     }
 
@@ -894,7 +914,7 @@ impl Client<Tg> {
             return true;
         }
         if self.app.chats.open.is_some() && draw::contains(l.attach, x, y) {
-            self.app.attach_wanted = true;
+            self.app.chooser = Some(Want::Send);
             return true;
         }
         if self.app.chats.open.is_some() && draw::contains(l.action, x, y) {

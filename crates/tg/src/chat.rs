@@ -175,6 +175,8 @@ pub struct Msg {
     pub media: Option<String>,
     /// The media is a photo or a file, which can be downloaded.
     pub file: bool,
+    /// The name to save it under.
+    pub file_name: Option<String>,
     /// Width and height of the media's picture (a photo, a video's frame…).
     pub picture: Option<(i32, i32)>,
     pub reply_to: Option<i32>,
@@ -381,6 +383,15 @@ fn audio(m: &Media) -> Option<Audio> {
     })
 }
 
+/// The name a photo or file is saved under.
+fn file_name(m: &Media, id: i32) -> Option<String> {
+    match m {
+        Media::Photo(_) => Some(format!("foto-{id}.jpg")),
+        Media::Document(d) => Some(d.name().filter(|n| !n.is_empty()).map_or_else(|| format!("file-{id}"), str::to_string)),
+        _ => None,
+    }
+}
+
 fn forwarded(m: &Message) -> Option<String> {
     let tl::enums::MessageFwdHeader::Header(h) = m.forward_header()?;
     Some(h.from_name.or(h.post_author).unwrap_or_else(|| "inoltrato".into()))
@@ -406,6 +417,7 @@ pub fn msg(m: &Message) -> Msg {
         spans,
         links,
         file: matches!(content, Some(Media::Photo(_) | Media::Document(_))),
+        file_name: content.as_ref().and_then(|c| file_name(c, m.id())),
         picture: pictured.and_then(|x| thumb(x, PICTURE)).as_ref().and_then(dims),
         media: content.as_ref().map(media).filter(|s| !s.is_empty()),
         reply_to: m.reply_to_message_id(),

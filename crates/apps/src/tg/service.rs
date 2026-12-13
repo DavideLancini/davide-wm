@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use dbus::{Bus, Message, Value};
 
-use super::{Notice, Open, Tg};
+use ::tg::ChatId;
+
+use super::{Notice, Open, Tg, Want};
 use crate::bus::{dict, fallback, option, paths, send, strings, INTROSPECTION_HEAD};
 use crate::client::{Client, Service, State};
 
@@ -46,12 +48,15 @@ enum Chosen {
     Handled,
     /// The files picked, if any.
     Files(Vec<std::path::PathBuf>),
+    /// Where a message's file goes (none if the dialogue was dropped).
+    Saved { chat: ChatId, id: i32, to: Option<std::path::PathBuf> },
 }
 
-/// Where the file chooser is: the call waiting for its request, then the request.
+/// Where the file chooser is: the call waiting for its request, then the
+/// request, and what for.
 enum Pick {
-    Asked(u32),
-    Open(String),
+    Asked(u32, Want),
+    Open(String, Want),
 }
 
 impl TgBus {
@@ -92,25 +97,29 @@ impl TgBus {
         }
     }
 
-    /// Asks the session's file chooser (davide-wm's portal) for files to send.
-    fn pick_files(&mut self, c: &mut Client<Tg>) {
+    /// Asks the session's file chooser (davide-wm's portal): for files to
+    /// send, or for where to save one.
+    fn pick_files(&mut self, c: &mut Client<Tg>, want: Want) {
         if self.pick.is_some() {
             return;
         }
-        let options = dict(vec![("multiple", Value::Bool(true)), ("handle_token", Value::Str("tgattach".into()))]);
-        let call = Message::call(PORTAL, PORTAL_PATH, FILECHOOSER, "OpenFile", vec![Value::Str(String::new()), Value::Str("Invia file".into()), options]);
+        let (member, title, options) = match &want {
+            Want::Send => ("OpenFile", "Invia file", vec![("multiple", Value::Bool(true))]),
+            Want::Save { name, .. } => ("SaveFile", "Salva il file", vec![("current_name", Value::Str(name.clone()))]),
+        };
+        let call = Message::call(PORTAL, PORTAL_PATH, FILECHOOSER, member, vec![Value::Str(String::new()), Value::Str(title.into()), dict(options)]);
         let serial = self.bus.send(&call);
         let _ = self.bus.flush();
-        self.pick = Some(Pick::Asked(serial));
-        c.app.chats.note = Some("scegli i file da inviare…".into());
+        c.app.chats.note = Some(if want == Want::Send { "scegli i file da inviare…" } else { "scegli dove salvare il file…" }.into());
+        self.pick = Some(Pick::Asked(serial, want));
     }
 
     /// The chooser's answers: its request, then its response.
     fn chooser(&mut self, c: &mut Client<Tg>, m: &Message) -> Chosen {
         match (&self.pick, m.reply_serial) {
-            (Some(Pick::Asked(serial)), Some(r)) if *serial == r => {
+            (Some(Pick::Asked(serial, want)), Some(r)) if *serial == r => {
                 self.pick = match m.body.first() {
-                    Some(Value::Path(p)) if m.kind == dbus::METHOD_RETURN => Some(Pick::Open(p.clone())),
+                    Some(Value::Path(p)) if m.kind == dbus::METHOD_RETURN => Some(Pick::Open(p.clone(), want.clone())),
                     _ => {
                         c.app.chats.note = Some("il selettore di file non risponde".into());
                         None
@@ -118,12 +127,16 @@ impl TgBus {
                 };
                 return Chosen::Handled;
             }
-            (Some(Pick::Open(handle)), _) if m.is_signal(REQUEST, "Response") && m.path.as_deref() == Some(handle.as_str()) => {
+            (Some(Pick::Open(handle, want)), _) if m.is_signal(REQUEST, "Response") && m.path.as_deref() == Some(handle.as_str()) => {
                 let chosen = m.body.first().and_then(Value::as_u32) == Some(0);
-                let uris = strings(option(m.body.get(1), "uris"));
+                let files = if chosen { paths(&strings(option(m.body.get(1), "uris"))) } else { Vec::new() };
+                let out = match want {
+                    Want::Send => Chosen::Files(files),
+                    Want::Save { chat, id, .. } => Chosen::Saved { chat: *chat, id: *id, to: files.into_iter().next() },
+                };
                 self.pick = None;
                 c.app.chats.note = None;
-                return Chosen::Files(if chosen { paths(&uris) } else { Vec::new() });
+                return out;
             }
             _ => {}
         }
@@ -135,6 +148,7 @@ impl TgBus {
             Chosen::No => {}
             Chosen::Handled => return,
             Chosen::Files(files) => return c.tg_attached(s, files),
+            Chosen::Saved { chat, id, to } => return if let Some(to) = to { c.tg_saved(s, chat, id, to) },
         }
         let id = m.body.first().and_then(Value::as_u32);
         let key = self.shown.iter().find(|(_, v)| Some(**v) == id).map(|(k, _)| *k);
@@ -177,8 +191,8 @@ impl Service<Tg> for TgBus {
     }
 
     fn after(&mut self, c: &mut Client<Tg>) {
-        if c.app.take_attach() {
-            self.pick_files(c);
+        if let Some(want) = c.app.take_chooser() {
+            self.pick_files(c, want);
         }
         for n in c.app.take_notices() {
             match n {
@@ -208,43 +222,56 @@ mod tests {
         std::env::set_var("DBUS_SESSION_BUS_ADDRESS", &addr);
         let mut portal = Bus::session().unwrap();
         assert!(portal.request_name(PORTAL, 4).unwrap());
-        let handle = "/org/freedesktop/portal/desktop/request/1_9/tgattach";
-        let stand_in = std::thread::spawn(move || loop {
-            portal.read().unwrap();
-            while let Some(m) = portal.pop() {
-                if m.is_call(FILECHOOSER, "OpenFile") {
-                    assert_eq!(m.body[1].as_str(), Some("Invia file"));
-                    assert_eq!(option(m.body.get(2), "multiple").and_then(Value::as_bool), Some(true));
+        let stand_in = std::thread::spawn(move || {
+            let mut answered = 0;
+            while answered < 2 {
+                portal.read().unwrap();
+                while let Some(m) = portal.pop() {
+                    let (handle, uri) = if m.is_call(FILECHOOSER, "OpenFile") {
+                        assert_eq!(m.body[1].as_str(), Some("Invia file"));
+                        assert_eq!(option(m.body.get(2), "multiple").and_then(Value::as_bool), Some(true));
+                        ("/org/freedesktop/portal/desktop/request/1_9/send", "file:///tmp/a%20b.txt")
+                    } else if m.is_call(FILECHOOSER, "SaveFile") {
+                        assert_eq!(option(m.body.get(2), "current_name").and_then(Value::as_str), Some("relazione.pdf"));
+                        ("/org/freedesktop/portal/desktop/request/1_9/save", "file:///tmp/out.pdf")
+                    } else {
+                        continue;
+                    };
                     portal.send(&m.reply(vec![Value::Path(handle.into())]));
-                    let mut signal = Message::signal(handle, REQUEST, "Response", vec![Value::U32(0), dict(vec![("uris", Value::Array("s".into(), vec![Value::Str("file:///tmp/a%20b.txt".into())]))])]);
+                    let results = dict(vec![("uris", Value::Array("s".into(), vec![Value::Str(uri.into())]))]);
+                    let mut signal = Message::signal(handle, REQUEST, "Response", vec![Value::U32(0), results]);
                     signal.destination = m.sender.clone();
                     portal.send(&signal);
                     portal.flush().unwrap();
-                    return;
+                    answered += 1;
                 }
+                std::thread::sleep(Duration::from_millis(5));
             }
-            std::thread::sleep(Duration::from_millis(5));
         });
         let (ours, _theirs) = std::os::unix::net::UnixStream::pair().unwrap();
         let mut c = Client::with_stream(ours, Tg::default()).unwrap();
         let mut tg = TgBus::start().unwrap().unwrap();
-        tg.pick_files(&mut c);
-        let mut got = Chosen::No;
-        for _ in 0..200 {
-            tg.bus.read().unwrap();
-            while let Some(m) = tg.bus.pop() {
-                if let Chosen::Files(f) = tg.chooser(&mut c, &m) {
-                    got = Chosen::Files(f);
+        let answer = |tg: &mut TgBus, c: &mut Client<Tg>| {
+            for _ in 0..200 {
+                tg.bus.read().unwrap();
+                while let Some(m) = tg.bus.pop() {
+                    match tg.chooser(c, &m) {
+                        Chosen::Handled | Chosen::No => {}
+                        done => return done,
+                    }
                 }
+                std::thread::sleep(Duration::from_millis(10));
             }
-            if got != Chosen::No {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        stand_in.join().unwrap();
-        assert_eq!(got, Chosen::Files(vec!["/tmp/a b.txt".into()]));
+            Chosen::No
+        };
+        tg.pick_files(&mut c, Want::Send);
+        assert_eq!(answer(&mut tg, &mut c), Chosen::Files(vec!["/tmp/a b.txt".into()]));
         assert!(tg.pick.is_none());
+        let chat = ChatId::user(7).unwrap();
+        tg.pick_files(&mut c, Want::Save { chat, id: 4, name: "relazione.pdf".into() });
+        assert_eq!(answer(&mut tg, &mut c), Chosen::Saved { chat, id: 4, to: Some("/tmp/out.pdf".into()) });
+        assert!(tg.pick.is_none());
+        stand_in.join().unwrap();
         daemon.kill().unwrap();
         daemon.wait().unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
