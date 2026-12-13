@@ -233,9 +233,8 @@ mod tests {
         for _ in 0..200 {
             tg.bus.read().unwrap();
             while let Some(m) = tg.bus.pop() {
-                match tg.chooser(&mut c, &m) {
-                    Chosen::Files(f) => got = Chosen::Files(f),
-                    _ => {}
+                if let Chosen::Files(f) = tg.chooser(&mut c, &m) {
+                    got = Chosen::Files(f);
                 }
             }
             if got != Chosen::No {
@@ -247,6 +246,7 @@ mod tests {
         assert_eq!(got, Chosen::Files(vec!["/tmp/a b.txt".into()]));
         assert!(tg.pick.is_none());
         daemon.kill().unwrap();
+        daemon.wait().unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
