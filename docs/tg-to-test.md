@@ -35,3 +35,13 @@ Tick a line when it works, note what does not.
 - [ ] Dragging files over the window shows "Rilascia i file per inviarli"; dropping sends them.
 - [ ] Ctrl+V sends files copied in `davide-files`, and an image copied alone (a screenshot).
 - [ ] A received file: right button → "Salva con nome…" (or `s` with it selected) opens the chooser with the file's name; the file lands where chosen and the header says "salvato in …".
+
+## Presence (2026-12-14)
+
+- [ ] Header, second line: a private chat says "online" (blue) or "visto alle …", "visto ieri alle …", "visto di recente"; a group says "gruppo"; a channel "canale"; a bot "bot".
+- [ ] When the other person types, the header (and the chat's line in the list) says "sta scrivendo…" and stops a few seconds after they stop, or when their message arrives.
+- [ ] In a group it says "Marco sta scrivendo…"; two people: "Marco e Giulia stanno scrivendo…".
+- [ ] Recording a voice message on the phone shows "sta registrando un vocale…".
+- [ ] Typing in tg shows "sta scrivendo…" on the phone (once every few seconds, not on every key).
+- [ ] Your messages end with ✓ and turn ✓✓ when the phone reads them, without reopening the chat.
+- [ ] The key hints still appear when a message is selected, in the filter and in the search.

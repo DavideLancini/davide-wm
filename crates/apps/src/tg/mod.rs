@@ -203,6 +203,17 @@ impl Program for Tg {
         c.tg_active(active);
     }
 
+    /// Once a second while someone is typing, to forget them in time.
+    fn tick_every(&self) -> Option<Duration> {
+        (!self.chats.typing.is_empty()).then_some(Duration::from_secs(1))
+    }
+
+    fn tick(c: &mut Client<Tg>, s: &mut State) {
+        if c.app.chats.expire_typing(Instant::now()) && !c.app.windows.is_empty() {
+            c.tg_damage(s, 0);
+        }
+    }
+
     /// The wake-up pipes of the back end, the player and the recorder.
     fn fds(&self) -> Vec<std::os::fd::RawFd> {
         let sound = self.player.as_ref().map(Player::fd).into_iter().chain(self.recorder.as_ref().map(Recorder::fd));
@@ -483,6 +494,9 @@ impl Client<Tg> {
             let key = self.app.key_of(n.chat);
             self.app.notices.push(Notice::Show { key, app: APP_NAME, entry: APP_ID, title: n.title, body: n.body });
         }
+        if !self.app.chats.typing.is_empty() {
+            self.arm();
+        }
         if self.app.windows.is_empty() {
             return;
         }
@@ -741,6 +755,9 @@ impl Client<Tg> {
             let r = t.chats.key(sym, base, text, m);
             if r.unhandled {
                 return;
+            }
+            if let Some(cmd) = self.app.chats.typing_ping() {
+                self.tg_send(cmd);
             }
             self.tg_react(i, r);
             self.tg_resize_editors(i);
@@ -1092,6 +1109,9 @@ impl Tg {
         self.chats.apply(Event::History { chat: a, messages: vec![m1, m2, m3, m4], older: false });
         let rgba = (0..160 * 90).flat_map(|p| [(p % 160) as u8, 120, (p / 160 * 2) as u8, 255]).collect();
         self.chats.apply(Event::Picture { chat: a, id: 3, picture: ::tg::Picture { width: 160, height: 90, rgba } });
+        self.chats.apply(Event::Status { chat: a, status: ::tg::Status::Online });
+        self.chats.apply(Event::ReadOutbox { chat: a, max_id: 1 });
+        self.chats.apply(Event::Typing { chat: ::tg::ChatId::user(2).unwrap(), who: None, doing: ::tg::Doing::Typing });
         self.chats.reply = Some(4);
         self.chats.open_menu(4, (700, 420));
         self.chats.menu.as_mut().unwrap().hover = Some(0);

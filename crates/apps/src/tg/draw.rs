@@ -3,7 +3,7 @@
 //! and hit testing share it), `rows` lays the messages out in text rows
 //! (a bubble spans several, a picture too) and `draw` paints them.
 
-use ::tg::{Audio, Chat, ChatId, Kind, Msg, Style};
+use ::tg::{Audio, Chat, ChatId, Kind, Msg, Status, Style};
 
 use super::chats::{Act, Chats, Focus, Menu, PlayState, Recording};
 use crate::canvas::{corner, Canvas, Color};
@@ -270,6 +270,36 @@ pub fn local(t: i64) -> (i32, u32, u32, u32, u32) {
     (tm.tm_year + 1900, tm.tm_mon as u32 + 1, tm.tm_mday as u32, tm.tm_hour as u32, tm.tm_min as u32)
 }
 
+const SHORT_MONTHS: [&str; 12] = ["gen", "feb", "mar", "apr", "mag", "giu", "lug", "ago", "set", "ott", "nov", "dic"];
+
+/// What the header says under a chat's name.
+fn about(chat: &Chat, now: i64) -> String {
+    match chat.kind {
+        Kind::Group => "gruppo".into(),
+        Kind::Channel => "canale".into(),
+        Kind::User if chat.bot => "bot".into(),
+        Kind::User => match chat.status {
+            Status::Online => "online".into(),
+            Status::Seen(t) => {
+                let (y, mo, d, _, _) = local(t);
+                let (ny, nmo, nd, _, _) = local(now);
+                let (_, _, yd, _, _) = local(now - 86_400);
+                if (y, mo, d) == (ny, nmo, nd) {
+                    format!("visto alle {}", hm(t))
+                } else if d == yd && now - t < 2 * 86_400 {
+                    format!("visto ieri alle {}", hm(t))
+                } else {
+                    format!("visto il {d} {}", SHORT_MONTHS[(mo - 1) as usize])
+                }
+            }
+            Status::Recently => "visto di recente".into(),
+            Status::LastWeek => "visto questa settimana".into(),
+            Status::LastMonth => "visto questo mese".into(),
+            Status::Unknown => String::new(),
+        },
+    }
+}
+
 const MONTHS: [&str; 12] = ["gennaio", "febbraio", "marzo", "aprile", "maggio", "giugno", "luglio", "agosto", "settembre", "ottobre", "novembre", "dicembre"];
 
 fn hm(t: i64) -> String {
@@ -440,7 +470,12 @@ pub fn rows(c: &Chats, cols: usize, (cw, ch): (i32, i32)) -> Vec<Row> {
             }
         }
         // The time goes on the last row when there is room, else under it.
-        let stamp = format!("{}{}", if m.edited { "✎ " } else { "" }, hm(m.date));
+        // Our messages carry a check, two once the other side has read them.
+        let checks = match (m.out, c.open.and_then(|o| c.chat(o))) {
+            (true, Some(chat)) if chat.kind != Kind::Channel => if m.id <= chat.read_outbox { " ✓✓" } else { " ✓" },
+            _ => "",
+        };
+        let stamp = format!("{}{}{checks}", if m.edited { "✎ " } else { "" }, hm(m.date));
         let sw = cells(&stamp);
         match body.last_mut() {
             Some(last) if last.picture.is_none() && !last.quote && !last.audio && last.indent + last.width(cw) + 1 + sw <= maxw => last.stamp = Some(stamp),
@@ -631,12 +666,16 @@ fn entry(c: &mut Canvas, g: &mut Glyphs, chats: &Chats, chat: &Chat, (x, y, w, h
         c.fill_round(bx, y + ch + 8, bw, ch - 2, (ch - 2) / 2, corner::ALL, if chat.muted { theme::LINE } else { theme::ACCENT });
         g.draw_text(c, (bx + cw / 2 + 2, y + ch + 7), &badge, usize::MAX, if chat.muted { theme::FG } else { theme::BG }, true);
     }
+    let typing = chats.typing_line(chat.id);
     let preview = chat.last.as_ref().map_or_else(String::new, |m| {
         let who = if m.out { "Tu: ".to_string() } else if chat.kind == Kind::Group && !m.sender.is_empty() && !m.service { format!("{}: ", m.sender.split(' ').next().unwrap_or("")) } else { String::new() };
         format!("{who}{}", m.preview())
     });
     let room = cols.saturating_sub(if bw > 0 { (bw / cw) as usize + 2 } else { 0 });
-    g.draw_text(c, (tx, y + ch + 7), &preview, room, theme::DIM, false);
+    match &typing {
+        Some(t) => g.draw_text(c, (tx, y + ch + 7), t, room, theme::ACCENT, false),
+        None => g.draw_text(c, (tx, y + ch + 7), &preview, room, theme::DIM, false),
+    }
 }
 
 /// Draws the logged-in view.
@@ -705,17 +744,23 @@ pub fn draw(c: &mut Canvas, g: &mut Glyphs, chats: &Chats, size: (i32, i32), acc
     g.draw_text(c, (tx, PAD), name, hroom, theme::FG, true);
     let hint = match chats.focus {
         Focus::Composer if chats.open.is_none() => "↑↓ scegli · Invio apri · lettere: cerca · Ctrl+Tab cartella · Esc tutte le chat",
-        Focus::Messages => "r rispondi · e modifica · f inoltra · c copia · o apri · Canc elimina",
+        Focus::Messages => "r rispondi · e modifica · f inoltra · c copia · o apri · s salva · Canc elimina",
         Focus::Filter => "↑↓ scegli · Invio apri · Esc",
         Focus::Search => "Invio cerca · Esc",
-        Focus::Composer => "Esc chiudi · ↑ messaggi · Alt+↑↓ chat · Ctrl+Tab cartella · Ctrl+F chat · Ctrl+Shift+F cerca",
+        Focus::Composer => "",
     };
+    let typing = chats.open.and_then(|o| chats.typing_line(o));
+    let status = open_chat.map_or_else(String::new, |c| about(c, now));
     let (line, color) = match (error, &chats.note) {
-        (Some(e), _) => (e, theme::ERROR),
-        (None, Some(n)) => (n.as_str(), theme::FG),
-        _ => (hint, theme::DIM),
+        (Some(e), _) => (e.to_string(), theme::ERROR),
+        (None, Some(n)) => (n.clone(), theme::FG),
+        _ if !hint.is_empty() => (hint.to_string(), theme::DIM),
+        _ => match typing {
+            Some(t) => (t, theme::ACCENT),
+            None => (status.clone(), if status == "online" { theme::ACCENT } else { theme::DIM }),
+        },
     };
-    g.draw_text(c, (tx, PAD + ch + 4), line, hroom, color, false);
+    g.draw_text(c, (tx, PAD + ch + 4), &line, hroom, color, false);
     c.fill(hx, hh - 1, hw, 1, theme::LINE);
     if let Some(f) = l.search {
         chats.filter.draw_round(c, g, f, focused, "cerca nella chat…");
@@ -852,6 +897,35 @@ mod tests {
         assert_eq!((b.kind, b.left + b.width), (BubbleKind::Out, 24));
         assert!(out[0].bubble.unwrap().top && out.last().unwrap().bubble.unwrap().bottom);
         assert!(out.last().unwrap().stamp.is_some() || out.iter().any(|r| r.stamp.is_some()));
+    }
+
+    #[test]
+    fn our_messages_carry_one_check_or_two() {
+        let mut c = Chats::new();
+        c.apply(::tg::Event::Chats(vec![chat(1, "Anna", 0)]));
+        let a = c.list[0].id;
+        c.open_chat(a);
+        c.apply(::tg::Event::History { chat: a, messages: vec![msg(a, 1, true, "letto"), msg(a, 2, true, "no"), msg(a, 3, false, "loro")], older: false });
+        c.apply(::tg::Event::ReadOutbox { chat: a, max_id: 1 });
+        let stamps: Vec<(i32, String)> = rows(&c, 40, (8, 16)).iter().filter_map(|r| Some((r.msg?, r.stamp.clone()?))).collect();
+        assert!(stamps[0].1.ends_with("✓✓") && stamps[1].1.ends_with(" ✓") && !stamps[1].1.ends_with("✓✓"));
+        assert!(!stamps[2].1.contains('✓'));
+    }
+
+    #[test]
+    fn the_header_says_when_someone_was_on() {
+        let now = 1_764_590_400;
+        let mut anna = chat(1, "Anna", 0);
+        anna.status = ::tg::Status::Online;
+        assert_eq!(about(&anna, now), "online");
+        anna.status = ::tg::Status::Seen(now - 60);
+        assert!(about(&anna, now).starts_with("visto alle "));
+        anna.status = ::tg::Status::Seen(now - 86_400);
+        assert!(about(&anna, now).starts_with("visto ieri alle "));
+        anna.status = ::tg::Status::Seen(now - 10 * 86_400);
+        assert!(about(&anna, now).starts_with("visto il "));
+        anna.status = ::tg::Status::Recently;
+        assert_eq!(about(&anna, now), "visto di recente");
     }
 
     #[test]

@@ -25,7 +25,7 @@ use grammers_client::update::Update;
 use grammers_client::{tl, Client, InvocationError, SenderPool, SignInError};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
-pub use chat::{Anchor, Audio, Chat, ChatId, Folder, Kind, Msg, Span, Style};
+pub use chat::{Anchor, Audio, Chat, ChatId, Doing, Folder, Kind, Msg, Span, Status, Style};
 use session::FileSession;
 
 /// Wait before trying again to reach Telegram.
@@ -67,6 +67,8 @@ pub enum Cmd {
     Save { chat: ChatId, id: i32, to: PathBuf },
     /// The profile picture of a chat or of a sender.
     Avatar(ChatId),
+    /// The user is typing in this chat.
+    Typing(ChatId),
     /// Files sent one message each (a photo when it is a small picture),
     /// the first with the caption and the reply.
     SendFiles { chat: ChatId, files: Vec<PathBuf>, caption: String, reply_to: Option<i32> },
@@ -115,6 +117,12 @@ pub enum Event {
     Picture { chat: ChatId, id: i32, picture: Picture },
     /// What the back end is doing for the user, or nothing (empty).
     Note(String),
+    /// Someone is typing, recording or sending in a chat (`who` is a person; in a private chat, the chat).
+    Typing { chat: ChatId, who: Option<ChatId>, doing: Doing },
+    /// A user's last-seen status changed.
+    Status { chat: ChatId, status: Status },
+    /// The other side read our messages up to `max_id`.
+    ReadOutbox { chat: ChatId, max_id: i32 },
     /// A profile picture, a few dozen pixels across.
     Avatar { chat: ChatId, picture: Picture },
     /// A download is done, at this path.
@@ -551,6 +559,10 @@ impl Link {
                     }
                 });
             }
+            Cmd::Typing(chat) => {
+                let peer = self.peer(chat).await?;
+                let _ = self.client.action(peer).oneshot(tl::enums::SendMessageAction::SendMessageTypingAction).await;
+            }
             Cmd::Avatar(chat) => {
                 let link = self.clone();
                 tokio::spawn(async move { link.avatar(chat).await });
@@ -730,6 +742,32 @@ impl Link {
             }
             Update::Raw(r) => match r.raw {
                 U::ReadHistoryInbox(r) => self.out.send(Event::Unread { chat: r.peer.into(), count: r.still_unread_count }),
+                U::UserTyping(t) => {
+                    if let (Some(chat), Some(doing)) = (ChatId::user(t.user_id), chat::doing(&t.action)) {
+                        self.out.send(Event::Typing { chat, who: Some(chat), doing });
+                    }
+                }
+                U::ChatUserTyping(t) => {
+                    if let (Some(chat), Some(doing)) = (ChatId::chat(t.chat_id), chat::doing(&t.action)) {
+                        self.out.send(Event::Typing { chat, who: Some(t.from_id.into()), doing });
+                    }
+                }
+                U::ChannelUserTyping(t) => {
+                    if let (Some(chat), Some(doing)) = (ChatId::channel(t.channel_id), chat::doing(&t.action)) {
+                        self.out.send(Event::Typing { chat, who: Some(t.from_id.into()), doing });
+                    }
+                }
+                U::UserStatus(u) => {
+                    if let Some(chat) = ChatId::user(u.user_id) {
+                        self.out.send(Event::Status { chat, status: chat::status(&u.status) });
+                    }
+                }
+                U::ReadHistoryOutbox(r) => self.out.send(Event::ReadOutbox { chat: r.peer.into(), max_id: r.max_id }),
+                U::ReadChannelOutbox(r) => {
+                    if let Some(chat) = ChatId::channel(r.channel_id) {
+                        self.out.send(Event::ReadOutbox { chat, max_id: r.max_id });
+                    }
+                }
                 U::DialogFilter(_) | U::DialogFilterOrder(_) | U::DialogFilters => {
                     let link = self.clone();
                     tokio::spawn(async move { link.folders().await });

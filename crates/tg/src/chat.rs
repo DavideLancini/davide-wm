@@ -15,6 +15,52 @@ pub enum Kind {
     Channel,
 }
 
+/// When a user was last on Telegram, as they let it be known.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Status {
+    #[default]
+    Unknown,
+    Online,
+    /// At this Unix time.
+    Seen(i64),
+    Recently,
+    LastWeek,
+    LastMonth,
+}
+
+pub fn status(s: &tl::enums::UserStatus) -> Status {
+    use tl::enums::UserStatus as S;
+    match s {
+        S::Online(_) => Status::Online,
+        S::Offline(o) => Status::Seen(o.was_online as i64),
+        S::Recently(_) => Status::Recently,
+        S::LastWeek(_) => Status::LastWeek,
+        S::LastMonth(_) => Status::LastMonth,
+        S::Empty => Status::Unknown,
+    }
+}
+
+/// What someone is doing in a chat, as it is shown.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Doing {
+    Typing,
+    Recording,
+    Sending,
+    /// They stopped.
+    Stopped,
+}
+
+pub fn doing(a: &tl::enums::SendMessageAction) -> Option<Doing> {
+    use tl::enums::SendMessageAction as A;
+    match a {
+        A::SendMessageTypingAction => Some(Doing::Typing),
+        A::SendMessageCancelAction => Some(Doing::Stopped),
+        A::SendMessageRecordAudioAction | A::SendMessageRecordVideoAction | A::SendMessageRecordRoundAction => Some(Doing::Recording),
+        A::SendMessageUploadAudioAction(_) | A::SendMessageUploadVideoAction(_) | A::SendMessageUploadPhotoAction(_) | A::SendMessageUploadDocumentAction(_) | A::SendMessageUploadRoundAction(_) => Some(Doing::Sending),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Chat {
     pub id: ChatId,
@@ -28,6 +74,10 @@ pub struct Chat {
     /// A user in the contacts (or the account itself).
     pub contact: bool,
     pub bot: bool,
+    /// For a user, when they were last on.
+    pub status: Status,
+    /// Our messages up to this id were read by the other side.
+    pub read_outbox: i32,
     pub last: Option<Msg>,
 }
 
@@ -220,19 +270,23 @@ pub fn peer_name(p: &Peer) -> String {
 }
 
 pub fn chat(d: &Dialog) -> Chat {
-    let (unread, pinned, muted, archived) = match &d.raw {
+    let (unread, pinned, muted, archived, read_outbox) = match &d.raw {
         tl::enums::Dialog::Dialog(r) => {
             let tl::enums::PeerNotifySettings::Settings(n) = &r.notify_settings;
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-            (r.unread_count.max(r.unread_mark as i32), r.pinned, n.mute_until.is_some_and(|t| t as i64 > now), r.folder_id == Some(1))
+            (r.unread_count.max(r.unread_mark as i32), r.pinned, n.mute_until.is_some_and(|t| t as i64 > now), r.folder_id == Some(1), r.read_outbox_max_id)
         }
-        _ => (0, false, false, false),
+        _ => (0, false, false, false, 0),
     };
     let (contact, bot) = match d.peer() {
         Peer::User(u) => (u.contact() || u.is_self(), u.is_bot()),
         _ => (false, false),
     };
-    Chat { id: d.peer_id(), name: peer_name(d.peer()), kind: kind(d.peer()), unread, pinned, muted, archived, contact, bot, last: d.last_message.as_ref().map(msg) }
+    let status = match d.peer() {
+        Peer::User(u) => status(u.status()),
+        _ => Status::Unknown,
+    };
+    Chat { id: d.peer_id(), name: peer_name(d.peer()), kind: kind(d.peer()), unread, pinned, muted, archived, contact, bot, status, read_outbox, last: d.last_message.as_ref().map(msg) }
 }
 
 /// UTF-16 offsets, as Telegram counts them, to byte offsets of `text`.

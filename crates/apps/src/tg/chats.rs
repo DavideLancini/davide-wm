@@ -5,7 +5,9 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
-use ::tg::{Chat, ChatId, Cmd, Event, Folder, Kind, Msg};
+use std::time::{Duration, Instant};
+
+use ::tg::{Chat, ChatId, Cmd, Doing, Event, Folder, Kind, Msg};
 use files::png::Image;
 
 use crate::audio::{PlayEvent, RecordEvent};
@@ -97,6 +99,18 @@ pub struct Recording {
     pub secs: f64,
     /// How loud each recent moment was, 0–1, the last 100 ms each.
     pub levels: Vec<f32>,
+}
+
+/// How long someone stays "typing" without another sign of it.
+const TYPING_FOR: Duration = Duration::from_secs(6);
+/// How often our own typing is announced.
+const TYPING_EVERY: Duration = Duration::from_secs(4);
+
+/// Someone typing, recording or sending in a chat.
+pub struct Typist {
+    pub who: Option<ChatId>,
+    pub doing: Doing,
+    until: Instant,
 }
 
 /// What can be done to a message.
@@ -234,6 +248,10 @@ pub struct Chats {
     pub recording: Option<Recording>,
     /// Files are being dragged over the window.
     pub dropping: bool,
+    /// Who is typing where.
+    pub typing: HashMap<ChatId, Vec<Typist>>,
+    /// When our own typing was last announced.
+    last_ping: Option<Instant>,
 }
 
 fn lower(s: &str) -> String {
@@ -271,6 +289,8 @@ impl Chats {
             playback: None,
             recording: None,
             dropping: false,
+            typing: HashMap::new(),
+            last_ping: None,
         }
     }
 
@@ -420,6 +440,10 @@ impl Chats {
         let chat = m.chat;
         let open = self.open == Some(chat);
         let mut fresh = false;
+        // A message from someone who was typing ends it.
+        if let Some(list) = self.typing.get_mut(&chat) {
+            list.retain(|t| t.who != m.sender_id || m.out);
+        }
         if let Some(h) = self.history.get_mut(&chat) {
             match h.messages.iter().position(|x| x.id == m.id) {
                 Some(i) => h.messages[i] = m.clone(),
@@ -506,6 +530,26 @@ impl Chats {
                 self.pictures.insert((chat, id), Image { width: picture.width, height: picture.height, rgba: picture.rgba });
             }
             Event::Note(text) => self.note = (!text.is_empty()).then_some(text),
+            Event::Typing { chat, who, doing } => {
+                let list = self.typing.entry(chat).or_default();
+                list.retain(|t| t.who != who);
+                if doing != Doing::Stopped {
+                    list.push(Typist { who, doing, until: Instant::now() + TYPING_FOR });
+                }
+                if list.is_empty() {
+                    self.typing.remove(&chat);
+                }
+            }
+            Event::Status { chat, status } => {
+                if let Some(c) = self.chat_mut(chat) {
+                    c.status = status;
+                }
+            }
+            Event::ReadOutbox { chat, max_id } => {
+                if let Some(c) = self.chat_mut(chat) {
+                    c.read_outbox = c.read_outbox.max(max_id);
+                }
+            }
             Event::Avatar { chat, picture } => {
                 self.avatars.insert(chat, Image { width: picture.width, height: picture.height, rgba: picture.rgba });
             }
@@ -693,6 +737,52 @@ impl Chats {
             }
         }
         cmds
+    }
+
+    /// Forgets those who stopped typing; true if anything changed.
+    pub fn expire_typing(&mut self, now: Instant) -> bool {
+        let before: usize = self.typing.values().map(Vec::len).sum();
+        for list in self.typing.values_mut() {
+            list.retain(|t| t.until > now);
+        }
+        self.typing.retain(|_, l| !l.is_empty());
+        before != self.typing.values().map(Vec::len).sum::<usize>()
+    }
+
+    /// A person's name, as their messages in a chat show it.
+    fn person(&self, chat: ChatId, id: ChatId) -> Option<&str> {
+        self.history.get(&chat)?.messages.iter().find(|m| m.sender_id == Some(id) && !m.sender.is_empty()).map(|m| m.sender.as_str())
+    }
+
+    /// What is going on in `chat`: "Marco sta scrivendo…".
+    pub fn typing_line(&self, chat: ChatId) -> Option<String> {
+        let list = self.typing.get(&chat)?;
+        let first = list.first()?;
+        let what = |d: Doing| match d {
+            Doing::Recording => "registrando un vocale",
+            Doing::Sending => "inviando un file",
+            _ => "scrivendo",
+        };
+        let private = self.chat(chat).is_some_and(|c| c.kind == Kind::User);
+        let names: Vec<&str> = list.iter().filter_map(|t| t.who.and_then(|w| self.person(chat, w))).map(|n| n.split(' ').next().unwrap_or(n)).collect();
+        Some(match (private, list.len(), names.as_slice()) {
+            (true, _, _) => format!("sta {}…", what(first.doing)),
+            (false, 1, [n]) => format!("{n} sta {}…", what(first.doing)),
+            (false, 1, _) => format!("qualcuno sta {}…", what(first.doing)),
+            (false, 2, [a, b]) => format!("{a} e {b} stanno scrivendo…"),
+            (false, n, _) => format!("{n} persone stanno scrivendo…"),
+        })
+    }
+
+    /// While text is typed in the open chat: the command announcing it,
+    /// at most every few seconds.
+    pub fn typing_ping(&mut self) -> Option<Cmd> {
+        let chat = self.open?;
+        if self.composer.text().trim().is_empty() || self.editing.is_some() || self.last_ping.is_some_and(|t| t.elapsed() < TYPING_EVERY) {
+            return None;
+        }
+        self.last_ping = Some(Instant::now());
+        Some(Cmd::Typing(chat))
     }
 
     /// Asks for the profile pictures of these chats, once each.
@@ -1061,7 +1151,7 @@ pub mod tests {
 
     pub fn chat(id: i64, name: &str, unread: i32) -> Chat {
         let id = ChatId::user(id).unwrap();
-        Chat { id, name: name.into(), kind: ::tg::Kind::User, unread, pinned: false, muted: false, archived: false, contact: true, bot: false, last: Some(msg(id, 1, false, "ciao")) }
+        Chat { id, name: name.into(), kind: ::tg::Kind::User, unread, pinned: false, muted: false, archived: false, contact: true, bot: false, status: ::tg::Status::Unknown, read_outbox: 0, last: Some(msg(id, 1, false, "ciao")) }
     }
 
     fn type_text(c: &mut Chats, s: &str) {
@@ -1117,6 +1207,64 @@ pub mod tests {
         let r = c.player_event(PlayEvent::Failed("formato non supportato".into()));
         assert_eq!(r.open.as_deref(), Some("/x/5.flac"));
         assert!(c.playback.is_none());
+    }
+
+    #[test]
+    fn typing_shows_for_a_while_and_ends_with_a_message() {
+        let mut c = Chats::new();
+        let mut g = chat(1, "Famiglia", 0);
+        g.kind = ::tg::Kind::Group;
+        c.apply(Event::Chats(vec![g, chat(2, "Anna", 0)]));
+        let (g, a) = (c.list[0].id, c.list[1].id);
+        let marco = ChatId::user(11).unwrap();
+        let mut said = msg(g, 1, false, "ciao");
+        (said.sender, said.sender_id) = ("Marco Bianchi".into(), Some(marco));
+        c.apply(Event::History { chat: g, messages: vec![said], older: false });
+        c.apply(Event::Typing { chat: g, who: Some(marco), doing: Doing::Typing });
+        assert_eq!(c.typing_line(g).as_deref(), Some("Marco sta scrivendo…"));
+        c.apply(Event::Typing { chat: g, who: Some(marco), doing: Doing::Recording });
+        assert_eq!(c.typing_line(g).as_deref(), Some("Marco sta registrando un vocale…"));
+        c.apply(Event::Typing { chat: g, who: ChatId::user(12), doing: Doing::Typing });
+        assert_eq!(c.typing_line(g).as_deref(), Some("2 persone stanno scrivendo…"));
+        // A private chat has no name to give.
+        c.apply(Event::Typing { chat: a, who: Some(a), doing: Doing::Typing });
+        assert_eq!(c.typing_line(a).as_deref(), Some("sta scrivendo…"));
+        assert!(!c.expire_typing(Instant::now()));
+        assert!(c.expire_typing(Instant::now() + Duration::from_secs(7)));
+        assert!(c.typing.is_empty());
+        // Stopping, and a message, both end it.
+        c.apply(Event::Typing { chat: a, who: Some(a), doing: Doing::Typing });
+        c.apply(Event::Typing { chat: a, who: Some(a), doing: Doing::Stopped });
+        assert!(c.typing_line(a).is_none());
+        c.apply(Event::Typing { chat: g, who: Some(marco), doing: Doing::Typing });
+        let mut next = msg(g, 2, false, "eccomi");
+        next.sender_id = Some(marco);
+        c.apply(Event::Message(next));
+        assert!(c.typing_line(g).is_none());
+    }
+
+    #[test]
+    fn our_typing_is_announced_every_few_seconds() {
+        let mut c = Chats::new();
+        c.apply(Event::Chats(vec![chat(1, "Anna", 0)]));
+        let a = c.list[0].id;
+        assert!(c.typing_ping().is_none());
+        c.open_chat(a);
+        assert!(c.typing_ping().is_none());
+        type_text(&mut c, "ci");
+        assert!(matches!(c.typing_ping(), Some(Cmd::Typing(x)) if x == a));
+        assert!(c.typing_ping().is_none());
+    }
+
+    #[test]
+    fn status_and_read_marks_follow_events() {
+        let mut c = Chats::new();
+        c.apply(Event::Chats(vec![chat(1, "Anna", 0)]));
+        let a = c.list[0].id;
+        c.apply(Event::Status { chat: a, status: ::tg::Status::Online });
+        c.apply(Event::ReadOutbox { chat: a, max_id: 8 });
+        c.apply(Event::ReadOutbox { chat: a, max_id: 5 });
+        assert_eq!((c.list[0].status, c.list[0].read_outbox), (::tg::Status::Online, 8));
     }
 
     #[test]
