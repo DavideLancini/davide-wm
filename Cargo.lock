@@ -2606,8 +2606,12 @@ name = "tg"
 version = "0.1.0"
 dependencies = [
  "grammers-client",
+ "grammers-crypto",
  "jpeg",
  "libc",
+ "num-bigint",
+ "sha1 0.11.0",
+ "sha2",
  "tokio",
 ]
 

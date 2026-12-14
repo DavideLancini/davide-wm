@@ -78,6 +78,8 @@ pub struct Chat {
     pub status: Status,
     /// Our messages up to this id were read by the other side.
     pub read_outbox: i32,
+    /// An end-to-end encrypted chat with a person.
+    pub secret: bool,
     pub last: Option<Msg>,
 }
 
@@ -374,7 +376,7 @@ pub fn chat(d: &Dialog) -> Chat {
         Peer::User(u) => status(u.status()),
         _ => Status::Unknown,
     };
-    Chat { id: d.peer_id(), name: peer_name(d.peer()), kind: kind(d.peer()), unread, pinned, muted, archived, contact, bot, status, read_outbox, last: d.last_message.as_ref().map(msg) }
+    Chat { id: d.peer_id(), name: peer_name(d.peer()), kind: kind(d.peer()), unread, pinned, muted, archived, contact, bot, status, read_outbox, secret: false, last: d.last_message.as_ref().map(msg) }
 }
 
 /// UTF-16 offsets, as Telegram counts them, to byte offsets of `text`.

@@ -9,6 +9,8 @@
 //! `files` (what was opened).
 
 mod chat;
+pub mod secret;
+mod secret_link;
 mod session;
 
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -25,6 +27,7 @@ use grammers_client::update::Update;
 use grammers_client::{tl, Client, InvocationError, SenderPool, SignInError};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
+pub use secret_link::{secret_chat_id, secret_of};
 pub use chat::{Anchor, Audio, Chat, ChatId, Doing, Folder, Kind, Msg, Reaction, Span, StarTx, Status, Style};
 use session::FileSession;
 
@@ -69,6 +72,10 @@ pub enum Cmd {
     Avatar(ChatId),
     /// The user is typing in this chat.
     Typing(ChatId),
+    /// Ask this person for a secret chat.
+    SecretStart { user: ChatId, name: String },
+    /// End a secret chat, on both sides.
+    SecretClose(ChatId),
     /// React to a message with this emoji, or take the reaction back (None).
     React { chat: ChatId, id: i32, emoji: Option<String> },
     /// Pin a message of a chat, or unpin it.
@@ -315,7 +322,7 @@ async fn run(dir: PathBuf, mut cmds: UnboundedReceiver<Cmd>, out: Out) {
         let SenderPool { runner, handle, updates } = SenderPool::with_configuration(Arc::clone(&session), id, params);
         let client = Client::new(handle);
         let pool = tokio::spawn(runner.run());
-        let link = Link { client: client.clone(), session: Arc::clone(&session), out: out.clone(), me: Default::default(), photos: Default::default(), fetching: Arc::new(tokio::sync::Semaphore::new(4)) };
+        let link = Link { client: client.clone(), session: Arc::clone(&session), out: out.clone(), me: Default::default(), photos: Default::default(), fetching: Arc::new(tokio::sync::Semaphore::new(4)), secrets: Arc::new(std::sync::Mutex::new(secret::load_chats(&dir).into_iter().map(|c| (c.id, c)).collect())), dir: dir.clone() };
         let end = account(&link, &hash, &mut cmds, updates).await;
         drop((link, client));
         let _ = pool.await;
@@ -346,6 +353,33 @@ async fn api(dir: &Path, cmds: &mut UnboundedReceiver<Cmd>, out: &Out) -> Option
             }
         }
     }
+}
+
+/// The secret chat a command is for, when it is for one.
+fn secret_command(cmd: &Cmd) -> Option<ChatId> {
+    let chat = match cmd {
+        Cmd::Open(c) | Cmd::Read(c) | Cmd::Typing(c) | Cmd::Avatar(c) => *c,
+        Cmd::Older { chat, .. }
+        | Cmd::Send { chat, .. }
+        | Cmd::Edit { chat, .. }
+        | Cmd::Delete { chat, .. }
+        | Cmd::Search { chat, .. }
+        | Cmd::Picture { chat, .. }
+        | Cmd::Download { chat, .. }
+        | Cmd::Save { chat, .. }
+        | Cmd::SendFiles { chat, .. }
+        | Cmd::SendVoice { chat, .. }
+        | Cmd::React { chat, .. }
+        | Cmd::PinMessage { chat, .. }
+        | Cmd::Pinned(chat)
+        | Cmd::Pin { chat, .. }
+        | Cmd::Mute { chat, .. }
+        | Cmd::Archive { chat, .. }
+        | Cmd::MarkUnread(chat) => *chat,
+        Cmd::Forward { from, to, .. } => [*from, *to].into_iter().find(|c| secret_of(*c).is_some())?,
+        _ => return None,
+    };
+    secret_of(chat).map(|_| chat)
 }
 
 /// A file's type from its name, for what Telegram shows each kind as.
@@ -422,6 +456,10 @@ struct Link {
     fetching: Arc<tokio::sync::Semaphore>,
     /// The account's own chat, once logged in.
     me: Arc<std::sync::OnceLock<ChatId>>,
+    /// The data directory: the secret chats live under it.
+    dir: PathBuf,
+    /// The secret chats, by their own ids.
+    secrets: Arc<std::sync::Mutex<std::collections::HashMap<i32, secret::Chat>>>,
 }
 
 /// Logs in if needed, then serves the window's commands and Telegram's
@@ -512,6 +550,7 @@ impl Link {
                 Err(e) => return self.out.send(Event::Error(describe(&e))),
             }
         }
+        chats.extend(self.secret_list());
         self.out.send(Event::Chats(chats));
     }
 
@@ -539,7 +578,27 @@ impl Link {
 
     async fn command(&self, cmd: Cmd) -> Result<(), String> {
         let e = |e: InvocationError| describe(&e);
+        // What a secret chat does itself; what it cannot do is said.
+        if let Some(chat) = secret_command(&cmd) {
+            return match cmd {
+                Cmd::Open(chat) => {
+                    self.secret_history(chat, None);
+                    Ok(())
+                }
+                Cmd::Older { chat, before } => {
+                    self.secret_history(chat, Some(before));
+                    Ok(())
+                }
+                Cmd::Send { text, .. } => self.secret_text(chat, text).await,
+                Cmd::Read(chat) => self.secret_read(chat).await,
+                Cmd::Typing(chat) => self.secret_typing(chat).await,
+                Cmd::Avatar(_) | Cmd::Pinned(_) => Ok(()),
+                _ => Err("nelle chat segrete questo non è ancora possibile".into()),
+            };
+        }
         match cmd {
+            Cmd::SecretStart { user, name } => self.secret_start(user, name).await?,
+            Cmd::SecretClose(chat) => self.secret_close(chat).await?,
             Cmd::Chats => self.chats().await,
             Cmd::Folders => self.folders().await,
             Cmd::Open(chat) => self.history(chat, None).await?,
@@ -847,6 +906,20 @@ impl Link {
             }
             Update::Raw(r) => match r.raw {
                 U::ReadHistoryInbox(r) => self.out.send(Event::Unread { chat: r.peer.into(), count: r.still_unread_count }),
+                U::Encryption(u) => {
+                    let link = self.clone();
+                    tokio::spawn(async move { link.secret_update(u.chat).await });
+                }
+                U::NewEncryptedMessage(m) => {
+                    let (chat_id, date, bytes) = match m.message {
+                        tl::enums::EncryptedMessage::Message(x) => (x.chat_id, x.date, x.bytes),
+                        tl::enums::EncryptedMessage::Service(x) => (x.chat_id, x.date, x.bytes),
+                    };
+                    let link = self.clone();
+                    tokio::spawn(async move { link.secret_incoming(chat_id, bytes, date).await });
+                }
+                U::EncryptedChatTyping(t) => self.out.send(Event::Typing { chat: secret_chat_id(t.chat_id), who: Some(secret_chat_id(t.chat_id)), doing: Doing::Typing }),
+                U::EncryptedMessagesRead(r) => self.secret_read_marked(r.chat_id, r.max_date as i64),
                 U::UserTyping(t) => {
                     if let (Some(chat), Some(doing)) = (ChatId::user(t.user_id), chat::doing(&t.action)) {
                         self.out.send(Event::Typing { chat, who: Some(chat), doing });

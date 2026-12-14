@@ -81,3 +81,19 @@ Tick a line when it works, note what does not.
 - [ ] Clicking it opens "Stelle di Telegram" in place of the chat: the balance and the latest movements (green in, red out; "rimborso" for refunds).
 - [ ] Esc, or opening a chat, closes it; opening it again refreshes the balance.
 - Not there: buying or sending Stars, gifts, paid reactions.
+
+## Secret chats (2026-12-14) — the riskiest part: written without a Telegram to try it on
+
+What the tests cover is the cryptography and the formats between two simulated sides; whether
+the real clients accept them is what this checks. If something fails, note at which step.
+
+- [ ] Right button on a private chat in the list → "Avvia una chat segreta": the header says you asked; a chat "Nome (in attesa)" with a lock appears.
+- [ ] On the phone the secret chat is offered; accept it. In tg the chat loses "(in attesa)" and the header says "chat segreta · cifrata da un capo all'altro".
+- [ ] tg → phone: send a text; the phone shows it. If the phone shows nothing or an error, note it (the layer or the numbers are likely wrong).
+- [ ] phone → tg: reply; it arrives with the lock chat in tg. A message sent from the phone *before* tg answered the layer message may need a second try.
+- [ ] Typing on the phone shows "sta scrivendo…" in tg; typing in tg shows it on the phone.
+- [ ] Reading the message on the phone turns the tg message's ✓ into ✓✓; opening the chat in tg is seen as read on the phone.
+- [ ] The other way: start a secret chat from the phone to you; tg answers by itself and the chat appears.
+- [ ] Quit tg (Ctrl+Q), start it again: the secret chat and its messages are still there, and you can go on writing.
+- [ ] Right button on the secret chat → "Chiudi la chat segreta": it disappears here, and the phone says it was closed.
+- Known limits: files and pictures arrive as a note, no replies/editing, no self-destruct timer, no key fingerprint to compare, and messages sent while tg is not running are not delivered (leave tg running; closing its window keeps it running).

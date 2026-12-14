@@ -1219,6 +1219,9 @@ impl Tg {
         let mut list = vec![chat(1, "Anna Rossi", 0), chat(2, "Famiglia", 3), chat(3, "Notizie tech", 12)];
         list[1].kind = ::tg::Kind::Group;
         (list[0].pinned, list[2].muted, list[2].unread) = (true, true, 0);
+        let mut secret = chat(5, "Bruno", 1);
+        secret.secret = true;
+        list.push(secret);
         let g = list[1].id;
         self.chats.apply(Event::Chats(list));
         self.chats.open_chat(g);

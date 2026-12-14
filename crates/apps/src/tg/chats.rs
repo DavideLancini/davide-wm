@@ -153,6 +153,10 @@ pub enum Act {
     PinMessage,
     UnpinMessage,
     // What can be done to a chat, from its entry in the list.
+    /// Asks the person for an end-to-end encrypted chat.
+    StartSecret,
+    /// Ends a secret chat, on both sides.
+    CloseSecret,
     MarkRead,
     MarkUnread,
     Pin,
@@ -178,6 +182,8 @@ impl Act {
             Act::React => "Reagisci…",
             Act::PinMessage => "Fissa il messaggio",
             Act::UnpinMessage => "Non fissare più",
+            Act::StartSecret => "Avvia una chat segreta",
+            Act::CloseSecret => "Chiudi la chat segreta",
             Act::MarkRead => "Segna come letta",
             Act::MarkUnread => "Segna come non letta",
             Act::Pin => "Fissa in alto",
@@ -200,7 +206,7 @@ impl Act {
             Act::Copy => "c",
             Act::OpenLink | Act::Open => "o",
             Act::Save => "s",
-            Act::React | Act::PinMessage | Act::UnpinMessage => "",
+            Act::React | Act::PinMessage | Act::UnpinMessage | Act::StartSecret | Act::CloseSecret => "",
             Act::MarkRead | Act::MarkUnread => "Ctrl+U",
             Act::Pin | Act::Unpin => "Ctrl+P",
             Act::Mute | Act::Unmute => "Ctrl+M",
@@ -1035,12 +1041,20 @@ impl Chats {
     /// What can be done to a chat, in the menu's order.
     pub fn chat_acts(&self, chat: ChatId) -> Vec<Act> {
         let Some(c) = self.chat(chat) else { return Vec::new() };
-        vec![
+        // A secret chat lives on this device and with this one person: no pinning, muting or archiving.
+        if c.secret {
+            return vec![Act::MarkRead, Act::CloseSecret];
+        }
+        let mut acts = vec![
             if c.unread > 0 { Act::MarkRead } else { Act::MarkUnread },
             if c.pinned { Act::Unpin } else { Act::Pin },
             if c.muted { Act::Unmute } else { Act::Mute },
             if c.archived { Act::Unarchive } else { Act::Archive },
-        ]
+        ];
+        if c.kind == Kind::User && !c.bot {
+            acts.push(Act::StartSecret);
+        }
+        acts
     }
 
     /// Opens the menu of `chat` at `at`.
@@ -1062,6 +1076,18 @@ impl Chats {
         let Some(i) = self.list.iter().position(|c| c.id == chat) else { return Reaction::default() };
         let c = &mut self.list[i];
         let cmd = match act {
+            Act::StartSecret => {
+                let name = c.name.clone();
+                self.note = Some(format!("chiedo a {name} una chat segreta…"));
+                return Reaction::cmd(Cmd::SecretStart { user: chat, name });
+            }
+            Act::CloseSecret => {
+                if self.open == Some(chat) {
+                    self.close_chat();
+                }
+                self.list.retain(|x| x.id != chat);
+                return Reaction::cmd(Cmd::SecretClose(chat));
+            }
             Act::MarkRead => {
                 c.unread = 0;
                 Cmd::Read(chat)
@@ -1104,7 +1130,7 @@ impl Chats {
             }
             Act::PinMessage | Act::UnpinMessage => return Reaction::cmd(Cmd::PinMessage { chat: m.chat, id, on: act == Act::PinMessage }),
             // A chat's, done through its menu or the shortcuts.
-            Act::MarkRead | Act::MarkUnread | Act::Pin | Act::Unpin | Act::Mute | Act::Unmute | Act::Archive | Act::Unarchive => return Reaction::default(),
+            Act::MarkRead | Act::MarkUnread | Act::Pin | Act::Unpin | Act::Mute | Act::Unmute | Act::Archive | Act::Unarchive | Act::StartSecret | Act::CloseSecret => return Reaction::default(),
             Act::Reply => {
                 (self.reply, self.editing, self.selected, self.focus) = (Some(id), None, None, Focus::Composer);
                 Vec::new()
@@ -1249,6 +1275,10 @@ impl Chats {
         if ctrl && !shift && matches!(base, Some(0x70 | 0x6d | 0x65 | 0x75)) {
             let Some(chat) = self.target_chat() else { return Reaction::default() };
             let Some(c) = self.chat(chat) else { return Reaction::default() };
+            // A secret chat has only this one.
+            if c.secret && !matches!(base, Some(0x75)) {
+                return Reaction::default();
+            }
             let act = match base {
                 Some(0x70) if c.pinned => Act::Unpin,
                 Some(0x70) => Act::Pin,
@@ -1461,7 +1491,7 @@ pub mod tests {
 
     pub fn chat(id: i64, name: &str, unread: i32) -> Chat {
         let id = ChatId::user(id).unwrap();
-        Chat { id, name: name.into(), kind: ::tg::Kind::User, unread, pinned: false, muted: false, archived: false, contact: true, bot: false, status: ::tg::Status::Unknown, read_outbox: 0, last: Some(msg(id, 1, false, "ciao")) }
+        Chat { id, name: name.into(), kind: ::tg::Kind::User, unread, pinned: false, muted: false, archived: false, contact: true, bot: false, status: ::tg::Status::Unknown, read_outbox: 0, secret: false, last: Some(msg(id, 1, false, "ciao")) }
     }
 
     fn type_text(c: &mut Chats, s: &str) {
@@ -1517,6 +1547,31 @@ pub mod tests {
         let r = c.player_event(PlayEvent::Failed("formato non supportato".into()));
         assert_eq!(r.open.as_deref(), Some("/x/5.flac"));
         assert!(c.playback.is_none());
+    }
+
+    #[test]
+    fn a_secret_chat_is_asked_for_from_a_private_chat_and_closed_from_its_own_menu() {
+        let mut c = Chats::new();
+        let mut secret = chat(2, "Bruno 🔒", 0);
+        secret.secret = true;
+        let mut bot = chat(3, "Bot", 0);
+        bot.bot = true;
+        let mut group = chat(4, "Famiglia", 0);
+        group.kind = ::tg::Kind::Group;
+        c.apply(Event::Chats(vec![chat(1, "Anna", 0), secret, bot, group]));
+        let (anna, bruno, bot, group) = (c.list[0].id, c.list[1].id, c.list[2].id, c.list[3].id);
+        assert!(c.chat_acts(anna).contains(&Act::StartSecret));
+        assert!(!c.chat_acts(bot).contains(&Act::StartSecret) && !c.chat_acts(group).contains(&Act::StartSecret));
+        // A secret chat keeps what makes sense for it: no pinning, muting or archiving.
+        assert_eq!(c.chat_acts(bruno), vec![Act::MarkRead, Act::CloseSecret]);
+        let r = c.chat_act(anna, Act::StartSecret);
+        assert!(matches!(&r.cmds[..], [Cmd::SecretStart { user, name }] if *user == anna && name == "Anna"));
+        c.open_chat(bruno);
+        let ctrl = |c: &mut Chats, k: u32| c.key(k, Some(k), None, mods::CTRL);
+        assert!(ctrl(&mut c, 0x70).cmds.is_empty() && ctrl(&mut c, 0x65).cmds.is_empty());
+        let r = c.chat_act(bruno, Act::CloseSecret);
+        assert!(matches!(&r.cmds[..], [Cmd::SecretClose(x)] if *x == bruno));
+        assert!(c.chat(bruno).is_none() && c.open.is_none());
     }
 
     #[test]
@@ -1633,7 +1688,7 @@ pub mod tests {
         let mut c = Chats::new();
         c.apply(Event::Chats(vec![chat(1, "Anna", 2), chat(2, "Bruno", 0), chat(3, "Carla", 0)]));
         let (a, b) = (c.list[0].id, c.list[1].id);
-        assert_eq!(c.chat_acts(a), vec![Act::MarkRead, Act::Pin, Act::Mute, Act::Archive]);
+        assert_eq!(c.chat_acts(a), vec![Act::MarkRead, Act::Pin, Act::Mute, Act::Archive, Act::StartSecret]);
         assert_eq!(c.chat_acts(b)[0], Act::MarkUnread);
         // The right button's menu: its acts go to its chat; a pinned chat leads the list.
         c.open_chat_menu(b, (0, 0));

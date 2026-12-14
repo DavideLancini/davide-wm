@@ -45,6 +45,7 @@ const CLIP: char = '\u{f0c6}';
 const PIN: char = '\u{f08d}';
 const SMILE: char = '\u{f118}';
 const STAR: char = '\u{f005}';
+const LOCK: char = '\u{f023}';
 const MUTED: char = '\u{f1f6}';
 
 pub struct Layout {
@@ -311,6 +312,9 @@ const SHORT_MONTHS: [&str; 12] = ["gen", "feb", "mar", "apr", "mag", "giu", "lug
 
 /// What the header says under a chat's name.
 fn about(chat: &Chat, now: i64) -> String {
+    if chat.secret {
+        return "chat segreta · cifrata da un capo all'altro".into();
+    }
     match chat.kind {
         Kind::Group => "gruppo".into(),
         Kind::Channel => "canale".into(),
@@ -898,7 +902,12 @@ fn entry(c: &mut Canvas, g: &mut Glyphs, chats: &Chats, chat: &Chat, (x, y, w, h
     let date = chat.last.as_ref().map_or_else(String::new, |m| short_date(m.date, now));
     let badge = if chat.unread > 0 { chat.unread.to_string() } else { String::new() };
     let right = cells(&date);
-    g.draw_text(c, (tx, y + 8), &chat.name, cols.saturating_sub(right + 1), theme::FG, chat.unread > 0);
+    // A secret chat's lock stands before its name.
+    let lock = if chat.secret { ch * 3 / 4 + 4 } else { 0 };
+    if chat.secret {
+        glyph(c, g, LOCK, (tx, y + 8, ch), ch * 3 / 5, theme::PEOPLE[3]);
+    }
+    g.draw_text(c, (tx + lock, y + 8), &chat.name, cols.saturating_sub(right + 1 + (lock / cw) as usize), theme::FG, chat.unread > 0);
     g.draw_text(c, (x + w - PAD - right as i32 * cw, y + 8), &date, right, theme::DIM, false);
     let bw = if badge.is_empty() { 0 } else { (cells(&badge) as i32 + 1) * cw + 4 };
     // Without a badge, a pin and a muted bell mark the chat.
