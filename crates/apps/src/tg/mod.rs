@@ -835,8 +835,16 @@ impl Client<Tg> {
         if button == 0x111 && pressed && ready {
             let (x, y) = self.mouse.pos;
             self.app.chats.menu = None;
+            let l = self.tg_layout(i);
             if let Some((id, _)) = self.tg_message_at(i, x, y) {
                 self.app.chats.open_menu(id, (x as i32, y as i32));
+            } else if draw::contains(l.list, x, y) {
+                let c = &mut self.app.chats;
+                let k = c.list_top + ((y - l.list.1 as f64) / l.entry_h as f64) as usize;
+                if let Some(&at) = c.visible().get(k) {
+                    let chat = c.list[at].id;
+                    c.open_chat_menu(chat, (x as i32, y as i32));
+                }
             }
             return self.tg_damage(s, i);
         }
@@ -1123,6 +1131,7 @@ impl Tg {
         use chats::tests::{chat, msg};
         let mut list = vec![chat(1, "Anna Rossi", 0), chat(2, "Famiglia", 3), chat(3, "Notizie tech", 12)];
         list[1].kind = ::tg::Kind::Group;
+        (list[0].pinned, list[2].muted, list[2].unread) = (true, true, 0);
         let g = list[1].id;
         self.chats.apply(Event::Chats(list));
         self.chats.open_chat(g);

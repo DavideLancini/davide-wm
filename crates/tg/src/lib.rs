@@ -69,6 +69,14 @@ pub enum Cmd {
     Avatar(ChatId),
     /// The user is typing in this chat.
     Typing(ChatId),
+    /// The chat pinned to the top of the list, or not.
+    Pin { chat: ChatId, on: bool },
+    /// The chat's notifications off, or back on.
+    Mute { chat: ChatId, on: bool },
+    /// The chat moved to the archive, or back.
+    Archive { chat: ChatId, on: bool },
+    /// The chat marked as unread.
+    MarkUnread(ChatId),
     /// Files sent one message each (a photo when it is a small picture),
     /// the first with the caption and the reply.
     SendFiles { chat: ChatId, files: Vec<PathBuf>, caption: String, reply_to: Option<i32> },
@@ -559,6 +567,33 @@ impl Link {
                     }
                 });
             }
+            Cmd::Pin { chat, on } => {
+                let peer = self.peer(chat).await?;
+                let toggle = tl::functions::messages::ToggleDialogPin { pinned: on, peer: tl::enums::InputDialogPeer::Peer(tl::types::InputDialogPeer { peer: peer.into() }) };
+                self.client.invoke(&toggle).await.map_err(e)?;
+                self.chats().await;
+            }
+            Cmd::Mute { chat, on } => {
+                let peer = self.peer(chat).await?;
+                let settings = tl::types::InputPeerNotifySettings { show_previews: None, silent: None, mute_until: Some(if on { i32::MAX } else { 0 }), sound: None, stories_muted: None, stories_hide_sender: None, stories_sound: None };
+                let update = tl::functions::account::UpdateNotifySettings {
+                    peer: tl::enums::InputNotifyPeer::Peer(tl::types::InputNotifyPeer { peer: peer.into() }),
+                    settings: tl::enums::InputPeerNotifySettings::Settings(settings),
+                };
+                self.client.invoke(&update).await.map_err(e)?;
+                self.chats().await;
+            }
+            Cmd::Archive { chat, on } => {
+                let peer = self.peer(chat).await?;
+                let edit = tl::functions::folders::EditPeerFolders { folder_peers: vec![tl::enums::InputFolderPeer::Peer(tl::types::InputFolderPeer { peer: peer.into(), folder_id: if on { 1 } else { 0 } })] };
+                self.client.invoke(&edit).await.map_err(e)?;
+                self.chats().await;
+            }
+            Cmd::MarkUnread(chat) => {
+                let peer = self.peer(chat).await?;
+                let mark = tl::functions::messages::MarkDialogUnread { unread: true, parent_peer: None, peer: tl::enums::InputDialogPeer::Peer(tl::types::InputDialogPeer { peer: peer.into() }) };
+                self.client.invoke(&mark).await.map_err(e)?;
+            }
             Cmd::Typing(chat) => {
                 let peer = self.peer(chat).await?;
                 let _ = self.client.action(peer).oneshot(tl::enums::SendMessageAction::SendMessageTypingAction).await;
@@ -767,6 +802,11 @@ impl Link {
                     if let Some(chat) = ChatId::channel(r.channel_id) {
                         self.out.send(Event::ReadOutbox { chat, max_id: r.max_id });
                     }
+                }
+                // Pinned, muted or archived from another device: the list again.
+                U::DialogPinned(_) | U::PinnedDialogs(_) | U::FolderPeers(_) => {
+                    let link = self.clone();
+                    tokio::spawn(async move { link.chats().await });
                 }
                 U::DialogFilter(_) | U::DialogFilterOrder(_) | U::DialogFilters => {
                     let link = self.clone();

@@ -128,6 +128,15 @@ pub enum Act {
     Open,
     /// Its photo or file, saved where the file chooser says.
     Save,
+    // What can be done to a chat, from its entry in the list.
+    MarkRead,
+    MarkUnread,
+    Pin,
+    Unpin,
+    Mute,
+    Unmute,
+    Archive,
+    Unarchive,
     Delete,
 }
 
@@ -142,6 +151,14 @@ impl Act {
             Act::OpenLink => "Apri il link",
             Act::Open => "Apri il file",
             Act::Save => "Salva con nome…",
+            Act::MarkRead => "Segna come letta",
+            Act::MarkUnread => "Segna come non letta",
+            Act::Pin => "Fissa in alto",
+            Act::Unpin => "Non fissare più",
+            Act::Mute => "Silenzia",
+            Act::Unmute => "Attiva le notifiche",
+            Act::Archive => "Archivia",
+            Act::Unarchive => "Estrai dall'archivio",
             Act::Delete if armed => "Elimina davvero",
             Act::Delete => "Elimina",
         }
@@ -156,6 +173,10 @@ impl Act {
             Act::Copy => "c",
             Act::OpenLink | Act::Open => "o",
             Act::Save => "s",
+            Act::MarkRead | Act::MarkUnread => "Ctrl+U",
+            Act::Pin | Act::Unpin => "Ctrl+P",
+            Act::Mute | Act::Unmute => "Ctrl+M",
+            Act::Archive | Act::Unarchive => "Ctrl+E",
             Act::Delete => "Canc",
         }
     }
@@ -164,6 +185,8 @@ impl Act {
 /// The menu of a message, opened with the right button.
 pub struct Menu {
     pub msg: i32,
+    /// The menu is a chat's, not a message's.
+    pub chat: Option<ChatId>,
     /// Its top left corner, in the window.
     pub at: (i32, i32),
     pub acts: Vec<Act>,
@@ -819,7 +842,67 @@ impl Chats {
         let Some(m) = self.message(id) else { return };
         let acts = Chats::acts(m);
         (self.selected, self.focus, self.confirm) = (Some(id), Focus::Messages, None);
-        self.menu = Some(Menu { msg: id, at, acts, hover: None });
+        self.menu = Some(Menu { msg: id, chat: None, at, acts, hover: None });
+    }
+
+    /// What can be done to a chat, in the menu's order.
+    pub fn chat_acts(&self, chat: ChatId) -> Vec<Act> {
+        let Some(c) = self.chat(chat) else { return Vec::new() };
+        vec![
+            if c.unread > 0 { Act::MarkRead } else { Act::MarkUnread },
+            if c.pinned { Act::Unpin } else { Act::Pin },
+            if c.muted { Act::Unmute } else { Act::Mute },
+            if c.archived { Act::Unarchive } else { Act::Archive },
+        ]
+    }
+
+    /// Opens the menu of `chat` at `at`.
+    pub fn open_chat_menu(&mut self, chat: ChatId, at: (i32, i32)) {
+        let acts = self.chat_acts(chat);
+        if !acts.is_empty() {
+            self.menu = Some(Menu { msg: 0, chat: Some(chat), at, acts, hover: None });
+        }
+    }
+
+    /// The chat the shortcuts act on: the open one, else the highlighted.
+    fn target_chat(&self) -> Option<ChatId> {
+        self.open.or_else(|| self.visible().get(self.picked).map(|i| self.list[*i].id))
+    }
+
+    /// Does `act` to `chat`: the list shows it at once, the back end is told.
+    pub fn chat_act(&mut self, chat: ChatId, act: Act) -> Reaction {
+        self.menu = None;
+        let Some(i) = self.list.iter().position(|c| c.id == chat) else { return Reaction::default() };
+        let c = &mut self.list[i];
+        let cmd = match act {
+            Act::MarkRead => {
+                c.unread = 0;
+                Cmd::Read(chat)
+            }
+            Act::MarkUnread => {
+                c.unread = c.unread.max(1);
+                Cmd::MarkUnread(chat)
+            }
+            Act::Pin | Act::Unpin => {
+                c.pinned = act == Act::Pin;
+                let (on, pinned) = (c.pinned, c.pinned);
+                // Pinned ones lead the list, the newest pinned first.
+                let moved = self.list.remove(i);
+                let to = if pinned { 0 } else { self.list.iter().position(|x| !x.pinned).unwrap_or(self.list.len()) };
+                self.list.insert(to, moved);
+                Cmd::Pin { chat, on }
+            }
+            Act::Mute | Act::Unmute => {
+                c.muted = act == Act::Mute;
+                Cmd::Mute { chat, on: c.muted }
+            }
+            Act::Archive | Act::Unarchive => {
+                c.archived = act == Act::Archive;
+                Cmd::Archive { chat, on: c.archived }
+            }
+            _ => return Reaction::default(),
+        };
+        Reaction::cmd(cmd)
     }
 
     /// Does `act` to message `id`.
@@ -828,6 +911,8 @@ impl Chats {
         let Some(m) = self.message(id).cloned() else { return Reaction::default() };
         let cmds = match act {
             Act::Play => return self.toggle_audio(id),
+            // A chat's, done through its menu or the shortcuts.
+            Act::MarkRead | Act::MarkUnread | Act::Pin | Act::Unpin | Act::Mute | Act::Unmute | Act::Archive | Act::Unarchive => return Reaction::default(),
             Act::Reply => {
                 (self.reply, self.editing, self.selected, self.focus) = (Some(id), None, None, Focus::Composer);
                 Vec::new()
@@ -895,6 +980,9 @@ impl Chats {
     /// An act chosen in the menu: Delete asks to be chosen twice, with the
     /// menu kept open.
     pub fn menu_act(&mut self, id: i32, act: Act) -> Reaction {
+        if let Some(chat) = self.menu.as_ref().and_then(|m| m.chat) {
+            return self.chat_act(chat, act);
+        }
         let armed = self.confirm == Some(id);
         if act == Act::Delete && !armed {
             self.confirm = Some(id);
@@ -950,6 +1038,21 @@ impl Chats {
         }
         if ctrl && base == Some(0x72) && self.open.is_some() {
             return self.action_button();
+        }
+        if ctrl && !shift && matches!(base, Some(0x70 | 0x6d | 0x65 | 0x75)) {
+            let Some(chat) = self.target_chat() else { return Reaction::default() };
+            let Some(c) = self.chat(chat) else { return Reaction::default() };
+            let act = match base {
+                Some(0x70) if c.pinned => Act::Unpin,
+                Some(0x70) => Act::Pin,
+                Some(0x6d) if c.muted => Act::Unmute,
+                Some(0x6d) => Act::Mute,
+                Some(0x65) if c.archived => Act::Unarchive,
+                Some(0x65) => Act::Archive,
+                _ if c.unread > 0 => Act::MarkRead,
+                _ => Act::MarkUnread,
+            };
+            return self.chat_act(chat, act);
         }
         if ctrl && base == Some(0x66) {
             self.focus = if shift { Focus::Search } else { Focus::Filter };
@@ -1207,6 +1310,34 @@ pub mod tests {
         let r = c.player_event(PlayEvent::Failed("formato non supportato".into()));
         assert_eq!(r.open.as_deref(), Some("/x/5.flac"));
         assert!(c.playback.is_none());
+    }
+
+    #[test]
+    fn chats_are_pinned_muted_archived_and_marked_from_the_menu_or_the_keys() {
+        let mut c = Chats::new();
+        c.apply(Event::Chats(vec![chat(1, "Anna", 2), chat(2, "Bruno", 0), chat(3, "Carla", 0)]));
+        let (a, b) = (c.list[0].id, c.list[1].id);
+        assert_eq!(c.chat_acts(a), vec![Act::MarkRead, Act::Pin, Act::Mute, Act::Archive]);
+        assert_eq!(c.chat_acts(b)[0], Act::MarkUnread);
+        // The right button's menu: its acts go to its chat; a pinned chat leads the list.
+        c.open_chat_menu(b, (0, 0));
+        let r = c.menu_act(0, Act::Pin);
+        assert!(matches!(&r.cmds[..], [Cmd::Pin { on: true, chat }] if *chat == b));
+        assert_eq!((c.list[0].id, c.list[0].pinned), (b, true));
+        assert!(c.menu.is_none());
+        // Shortcuts act on the highlighted chat while none is open, then on the open one.
+        let ctrl = |c: &mut Chats, k: u32| c.key(k, Some(k), None, mods::CTRL);
+        assert!(matches!(&ctrl(&mut c, 0x6d).cmds[..], [Cmd::Mute { on: true, .. }]));
+        assert!(c.list[0].muted && c.chat_acts(b).contains(&Act::Unmute));
+        c.open_chat(a);
+        assert!(matches!(&ctrl(&mut c, 0x65).cmds[..], [Cmd::Archive { on: true, chat }] if *chat == a));
+        assert!(!c.visible().iter().any(|i| c.list[*i].id == a));
+        assert!(matches!(&ctrl(&mut c, 0x75).cmds[..], [Cmd::Read(x)] if *x == a));
+        assert_eq!(c.chat(a).unwrap().unread, 0);
+        assert!(matches!(&ctrl(&mut c, 0x75).cmds[..], [Cmd::MarkUnread(x)] if *x == a));
+        // Unpinning sends it back below the pinned ones.
+        assert!(matches!(&c.chat_act(b, Act::Unpin).cmds[..], [Cmd::Pin { on: false, .. }]));
+        assert!(!c.list[0].pinned);
     }
 
     #[test]

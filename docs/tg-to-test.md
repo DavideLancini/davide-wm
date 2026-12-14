@@ -45,3 +45,13 @@ Tick a line when it works, note what does not.
 - [ ] Typing in tg shows "sta scrivendo…" on the phone (once every few seconds, not on every key).
 - [ ] Your messages end with ✓ and turn ✓✓ when the phone reads them, without reopening the chat.
 - [ ] The key hints still appear when a message is selected, in the filter and in the search.
+
+## Chat actions (2026-12-14)
+
+- [ ] Right button on a chat in the list: menu with read/unread, pin, mute, archive.
+- [ ] Pin: the chat jumps to the top and shows a pin; the phone shows it pinned too. Unpin undoes it.
+- [ ] Mute: the badge turns grey, a crossed bell shows without one, no notification arrives for it; the phone agrees.
+- [ ] Archive: the chat leaves "Tutte" and an "Archivio" tab appears with it; the phone agrees. Extract undoes it.
+- [ ] Mark as unread: the chat gets a badge (and shows unread on the phone). Mark as read clears it.
+- [ ] Ctrl+P, Ctrl+M, Ctrl+E, Ctrl+U do the same on the open chat, or on the highlighted one with none open.
+- [ ] Pinning, muting or archiving a chat on the phone shows up in tg without restarting.

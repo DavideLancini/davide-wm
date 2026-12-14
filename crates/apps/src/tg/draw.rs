@@ -41,6 +41,8 @@ const MIC: char = '\u{f130}';
 const SEND: char = '\u{f1d8}';
 const CLOSE: char = '\u{f00d}';
 const CLIP: char = '\u{f0c6}';
+const PIN: char = '\u{f08d}';
+const MUTED: char = '\u{f1f6}';
 
 pub struct Layout {
     /// The folders' column.
@@ -661,6 +663,16 @@ fn entry(c: &mut Canvas, g: &mut Glyphs, chats: &Chats, chat: &Chat, (x, y, w, h
     g.draw_text(c, (tx, y + 8), &chat.name, cols.saturating_sub(right + 1), theme::FG, chat.unread > 0);
     g.draw_text(c, (x + w - PAD - right as i32 * cw, y + 8), &date, right, theme::DIM, false);
     let bw = if badge.is_empty() { 0 } else { (cells(&badge) as i32 + 1) * cw + 4 };
+    // Without a badge, a pin and a muted bell mark the chat.
+    if bw == 0 {
+        let mut ix = x + w - PAD - ch;
+        for (on, icon) in [(chat.pinned, PIN), (chat.muted, MUTED)] {
+            if on {
+                glyph(c, g, icon, (ix, y + ch + 6, ch), ch * 2 / 3, theme::DIM);
+                ix -= ch;
+            }
+        }
+    }
     if bw > 0 {
         let bx = x + w - PAD - bw;
         c.fill_round(bx, y + ch + 8, bw, ch - 2, (ch - 2) / 2, corner::ALL, if chat.muted { theme::LINE } else { theme::ACCENT });
