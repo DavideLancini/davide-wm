@@ -309,6 +309,11 @@ pub struct Chats {
     pub picker: Option<Picker>,
     /// The emoji panel over the composer, while open.
     pub emojis: Option<EmojiPanel>,
+    /// The Stars balance and history, once fetched.
+    pub stars: Option<(i64, Vec<::tg::StarTx>)>,
+    /// The Stars page is shown in place of the chat.
+    pub stars_open: bool,
+    stars_asked: bool,
     /// When our own typing was last announced.
     last_ping: Option<Instant>,
 }
@@ -354,6 +359,9 @@ impl Chats {
             reactions_asked: false,
             picker: None,
             emojis: None,
+            stars: None,
+            stars_open: false,
+            stars_asked: false,
             last_ping: None,
         }
     }
@@ -452,6 +460,7 @@ impl Chats {
     /// window has the keyboard.
     pub fn open_chat(&mut self, id: ChatId) -> Vec<Cmd> {
         let mut cmds = Vec::new();
+        self.stars_open = false;
         if self.open != Some(id) {
             self.open = Some(id);
             (self.selected, self.scroll, self.reply, self.editing, self.found, self.confirm) = (None, 0, None, None, None, None);
@@ -555,6 +564,7 @@ impl Chats {
         match e {
             Event::Chats(list) => self.list = list,
             Event::ReactionList(list) => self.reaction_list = list,
+            Event::Stars { balance, history } => self.stars = Some((balance, history)),
             Event::Pinned { chat, msg } => {
                 self.pinned.insert(chat, msg);
             }
@@ -873,6 +883,9 @@ impl Chats {
         if !self.list.is_empty() && !std::mem::replace(&mut self.reactions_asked, true) {
             cmds.push(Cmd::ReactionList);
         }
+        if !self.list.is_empty() && !std::mem::replace(&mut self.stars_asked, true) {
+            cmds.push(Cmd::Stars);
+        }
         cmds
     }
 
@@ -947,6 +960,13 @@ impl Chats {
         next.retain(|r| r.count > 0);
         self.set_reactions(m.chat, id, next);
         Reaction::cmd(Cmd::React { chat: m.chat, id, emoji: (!remove).then(|| emoji.to_string()) })
+    }
+
+    /// Shows or hides the Stars page; showing it asks for the latest.
+    pub fn toggle_stars(&mut self) -> Vec<Cmd> {
+        self.stars_open = !self.stars_open;
+        self.menu = None;
+        if self.stars_open { vec![Cmd::Stars] } else { Vec::new() }
     }
 
     /// Opens or closes the emoji panel.
@@ -1200,6 +1220,10 @@ impl Chats {
         self.note = None;
         if let Some(r) = self.picker_key(sym, enter) {
             return r;
+        }
+        if self.stars_open && sym == key::ESCAPE {
+            self.stars_open = false;
+            return Reaction::default();
         }
         if ctrl && base == Some(0x2e) {
             self.toggle_emojis();
@@ -1496,6 +1520,24 @@ pub mod tests {
     }
 
     #[test]
+    fn the_stars_page_asks_once_for_the_balance_and_again_when_opened() {
+        let mut c = Chats::new();
+        assert!(c.want_extras().is_empty());
+        c.apply(Event::Chats(vec![chat(1, "Anna", 0)]));
+        assert!(c.want_extras().iter().any(|x| matches!(x, Cmd::Stars)));
+        assert!(!c.want_extras().iter().any(|x| matches!(x, Cmd::Stars)));
+        c.apply(Event::Stars { balance: 1250, history: vec![::tg::StarTx { date: 1_764_590_400, amount: -50, what: "regalo".into(), refund: false, pending: false }] });
+        assert_eq!(c.stars.as_ref().map(|s| (s.0, s.1.len())), Some((1250, 1)));
+        assert!(matches!(&c.toggle_stars()[..], [Cmd::Stars]) && c.stars_open);
+        // Esc and opening a chat both close it.
+        c.key(key::ESCAPE, Some(key::ESCAPE), None, 0);
+        assert!(!c.stars_open);
+        c.toggle_stars();
+        c.open_chat(c.list[0].id);
+        assert!(!c.stars_open);
+    }
+
+    #[test]
     fn the_emoji_panel_opens_with_a_shortcut_and_inserts_into_the_composer() {
         let mut c = Chats::new();
         c.apply(Event::Chats(vec![chat(1, "Anna", 0)]));
@@ -1570,7 +1612,7 @@ pub mod tests {
         let a = c.list[0].id;
         c.open_chat(a);
         let cmds = c.want_extras();
-        assert!(matches!(&cmds[..], [Cmd::Pinned(_), Cmd::ReactionList]));
+        assert!(matches!(&cmds[..], [Cmd::Pinned(_), Cmd::ReactionList, Cmd::Stars]));
         assert!(c.want_extras().is_empty());
         c.apply(Event::History { chat: a, messages: vec![msg(a, 5, false, "avviso"), msg(a, 6, false, "altro")], older: false });
         assert!(Chats::acts(c.message(5).unwrap()).contains(&Act::React));

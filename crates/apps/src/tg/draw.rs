@@ -44,6 +44,7 @@ const CLOSE: char = '\u{f00d}';
 const CLIP: char = '\u{f0c6}';
 const PIN: char = '\u{f08d}';
 const SMILE: char = '\u{f118}';
+const STAR: char = '\u{f005}';
 const MUTED: char = '\u{f1f6}';
 
 pub struct Layout {
@@ -51,6 +52,8 @@ pub struct Layout {
     pub rail: Rect,
     /// An item for each of `Chats::tabs`: all the chats, the folders, the archive.
     pub rail_items: Vec<Rect>,
+    /// The Stars balance at the rail's foot.
+    pub stars: Rect,
     /// The title over the list.
     pub title: Rect,
     /// The filter field, while filtering.
@@ -110,6 +113,7 @@ pub fn layout(c: &Chats, (w, h): (i32, i32), (cw, ch): (i32, i32)) -> Layout {
     Layout {
         rail: (0, 0, rw, h),
         rail_items,
+        stars: (4, h - ch - 12 - PAD, rw - 8, ch + 12),
         title,
         filter,
         list: (list_x, list_y, lw, h - list_y),
@@ -624,6 +628,51 @@ pub fn audio_hit(row: &Row, rel: i32, cell: (i32, i32)) -> Option<AudioHit> {
     }
 }
 
+/// A number with a space between its thousands: "12 345".
+fn thousands(n: i64) -> String {
+    let digits = n.unsigned_abs().to_string();
+    let mut out = String::new();
+    for (i, d) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(' ');
+        }
+        out.push(d);
+    }
+    if n < 0 { format!("-{out}") } else { out }
+}
+
+/// The Stars page: the balance and the latest entries of their history.
+fn draw_stars(c: &mut Canvas, g: &mut Glyphs, chats: &Chats, (x, y, w, h): Rect, now: i64) {
+    let (cw, ch) = g.cell;
+    c.fill(x, y, w, h, theme::BG);
+    g.draw_text(c, (x + 2 * PAD, y + PAD), "Stelle di Telegram", usize::MAX, theme::FG, true);
+    let Some((balance, history)) = &chats.stars else {
+        g.draw_text(c, (x + 2 * PAD, y + 3 * PAD + ch), "caricamento…", usize::MAX, theme::DIM, false);
+        return;
+    };
+    glyph(c, g, STAR, (x + 2 * PAD, y + 2 * PAD + ch, 2 * ch), ch * 3 / 2, theme::PEOPLE[1]);
+    g.draw_text(c, (x + 2 * PAD + 2 * ch + 8, y + 2 * PAD + ch + ch / 2), &thousands(*balance), usize::MAX, theme::FG, true);
+    let top = y + 4 * PAD + 3 * ch;
+    c.fill(x + PAD, top - 6, w - 2 * PAD, 1, theme::LINE);
+    if history.is_empty() {
+        g.draw_text(c, (x + 2 * PAD, top + 4), "nessun movimento", usize::MAX, theme::DIM, false);
+    }
+    let room = ((w - 4 * PAD) / cw).max(1) as usize;
+    for (k, t) in history.iter().enumerate() {
+        let row = top + k as i32 * (ch + 8);
+        if row + ch > y + h {
+            break;
+        }
+        let amount = format!("{}{}", if t.amount > 0 { "+" } else { "" }, thousands(t.amount));
+        let aw = cells(&amount) + 2;
+        g.draw_text(c, (x + 2 * PAD, row), &short_date(t.date, now), 8, theme::DIM, false);
+        let what = if t.refund { format!("{} (rimborso)", t.what) } else if t.pending { format!("{} (in corso)", t.what) } else { t.what.clone() };
+        g.draw_text(c, (x + 2 * PAD + 9 * cw, row), &clip(&what, room.saturating_sub(9 + aw)), usize::MAX, theme::FG, false);
+        let color = if t.amount > 0 { theme::PEOPLE[3] } else { theme::PEOPLE[0] };
+        g.draw_text(c, (x + w - 2 * PAD - cells(&amount) as i32 * cw, row), &amount, usize::MAX, color, true);
+    }
+}
+
 /// "m:ss".
 fn clock(secs: f64) -> String {
     let t = secs.max(0.0) as u32;
@@ -910,6 +959,16 @@ pub fn draw(c: &mut Canvas, g: &mut Glyphs, chats: &Chats, size: (i32, i32), acc
             g.draw_text(c, (bx + cw / 2, ty + 1), &badge, usize::MAX, theme::BG, true);
         }
     }
+    // The Stars: the balance at the rail's foot, its page in place of the chat.
+    {
+        let r = l.stars;
+        if chats.stars_open {
+            c.fill_round(r.0, r.1, r.2, r.3, RADIUS, corner::ALL, theme::SELECTED);
+        }
+        glyph(c, g, STAR, (r.0 + 6, r.1 + (r.3 - ch) / 2, ch), ch * 2 / 3, theme::PEOPLE[1]);
+        let balance = chats.stars.as_ref().map_or_else(|| "Stelle".to_string(), |(b, _)| thousands(*b));
+        g.draw_text(c, (r.0 + 6 + ch, r.1 + (r.3 - ch) / 2), &balance, ((r.2 - ch - 12) / cw).max(1) as usize, if chats.stars_open { theme::FG } else { theme::DIM }, chats.stars_open);
+    }
     if let Some(f) = l.filter {
         chats.filter.draw_round(c, g, f, focused, if chats.forward.is_some() { "inoltra a…" } else { "cerca una chat…" });
     }
@@ -932,6 +991,10 @@ pub fn draw(c: &mut Canvas, g: &mut Glyphs, chats: &Chats, size: (i32, i32), acc
         g.draw_text(c, (l.list.0 + PAD, l.list.1 + 4), "caricamento delle chat…", usize::MAX, theme::DIM, false);
     }
 
+    if chats.stars_open {
+        draw_stars(c, g, chats, (l.header.0, 0, l.header.2, h), now);
+        return;
+    }
     let (hx, _, hw, hh) = l.header;
     let open_chat = chats.open.and_then(|o| chats.chat(o));
     let mut tx = hx + PAD;
@@ -1146,6 +1209,14 @@ mod tests {
         assert_eq!((b.kind, b.left + b.width), (BubbleKind::Out, 24));
         assert!(out[0].bubble.unwrap().top && out.last().unwrap().bubble.unwrap().bottom);
         assert!(out.last().unwrap().stamp.is_some() || out.iter().any(|r| r.stamp.is_some()));
+    }
+
+    #[test]
+    fn numbers_get_a_space_between_thousands() {
+        assert_eq!(thousands(0), "0");
+        assert_eq!(thousands(999), "999");
+        assert_eq!(thousands(1250), "1 250");
+        assert_eq!(thousands(-1_234_567), "-1 234 567");
     }
 
     #[test]

@@ -74,3 +74,10 @@ Tick a line when it works, note what does not.
 - [ ] A video shows its first picture with a play button and its length; a GIF says "GIF"; a click downloads it and opens your video player.
 - [ ] The first sticker takes a moment (loading FFmpeg's library once); none crashes tg.
 - Not there yet: choosing and sending stickers and GIFs.
+
+## Stars (2026-12-14), read only
+
+- [ ] The foot of the left rail shows a star and your Stars balance once the chats load.
+- [ ] Clicking it opens "Stelle di Telegram" in place of the chat: the balance and the latest movements (green in, red out; "rimborso" for refunds).
+- [ ] Esc, or opening a chat, closes it; opening it again refreshes the balance.
+- Not there: buying or sending Stars, gifts, paid reactions.

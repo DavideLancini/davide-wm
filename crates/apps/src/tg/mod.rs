@@ -858,6 +858,12 @@ impl Client<Tg> {
             return self.app.editor().release();
         }
         let (x, y) = self.mouse.pos;
+        if ready && draw::contains(self.tg_layout(i).stars, x, y) {
+            for cmd in self.app.chats.toggle_stars() {
+                self.tg_send(cmd);
+            }
+            return self.tg_damage(s, i);
+        }
         if ready && self.app.chats.emojis.is_some() {
             let l = self.tg_layout(i);
             let hit = self.app.chats.emojis.as_ref().and_then(|p| draw::emoji_hit(p, l.composer, x, y));
@@ -1315,6 +1321,7 @@ mod tests {
             ("tg-drop", Step::Ready("Davide Lancini".into()), None, ""),
             ("tg-react", Step::Ready("Davide Lancini".into()), None, ""),
             ("tg-emoji", Step::Ready("Davide Lancini".into()), None, ""),
+            ("tg-stars", Step::Ready("Davide Lancini".into()), None, ""),
         ];
         for (name, step, error, text) in shots {
             a.app.test_step(step, error);
@@ -1324,7 +1331,7 @@ mod tests {
             if name == "tg-none" {
                 a.app.test_close();
             }
-            if name == "tg-group" || name == "tg-rec" || name == "tg-drop" || name == "tg-react" || name == "tg-emoji" {
+            if name == "tg-group" || name == "tg-rec" || name == "tg-drop" || name == "tg-react" || name == "tg-emoji" || name == "tg-stars" {
                 a.app.test_close();
                 a.app.test_group();
             }
@@ -1336,6 +1343,14 @@ mod tests {
                 a.app.chats.dropping = false;
                 a.app.chats.note = None;
                 a.app.chats.scroll = 4;
+            }
+            if name == "tg-stars" {
+                a.app.chats.dropping = false;
+                a.app.chats.note = None;
+                let tx = |days: i64, amount: i64, what: &str, refund: bool| ::tg::StarTx { date: 1_764_590_400 - days * 86_400, amount, what: what.into(), refund, pending: false };
+                let history = vec![tx(0, 500, "Acquisto · @PremiumBot", false), tx(1, -25, "reazione · Notizie tech", false), tx(3, -100, "regalo · Anna Rossi", false), tx(4, 100, "regalo · Anna Rossi", true), tx(9, 1000, "Acquisto · App Store", false)];
+                a.app.chats.apply(Event::Stars { balance: 1250, history });
+                a.app.chats.stars_open = true;
             }
             if name == "tg-emoji" {
                 a.app.chats.dropping = false;

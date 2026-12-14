@@ -25,7 +25,7 @@ use grammers_client::update::Update;
 use grammers_client::{tl, Client, InvocationError, SenderPool, SignInError};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
-pub use chat::{Anchor, Audio, Chat, ChatId, Doing, Folder, Kind, Msg, Reaction, Span, Status, Style};
+pub use chat::{Anchor, Audio, Chat, ChatId, Doing, Folder, Kind, Msg, Reaction, Span, StarTx, Status, Style};
 use session::FileSession;
 
 /// Wait before trying again to reach Telegram.
@@ -77,6 +77,8 @@ pub enum Cmd {
     Pinned(ChatId),
     /// The reactions one can pick from.
     ReactionList,
+    /// The account's Telegram Stars: the balance and the latest entries.
+    Stars,
     /// The chat pinned to the top of the list, or not.
     Pin { chat: ChatId, on: bool },
     /// The chat's notifications off, or back on.
@@ -141,6 +143,8 @@ pub enum Event {
     Reactions { chat: ChatId, id: i32, reactions: Vec<Reaction> },
     /// The chat's latest pinned message, if any.
     Pinned { chat: ChatId, msg: Option<Msg> },
+    /// The Stars balance and the latest entries of its history.
+    Stars { balance: i64, history: Vec<StarTx> },
     /// The emoji reactions that can be used.
     ReactionList(Vec<String>),
     /// A user's last-seen status changed.
@@ -596,6 +600,11 @@ impl Link {
                 self.pinned(chat).await;
             }
             Cmd::Pinned(chat) => self.pinned(chat).await,
+            Cmd::Stars => {
+                let status = self.client.invoke(&tl::functions::payments::GetStarsStatus { ton: false, peer: tl::enums::InputPeer::PeerSelf }).await.map_err(e)?;
+                let (balance, history) = chat::stars(&status);
+                self.out.send(Event::Stars { balance, history });
+            }
             Cmd::ReactionList => {
                 let all = self.client.invoke(&tl::functions::messages::GetAvailableReactions { hash: 0 }).await.map_err(e)?;
                 if let tl::enums::messages::AvailableReactions::Reactions(r) = all {

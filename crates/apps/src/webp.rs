@@ -64,6 +64,15 @@ pub fn decode(data: &[u8], max: u32) -> Option<Image> {
         let packet_free: unsafe extern "C" fn(*mut *mut u8) = lib.sym("av_packet_free")?;
         let frame_alloc: unsafe extern "C" fn() -> *mut u8 = lib.sym("av_frame_alloc")?;
         let frame_free: unsafe extern "C" fn(*mut *mut u8) = lib.sym("av_frame_free")?;
+        // FFmpeg's complaints about a file that is no picture are for no one here.
+        let quiet = ["libavutil.so.61", "libavutil.so.60", "libavutil.so.59", "libavutil.so.58", "libavutil.so.57", "libavutil.so.56"].iter().find_map(|n| {
+            let name = CString::new(*n).ok()?;
+            let h = libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+            (!h.is_null()).then_some(Lib(h))
+        });
+        if let Some(set_level) = quiet.as_ref().and_then(|l| l.sym::<unsafe extern "C" fn(c_int)>("av_log_set_level")) {
+            set_level(-8);
+        }
         let name = CString::new("webp").ok()?;
         let codec = find(name.as_ptr());
         if codec.is_null() {

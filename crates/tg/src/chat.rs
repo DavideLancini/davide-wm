@@ -194,6 +194,65 @@ pub struct Span {
     pub style: Style,
 }
 
+/// One entry of the account's Telegram Stars history.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StarTx {
+    /// Unix time.
+    pub date: i64,
+    /// Stars in (positive) or out (negative).
+    pub amount: i64,
+    /// What it was for: the title, else who it was with.
+    pub what: String,
+    pub refund: bool,
+    pub pending: bool,
+}
+
+/// The Stars status as the window shows it: the balance and the latest entries.
+pub fn stars(s: &tl::enums::payments::StarsStatus) -> (i64, Vec<StarTx>) {
+    let tl::enums::payments::StarsStatus::Status(s) = s;
+    let tl::enums::StarsAmount::Amount(balance) = &s.balance else { return (0, Vec::new()) };
+    let name = |peer: &tl::enums::Peer| -> String {
+        match peer {
+            tl::enums::Peer::User(p) => s.users.iter().find_map(|u| match u {
+                tl::enums::User::User(u) if u.id == p.user_id => Some([u.first_name.clone(), u.last_name.clone()].into_iter().flatten().collect::<Vec<_>>().join(" ")),
+                _ => None,
+            }),
+            tl::enums::Peer::Chat(p) => s.chats.iter().find_map(|c| match c {
+                tl::enums::Chat::Chat(c) if c.id == p.chat_id => Some(c.title.clone()),
+                _ => None,
+            }),
+            tl::enums::Peer::Channel(p) => s.chats.iter().find_map(|c| match c {
+                tl::enums::Chat::Channel(c) if c.id == p.channel_id => Some(c.title.clone()),
+                _ => None,
+            }),
+        }
+        .unwrap_or_default()
+    };
+    let history = s
+        .history
+        .iter()
+        .flatten()
+        .map(|t| {
+            let tl::enums::StarsTransaction::Transaction(t) = t;
+            let tl::enums::StarsAmount::Amount(a) = &t.amount else { return None };
+            let who = match &t.peer {
+                tl::enums::StarsTransactionPeer::Peer(p) => name(&p.peer),
+                tl::enums::StarsTransactionPeer::AppStore => "App Store".into(),
+                tl::enums::StarsTransactionPeer::PlayMarket => "Google Play".into(),
+                tl::enums::StarsTransactionPeer::PremiumBot => "@PremiumBot".into(),
+                tl::enums::StarsTransactionPeer::Fragment => "Fragment".into(),
+                tl::enums::StarsTransactionPeer::Ads => "annunci".into(),
+                _ => String::new(),
+            };
+            let kind = if t.gift { "regalo" } else if t.reaction { "reazione" } else { "" };
+            let what = [t.title.clone().unwrap_or_default(), kind.to_string(), who].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" · ");
+            Some(StarTx { date: t.date as i64, amount: a.amount, what, refund: t.refund, pending: t.pending })
+        })
+        .flatten()
+        .collect();
+    (balance.amount, history)
+}
+
 /// One reaction under a message: an emoji, how many chose it, whether we did.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Reaction {
