@@ -254,6 +254,10 @@ pub struct Msg {
     pub file_name: Option<String>,
     /// Width and height of the media's picture (a photo, a video's frame…).
     pub picture: Option<(i32, i32)>,
+    /// The picture is a static sticker (a WebP), shown without a bubble.
+    pub sticker: bool,
+    /// The media is a video: its length in seconds, and whether it is a GIF.
+    pub video: Option<(u32, bool)>,
     pub reply_to: Option<i32>,
     /// Whose message this one forwards.
     pub forwarded: Option<String>,
@@ -392,7 +396,10 @@ pub fn thumb(m: &Media, want: i32) -> Option<PhotoSize> {
 fn media(m: &Media) -> String {
     match m {
         Media::Photo(_) => "foto".into(),
-        Media::Sticker(_) => "sticker".into(),
+        Media::Sticker(s) => match s.document.mime_type() {
+            Some("image/webp") => format!("sticker {}", s.emoji()),
+            _ => format!("sticker animato {}", s.emoji()),
+        },
         Media::Document(d) => match (d.name(), d.mime_type()) {
             (Some(n), _) if !n.is_empty() => n.to_string(),
             (_, Some(t)) if t.starts_with("video/") => "video".into(),
@@ -472,6 +479,25 @@ fn file_name(m: &Media, id: i32) -> Option<String> {
     }
 }
 
+/// A video's length and whether it is a GIF (a short one that loops).
+fn video(m: &Media) -> Option<(u32, bool)> {
+    let Media::Document(d) = m else { return None };
+    if !d.mime_type().is_some_and(|t| t.starts_with("video/")) {
+        return None;
+    }
+    let Some(tl::enums::Document::Document(doc)) = d.raw.document.as_ref() else { return None };
+    let gif = doc.attributes.iter().any(|a| matches!(a, tl::enums::DocumentAttribute::Animated));
+    Some((d.duration().unwrap_or(0.0).ceil() as u32, gif))
+}
+
+/// The size of a static sticker (a WebP), which has no thumbnail to speak of.
+fn sticker_size(m: &Media) -> Option<(i32, i32)> {
+    match m {
+        Media::Sticker(s) if s.document.mime_type() == Some("image/webp") => Some(s.document.resolution().unwrap_or((512, 512))),
+        _ => None,
+    }
+}
+
 fn forwarded(m: &Message) -> Option<String> {
     let tl::enums::MessageFwdHeader::Header(h) = m.forward_header()?;
     Some(h.from_name.or(h.post_author).unwrap_or_else(|| "inoltrato".into()))
@@ -502,7 +528,9 @@ pub fn msg(m: &Message) -> Msg {
         links,
         file: matches!(content, Some(Media::Photo(_) | Media::Document(_))),
         file_name: content.as_ref().and_then(|c| file_name(c, m.id())),
-        picture: pictured.and_then(|x| thumb(x, PICTURE)).as_ref().and_then(dims),
+        picture: content.as_ref().and_then(sticker_size).or_else(|| pictured.and_then(|x| thumb(x, PICTURE)).as_ref().and_then(dims)),
+        sticker: content.as_ref().and_then(sticker_size).is_some(),
+        video: content.as_ref().and_then(video),
         media: content.as_ref().map(media).filter(|s| !s.is_empty()),
         reply_to: m.reply_to_message_id(),
         forwarded: forwarded(m),

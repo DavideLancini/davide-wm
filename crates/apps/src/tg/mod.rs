@@ -7,6 +7,7 @@
 
 mod chats;
 mod draw;
+mod emojis;
 pub mod service;
 
 use std::time::{Duration, Instant};
@@ -857,6 +858,33 @@ impl Client<Tg> {
             return self.app.editor().release();
         }
         let (x, y) = self.mouse.pos;
+        if ready && self.app.chats.emojis.is_some() {
+            let l = self.tg_layout(i);
+            let hit = self.app.chats.emojis.as_ref().and_then(|p| draw::emoji_hit(p, l.composer, x, y));
+            let c = &mut self.app.chats;
+            match hit {
+                Some(draw::EmojiHit::Tab(k)) => {
+                    c.emojis = Some(chats::EmojiPanel { tab: k, hover: 0 });
+                    return self.tg_damage(s, i);
+                }
+                Some(draw::EmojiHit::Item(ch, _)) => {
+                    c.emoji_insert(ch);
+                    self.tg_resize_editors(i);
+                    return self.tg_damage(s, i);
+                }
+                // A click elsewhere closes the panel and then does what it would have done.
+                None => {
+                    c.emojis = None;
+                    if draw::contains(l.smile, x, y) {
+                        return self.tg_damage(s, i);
+                    }
+                }
+            }
+        }
+        if ready && self.app.chats.open.is_some() && self.app.chats.recording.is_none() && draw::contains(self.tg_layout(i).smile, x, y) {
+            self.app.chats.toggle_emojis();
+            return self.tg_damage(s, i);
+        }
         if ready && self.app.chats.picker.is_some() {
             let (cell, size) = (self.cell(), self.app.windows[i].size);
             let c = &mut self.app.chats;
@@ -1021,6 +1049,17 @@ impl Client<Tg> {
 
     pub(crate) fn tg_motion(&mut self, s: &mut State, i: usize) {
         let (x, y) = self.mouse.pos;
+        if self.app.chats.emojis.is_some() {
+            let composer = self.tg_layout(i).composer;
+            let hit = self.app.chats.emojis.as_ref().and_then(|p| draw::emoji_hit(p, composer, x, y));
+            if let (Some(draw::EmojiHit::Item(_, k)), Some(p)) = (hit, self.app.chats.emojis.as_mut()) {
+                if p.hover != k {
+                    p.hover = k;
+                    self.tg_damage(s, i);
+                }
+            }
+            return;
+        }
         if let Some(p) = &self.app.chats.picker {
             let n = self.app.chats.picker_items().len();
             if let Some(k) = draw::picker_item(p, n, self.app.windows[i].size, self.cell(), x, y) {
@@ -1208,9 +1247,20 @@ impl Tg {
         let mut song = said(9, Some(0), "", 90_300);
         song.media = Some("audio".into());
         song.audio = Some(::tg::Audio { voice: false, seconds: 213, title: "Nuvole — Quartetto".into(), waveform: Vec::new() });
-        messages.extend([voice, mine, song]);
+        let mut sticker = said(10, Some(1), "", 90_400);
+        (sticker.media, sticker.picture, sticker.sticker) = (Some("sticker 😀".into()), Some((512, 512)), true);
+        let mut clip = said(12, Some(0), "Guarda che bel posto!", 90_500);
+        (clip.media, clip.picture, clip.file, clip.video) = (Some("video".into()), Some((640, 360)), true, Some((47, false)));
+        let mut mine_sticker = said(11, None, "", 90_450);
+        (mine_sticker.media, mine_sticker.picture, mine_sticker.sticker) = (Some("sticker 👍".into()), Some((512, 512)), true);
+        messages.extend([voice, mine, song, sticker, mine_sticker, clip]);
         self.chats.apply(Event::History { chat: g, messages, older: false });
         let face = |hue: u8| ::tg::Picture { width: 80, height: 80, rgba: (0..80 * 80).flat_map(|p| [hue, (p % 80 * 3) as u8, (p / 80 * 3) as u8, 255]).collect() };
+        let blob = |hue: u8| ::tg::Picture { width: 96, height: 96, rgba: (0..96 * 96).flat_map(|p| { let (x, y) = (p % 96 - 48, p / 96 - 48); if x * x + y * y < 2000 { [hue, 180, 90, 255] } else { [0, 0, 0, 0] } }).collect() };
+        self.chats.apply(Event::Picture { chat: g, id: 10, picture: blob(240) });
+        self.chats.apply(Event::Picture { chat: g, id: 11, picture: blob(60) });
+        let scene = ::tg::Picture { width: 160, height: 90, rgba: (0..160 * 90).flat_map(|p| [40, (p / 160 * 2) as u8, 150 + (p % 160 / 3) as u8, 255]).collect() };
+        self.chats.apply(Event::Picture { chat: g, id: 12, picture: scene });
         self.chats.apply(Event::Pinned { chat: g, msg: Some(said(1, Some(0), "Ciao a tutti, domenica pranzo da me?", 0)) });
         self.chats.toggle_audio(7);
         self.chats.player_event(crate::audio::PlayEvent::Started { total: 23.0 });
@@ -1264,6 +1314,7 @@ mod tests {
             ("tg-rec", Step::Ready("Davide Lancini".into()), None, ""),
             ("tg-drop", Step::Ready("Davide Lancini".into()), None, ""),
             ("tg-react", Step::Ready("Davide Lancini".into()), None, ""),
+            ("tg-emoji", Step::Ready("Davide Lancini".into()), None, ""),
         ];
         for (name, step, error, text) in shots {
             a.app.test_step(step, error);
@@ -1273,7 +1324,7 @@ mod tests {
             if name == "tg-none" {
                 a.app.test_close();
             }
-            if name == "tg-group" || name == "tg-rec" || name == "tg-drop" || name == "tg-react" {
+            if name == "tg-group" || name == "tg-rec" || name == "tg-drop" || name == "tg-react" || name == "tg-emoji" {
                 a.app.test_close();
                 a.app.test_group();
             }
@@ -1285,6 +1336,11 @@ mod tests {
                 a.app.chats.dropping = false;
                 a.app.chats.note = None;
                 a.app.chats.scroll = 4;
+            }
+            if name == "tg-emoji" {
+                a.app.chats.dropping = false;
+                a.app.chats.note = None;
+                a.app.chats.emojis = Some(chats::EmojiPanel { tab: 2, hover: 5 });
             }
             if name == "tg-drop" {
                 a.app.chats.dropping = true;

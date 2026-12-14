@@ -111,6 +111,14 @@ pub struct Picker {
 
 /// Reactions in a row of the picker.
 pub const PICKER_COLS: usize = 8;
+/// Emoji in a row of the composer's panel.
+pub const EMOJI_COLS: usize = 10;
+
+/// The composer's emoji panel: a category and the emoji under the pointer.
+pub struct EmojiPanel {
+    pub tab: usize,
+    pub hover: usize,
+}
 
 /// How long someone stays "typing" without another sign of it.
 const TYPING_FOR: Duration = Duration::from_secs(6);
@@ -299,6 +307,8 @@ pub struct Chats {
     pub reaction_list: Vec<String>,
     reactions_asked: bool,
     pub picker: Option<Picker>,
+    /// The emoji panel over the composer, while open.
+    pub emojis: Option<EmojiPanel>,
     /// When our own typing was last announced.
     last_ping: Option<Instant>,
 }
@@ -343,6 +353,7 @@ impl Chats {
             reaction_list: Vec::new(),
             reactions_asked: false,
             picker: None,
+            emojis: None,
             last_ping: None,
         }
     }
@@ -585,6 +596,11 @@ impl Chats {
                     c.unread = count;
                 }
             }
+            Event::Webp { chat, id, data } => {
+                if let Some(img) = crate::webp::decode(&data, 192) {
+                    self.pictures.insert((chat, id), img);
+                }
+            }
             Event::Picture { chat, id, picture } => {
                 self.pictures.insert((chat, id), Image { width: picture.width, height: picture.height, rgba: picture.rgba });
             }
@@ -809,7 +825,7 @@ impl Chats {
     }
 
     /// A person's name, as their messages in a chat show it.
-    fn person(&self, chat: ChatId, id: ChatId) -> Option<&str> {
+    pub fn person(&self, chat: ChatId, id: ChatId) -> Option<&str> {
         self.history.get(&chat)?.messages.iter().find(|m| m.sender_id == Some(id) && !m.sender.is_empty()).map(|m| m.sender.as_str())
     }
 
@@ -931,6 +947,22 @@ impl Chats {
         next.retain(|r| r.count > 0);
         self.set_reactions(m.chat, id, next);
         Reaction::cmd(Cmd::React { chat: m.chat, id, emoji: (!remove).then(|| emoji.to_string()) })
+    }
+
+    /// Opens or closes the emoji panel.
+    pub fn toggle_emojis(&mut self) {
+        self.emojis = match self.emojis {
+            Some(_) => None,
+            None if self.open.is_some() => Some(EmojiPanel { tab: 0, hover: 0 }),
+            None => None,
+        };
+    }
+
+    /// An emoji of the panel goes into the composer, which keeps the focus.
+    pub fn emoji_insert(&mut self, c: char) {
+        self.focus = Focus::Composer;
+        self.selected = None;
+        self.composer.insert_text(&c.to_string());
     }
 
     /// Keys while the picker is open: arrows move, Enter picks.
@@ -1169,6 +1201,14 @@ impl Chats {
         if let Some(r) = self.picker_key(sym, enter) {
             return r;
         }
+        if ctrl && base == Some(0x2e) {
+            self.toggle_emojis();
+            return Reaction::default();
+        }
+        if sym == key::ESCAPE && self.emojis.is_some() {
+            self.emojis = None;
+            return Reaction::default();
+        }
         if let Some(r) = self.menu_key(sym, enter) {
             return r;
         }
@@ -1392,7 +1432,7 @@ pub mod tests {
     use super::*;
 
     pub fn msg(chat: ChatId, id: i32, out: bool, text: &str) -> Msg {
-        Msg { chat, id, out, sender: if out { "Tu".into() } else { "Anna".into() }, sender_id: None, date: 1_764_590_400 + id as i64 * 60, edited: false, text: text.into(), spans: Vec::new(), links: Vec::new(), media: None, file: false, file_name: None, picture: None, reply_to: None, forwarded: None, audio: None, reactions: Vec::new(), service: false }
+        Msg { chat, id, out, sender: if out { "Tu".into() } else { "Anna".into() }, sender_id: None, date: 1_764_590_400 + id as i64 * 60, edited: false, text: text.into(), spans: Vec::new(), links: Vec::new(), media: None, file: false, file_name: None, picture: None, sticker: false, video: None, reply_to: None, forwarded: None, audio: None, reactions: Vec::new(), service: false }
     }
 
     pub fn chat(id: i64, name: &str, unread: i32) -> Chat {
@@ -1453,6 +1493,27 @@ pub mod tests {
         let r = c.player_event(PlayEvent::Failed("formato non supportato".into()));
         assert_eq!(r.open.as_deref(), Some("/x/5.flac"));
         assert!(c.playback.is_none());
+    }
+
+    #[test]
+    fn the_emoji_panel_opens_with_a_shortcut_and_inserts_into_the_composer() {
+        let mut c = Chats::new();
+        c.apply(Event::Chats(vec![chat(1, "Anna", 0)]));
+        // No chat open: nothing to write to.
+        c.key(0x2e, Some(0x2e), None, mods::CTRL);
+        assert!(c.emojis.is_none());
+        c.open_chat(c.list[0].id);
+        c.key(0x2e, Some(0x2e), None, mods::CTRL);
+        assert!(c.emojis.is_some());
+        type_text(&mut c, "ciao ");
+        c.emoji_insert('😀');
+        assert_eq!(c.composer.text(), "ciao 😀");
+        assert!(c.emojis.is_some());
+        c.key(key::ESCAPE, Some(key::ESCAPE), None, 0);
+        assert!(c.emojis.is_none() && c.open.is_some());
+        c.key(0x2e, Some(0x2e), None, mods::CTRL);
+        c.key(0x2e, Some(0x2e), None, mods::CTRL);
+        assert!(c.emojis.is_none());
     }
 
     #[test]

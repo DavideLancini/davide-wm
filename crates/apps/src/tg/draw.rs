@@ -5,7 +5,8 @@
 
 use ::tg::{Audio, Chat, ChatId, Kind, Msg, Status, Style};
 
-use super::chats::{Act, Chats, Focus, Menu, Picker, PlayState, Recording, PICKER_COLS};
+use super::chats::{Act, Chats, EmojiPanel, Focus, Menu, Picker, PlayState, Recording, EMOJI_COLS, PICKER_COLS};
+use super::emojis;
 use crate::canvas::{corner, Canvas, Color};
 use crate::glyphs::Glyphs;
 use crate::textedit::{cells, wrap};
@@ -42,6 +43,7 @@ const SEND: char = '\u{f1d8}';
 const CLOSE: char = '\u{f00d}';
 const CLIP: char = '\u{f0c6}';
 const PIN: char = '\u{f08d}';
+const SMILE: char = '\u{f118}';
 const MUTED: char = '\u{f1f6}';
 
 pub struct Layout {
@@ -70,6 +72,8 @@ pub struct Layout {
     pub action: Rect,
     /// The paperclip before it: send files.
     pub attach: Rect,
+    /// The smile in the composer's corner: the emoji panel.
+    pub smile: Rect,
     /// Dropping the recording, while one runs.
     pub cancel: Option<Rect>,
 }
@@ -98,6 +102,7 @@ pub fn layout(c: &Chats, (w, h): (i32, i32), (cw, ch): (i32, i32)) -> Layout {
     let attach = (rx + PAD, h - PAD - BUTTON, BUTTON, BUTTON);
     let composer = (rx + 2 * PAD + BUTTON, h - PAD - composer_h, rwid - 4 * PAD - 2 * BUTTON, composer_h);
     let action = (composer.0 + composer.2 + PAD, h - PAD - BUTTON, BUTTON, BUTTON);
+    let smile = (composer.0 + composer.2 - 34, composer.1 + composer.3 - 34, 30, 30);
     let cancel = c.recording.is_some().then_some((composer.0 + PAD, composer.1 + (composer_h - 30) / 2, 30, 30));
     let bar = (c.reply.is_some() || c.editing.is_some()).then_some((rx + PAD, composer.1 - ch - 6, rwid - 2 * PAD, ch + 4));
     let view_y = below + search.map_or(0, |f| f.3 + PAD);
@@ -117,6 +122,7 @@ pub fn layout(c: &Chats, (w, h): (i32, i32), (cw, ch): (i32, i32)) -> Layout {
         composer,
         action,
         attach,
+        smile,
         cancel,
     }
 }
@@ -279,10 +285,13 @@ impl Row {
     }
 }
 
+/// Largest a sticker is shown, in pixels.
+const STICKER: i32 = 192;
+
 /// How large a picture of `w`×`h` is shown in `room` pixels across.
-fn shown_size((w, h): (i32, i32), room: i32) -> (i32, i32) {
+fn shown_size((w, h): (i32, i32), room: i32, limit: (i32, i32)) -> (i32, i32) {
     let (w, h) = (w.max(1) as f64, h.max(1) as f64);
-    let scale = (room.min(PICTURE_W) as f64 / w).min(PICTURE_H as f64 / h).min(1.0);
+    let scale = (room.min(limit.0) as f64 / w).min(limit.1 as f64 / h).min(1.0);
     (((w * scale) as i32).max(1), ((h * scale) as i32).max(1))
 }
 
@@ -479,11 +488,26 @@ pub fn rows(c: &Chats, cols: usize, (cw, ch): (i32, i32)) -> Vec<Row> {
             (r.audio, r.span) = (true, Some(maxw.min(AUDIO_COLS)));
             body.push(r);
         }
-        if let Some(media) = m.media.as_ref().filter(|x| m.audio.is_none() && (m.picture.is_none() || x.as_str() != "foto")) {
+        if let Some(media) = m.media.as_ref().filter(|x| m.audio.is_none() && m.video.is_none() && (m.picture.is_none() || x.as_str() != "foto")) {
             body.push(Row::new(id, 0, vec![(clip(&format!("[{media}]"), maxw), Look::plain(theme::CODE))]));
         }
+        if let (Some(p), true) = (m.picture, m.sticker) {
+            // A sticker stands on its own, with no bubble and no time.
+            let size = shown_size(p, maxw as i32 * cw, (STICKER, STICKER));
+            let across = (size.0 + cw - 1) as usize / cw.max(1) as usize;
+            let left = if m.out { cols.saturating_sub(across) } else { gutter };
+            let bands = (size.1 + 4 + ch - 1) / ch.max(1);
+            for band in 0..bands {
+                let mut r = Row { picture: Some(Band { band, size }), ..Row::new(id, left, Vec::new()) };
+                if band == 0 && !m.out && group && !run {
+                    r.avatar = m.sender_id;
+                }
+                rows.push(r);
+            }
+            continue;
+        }
         if let Some(p) = m.picture {
-            let size = shown_size(p, maxw as i32 * cw);
+            let size = shown_size(p, maxw as i32 * cw, (PICTURE_W, PICTURE_H));
             for band in 0..(size.1 + 4 + ch - 1) / ch.max(1) {
                 body.push(Row { picture: Some(Band { band, size }), ..Row::new(id, 0, Vec::new()) });
             }
@@ -679,6 +703,67 @@ fn draw_action(c: &mut Canvas, g: &mut Glyphs, chats: &Chats, (x, y, d, _): Rect
     glyph(c, g, if send { SEND } else { MIC }, (x, y, d), d / 2, theme::BG);
 }
 
+/// The emoji panel's box: its tabs above its grid, over the composer's right corner.
+/// Returns the box and the side of one cell.
+pub fn emoji_rect(p: &EmojiPanel, composer: Rect) -> (Rect, i32) {
+    let side = 36;
+    let n = emojis::items(p.tab).len();
+    let rows = n.div_ceil(EMOJI_COLS) as i32;
+    let (w, h) = (EMOJI_COLS as i32 * side + 2 * PAD, (rows + 1) * side + 2 * PAD);
+    ((composer.0 + composer.2 - w, composer.1 - h - 6, w, h), side)
+}
+
+/// What a point of the emoji panel is: a category tab or an emoji.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum EmojiHit {
+    Tab(usize),
+    Item(char, usize),
+}
+
+pub fn emoji_hit(p: &EmojiPanel, composer: Rect, px: f64, py: f64) -> Option<EmojiHit> {
+    let ((x, y, w, h), side) = emoji_rect(p, composer);
+    if !contains((x, y, w, h), px, py) {
+        return None;
+    }
+    let (cx, cy) = (px as i32 - x - PAD, py as i32 - y - PAD);
+    if cx < 0 || cy < 0 {
+        return None;
+    }
+    if cy < side {
+        return Some(cx / side).filter(|k| (*k as usize) < emojis::TAB_COUNT).map(|k| EmojiHit::Tab(k as usize));
+    }
+    let (col, row) = ((cx / side) as usize, ((cy - side) / side) as usize);
+    let at = row * EMOJI_COLS + col;
+    emojis::items(p.tab).get(at).filter(|_| col < EMOJI_COLS).map(|c| EmojiHit::Item(*c, at))
+}
+
+fn draw_emojis(c: &mut Canvas, g: &mut Glyphs, p: &EmojiPanel, composer: Rect) {
+    let ((x, y, w, h), side) = emoji_rect(p, composer);
+    c.fill_round(x - 1, y - 1, w + 2, h + 2, RADIUS, corner::ALL, theme::LINE);
+    c.fill_round(x, y, w, h, RADIUS, corner::ALL, theme::PANEL);
+    for tab in 0..emojis::TAB_COUNT {
+        let tx = x + PAD + tab as i32 * side;
+        if tab == p.tab {
+            c.fill_round(tx, y + PAD, side, side, RADIUS - 2, corner::ALL, theme::SELECTED);
+        }
+        let first = emojis::icon(tab);
+        match g.emoji_at(first, side - 12, side - 12) {
+            Some(img) => c.image(tx + (side - img.width as i32) / 2, y + PAD + (side - img.height as i32) / 2, img.width as i32, img.height as i32, &img),
+            None => g.draw_text(c, (tx + 4, y + PAD + (side - g.cell.1) / 2), &first.to_string(), 2, theme::FG, false),
+        }
+    }
+    c.fill(x + PAD, y + PAD + side, w - 2 * PAD, 1, theme::LINE);
+    for (k, ch) in emojis::items(p.tab).into_iter().enumerate() {
+        let (ix, iy) = (x + PAD + (k % EMOJI_COLS) as i32 * side, y + PAD + side + (k / EMOJI_COLS) as i32 * side);
+        if k == p.hover {
+            c.fill_round(ix, iy, side, side, RADIUS - 2, corner::ALL, theme::SELECTED);
+        }
+        if let Some(img) = g.emoji_at(ch, side - 8, side - 8) {
+            c.image(ix + (side - img.width as i32) / 2, iy + (side - img.height as i32) / 2, img.width as i32, img.height as i32, &img);
+        }
+    }
+}
+
 /// The reactions of a row, as rounded chips: the emoji, how many.
 fn draw_chips(c: &mut Canvas, g: &mut Glyphs, chips: &[Chip], (x, y): (i32, i32), out: bool) {
     let (cw, ch) = g.cell;
@@ -731,6 +816,14 @@ fn draw_picker(c: &mut Canvas, g: &mut Glyphs, chats: &Chats, p: &Picker, size: 
             None => g.draw_text(c, (ix + 4, iy + (side - g.cell.1) / 2), emoji, 2, theme::FG, false),
         }
     }
+}
+
+/// What goes over a picture, after the rows are drawn.
+enum Badge {
+    /// A video's play button at (x, y).
+    Play(i32, i32),
+    /// A video's length, or "GIF", in a pill at (x, y).
+    Label(i32, i32, String),
 }
 
 /// A chat's (or a sender's) picture in a circle at (x, y), else its
@@ -888,6 +981,7 @@ pub fn draw(c: &mut Canvas, g: &mut Glyphs, chats: &Chats, size: (i32, i32), acc
     let view_rows = (vh / ch).max(0) as usize;
     let first = first_row(all.len(), view_rows, chats.scroll);
     let loading = chats.open.and_then(|o| chats.history.get(&o)).is_some_and(|h| h.loading);
+    let mut badges: Vec<Badge> = Vec::new();
     for (k, row) in all.iter().enumerate().skip(first).take(view_rows) {
         let y = vy + vh - (all.len().min(first + view_rows) - k) as i32 * ch;
         if let Some(b) = &row.bubble {
@@ -915,7 +1009,7 @@ pub fn draw(c: &mut Canvas, g: &mut Glyphs, chats: &Chats, size: (i32, i32), acc
             g.draw_text(c, (vx + (b.left + b.width - 1 - cells(stamp)) as i32 * cw, y), stamp, usize::MAX, faint, false);
         }
         if let Some(id) = row.avatar {
-            let name = chats.chat(id).map_or_else(|| row.pieces.first().map_or("", |p| p.0.as_str()), |c| c.name.as_str());
+            let name = chats.chat(id).map(|c| c.name.as_str()).or_else(|| chats.open.and_then(|o| chats.person(o, id))).unwrap_or_else(|| row.pieces.first().map_or("", |p| p.0.as_str()));
             avatar(c, g, chats, id, name, (vx, y + 2, AVATAR_MSG));
         }
         if !row.chips.is_empty() {
@@ -928,6 +1022,7 @@ pub fn draw(c: &mut Canvas, g: &mut Glyphs, chats: &Chats, size: (i32, i32), acc
         }
         if let (Some(b), Some(id)) = (row.picture, row.msg) {
             let top = y - b.band * ch + 2;
+            let video = chats.message(id).and_then(|m| m.video);
             let band = (x, y.max(vy), b.size.0, (y + ch).min(vy + vh) - y.max(vy));
             match chats.open.and_then(|o| chats.pictures.get(&(o, id))) {
                 Some(img) => c.image_in(x, top, b.size.0, b.size.1, img, band),
@@ -939,6 +1034,31 @@ pub fn draw(c: &mut Canvas, g: &mut Glyphs, chats: &Chats, size: (i32, i32), acc
                         g.draw_text(c, (x + PAD, y + 2), "…", usize::MAX, theme::DIM, false);
                     }
                 }
+            }
+            if let Some((secs, gif)) = video {
+                // Over the picture, once all its rows are drawn: a play button in
+                // the middle (when the whole button is in view) and the length, or
+                // "GIF", in the top corner.
+                let mid = top + b.size.1 / 2;
+                if mid >= y && mid < y + ch && mid - 24 >= vy && mid + 24 <= vy + vh {
+                    badges.push(Badge::Play(x + b.size.0 / 2 - 24, mid - 24));
+                }
+                if b.band == 0 {
+                    badges.push(Badge::Label(x + 6, y + 6, if gif { "GIF".to_string() } else { clock(secs as f64) }));
+                }
+            }
+        }
+    }
+    for badge in badges {
+        match badge {
+            Badge::Play(bx, by) => {
+                c.disc(bx, by, 48, None, theme::BG);
+                glyph(c, g, PLAY, (bx + 2, by, 48), 24, theme::FG);
+            }
+            Badge::Label(bx, by, label) => {
+                let w = (cells(&label) as i32 + 1) * cw;
+                c.fill_round(bx, by, w, ch - 4, (ch - 4) / 2, corner::ALL, theme::PILL);
+                g.draw_text(c, (bx + cw / 2, by - 1), &label, usize::MAX, theme::FG, false);
             }
         }
     }
@@ -973,6 +1093,10 @@ pub fn draw(c: &mut Canvas, g: &mut Glyphs, chats: &Chats, size: (i32, i32), acc
         None => chats.composer.draw_round(c, g, l.composer, composer_focus, placeholder),
     }
     draw_action(c, g, chats, l.action);
+    if chats.recording.is_none() {
+        let s = l.smile;
+        glyph(c, g, SMILE, (s.0, s.1, s.2), s.2 * 3 / 5, if chats.emojis.is_some() { theme::ACCENT } else { theme::DIM });
+    }
     let (ax, ay, ad, _) = l.attach;
     c.disc(ax, ay, ad, None, theme::FIELD);
     glyph(c, g, CLIP, (ax, ay, ad), ad / 2, theme::DIM);
@@ -991,6 +1115,9 @@ pub fn draw(c: &mut Canvas, g: &mut Glyphs, chats: &Chats, size: (i32, i32), acc
     }
     if let Some(p) = &chats.picker {
         draw_picker(c, g, chats, p, size);
+    }
+    if let Some(p) = &chats.emojis {
+        draw_emojis(c, g, p, l.composer);
     }
 }
 
@@ -1019,6 +1146,26 @@ mod tests {
         assert_eq!((b.kind, b.left + b.width), (BubbleKind::Out, 24));
         assert!(out[0].bubble.unwrap().top && out.last().unwrap().bubble.unwrap().bottom);
         assert!(out.last().unwrap().stamp.is_some() || out.iter().any(|r| r.stamp.is_some()));
+    }
+
+    #[test]
+    fn a_sticker_has_no_bubble_and_sits_on_its_side() {
+        let mut c = Chats::new();
+        c.apply(::tg::Event::Chats(vec![chat(1, "Anna", 0)]));
+        let a = c.list[0].id;
+        c.open_chat(a);
+        let (mut theirs, mut mine) = (msg(a, 1, false, ""), msg(a, 2, true, ""));
+        for m in [&mut theirs, &mut mine] {
+            (m.picture, m.sticker, m.media) = (Some((512, 512)), true, Some("sticker".into()));
+        }
+        c.apply(::tg::Event::History { chat: a, messages: vec![theirs, mine], older: false });
+        let rows = rows(&c, 60, (8, 16));
+        let of = |id: i32| -> Vec<&Row> { rows.iter().filter(|r| r.msg == Some(id) && r.picture.is_some()).collect() };
+        assert!(of(1).iter().all(|r| r.bubble.is_none() && r.indent == 0));
+        // 192 pixels across at 8 pixels a cell: 24 cells, ending at the right edge.
+        assert!(of(2).iter().all(|r| r.bubble.is_none() && r.indent == 60 - 24));
+        assert_eq!(of(2).len(), (192usize + 4).div_ceil(16));
+        assert!(rows.iter().all(|r| r.stamp.is_none() || r.msg.is_none()));
     }
 
     #[test]

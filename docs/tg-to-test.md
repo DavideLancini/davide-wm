@@ -65,3 +65,12 @@ Tick a line when it works, note what does not.
 - [ ] "Fissa il messaggio" pins it (the phone shows it pinned; others are not notified); "Non fissare più" unpins.
 - [ ] A chat with a pinned message shows a bar under the header with its text; clicking it selects that message when it is loaded, else says to scroll.
 - [ ] Pinning or unpinning on the phone changes the bar without restarting.
+
+## Emoji panel, stickers, video (2026-12-14)
+
+- [ ] The smile in the composer's corner (or Ctrl+.) opens the emoji panel: seven tabs, a grid; a click inserts the emoji where the caret is and the panel stays open; Esc or a click elsewhere closes it.
+- [ ] A static sticker (a WebP) shows without a bubble, on its side; check one from the phone, and a sticker you sent from the phone.
+- [ ] An animated sticker (and a video sticker) shows a text label instead.
+- [ ] A video shows its first picture with a play button and its length; a GIF says "GIF"; a click downloads it and opens your video player.
+- [ ] The first sticker takes a moment (loading FFmpeg's library once); none crashes tg.
+- Not there yet: choosing and sending stickers and GIFs.

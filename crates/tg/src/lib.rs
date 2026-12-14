@@ -131,6 +131,8 @@ pub enum Event {
     /// Messages matching a search, newest first.
     Found { chat: ChatId, query: String, messages: Vec<Msg> },
     Picture { chat: ChatId, id: i32, picture: Picture },
+    /// A static sticker's WebP file, for the window to decode.
+    Webp { chat: ChatId, id: i32, data: Vec<u8> },
     /// What the back end is doing for the user, or nothing (empty).
     Note(String),
     /// Someone is typing, recording or sending in a chat (`who` is a person; in a private chat, the chat).
@@ -693,10 +695,23 @@ impl Link {
     /// Failures stay quiet: the message keeps its label.
     async fn picture(&self, chat: ChatId, id: i32) {
         let path = cache().join("pictures").join(format!("{}_{id}.jpg", chat.bot_api_dialog_id_unchecked()));
+        // A static sticker is a whole WebP file, which the window decodes.
+        let webp = path.with_extension("webp");
+        if let Ok(data) = std::fs::read(&webp) {
+            return self.out.send(Event::Webp { chat, id, data });
+        }
         let data = match std::fs::read(&path) {
             Ok(d) => d,
             Err(_) => {
                 let Ok(media) = self.media(chat, id).await else { return };
+                if let grammers_client::media::Media::Sticker(s) = &media {
+                    if s.document.mime_type() != Some("image/webp") {
+                        return;
+                    }
+                    let Ok(data) = self.fetch(&s.document).await else { return };
+                    let _ = save(&webp, &data);
+                    return self.out.send(Event::Webp { chat, id, data });
+                }
                 let Some(size) = chat::thumb(&media, chat::PICTURE) else { return };
                 let Ok(data) = self.fetch(&size).await else { return };
                 let _ = save(&path, &data);
