@@ -232,7 +232,7 @@ pub fn stars(s: &tl::enums::payments::StarsStatus) -> (i64, Vec<StarTx>) {
         .history
         .iter()
         .flatten()
-        .map(|t| {
+        .filter_map(|t| {
             let tl::enums::StarsTransaction::Transaction(t) = t;
             let tl::enums::StarsAmount::Amount(a) = &t.amount else { return None };
             let who = match &t.peer {
@@ -248,7 +248,6 @@ pub fn stars(s: &tl::enums::payments::StarsStatus) -> (i64, Vec<StarTx>) {
             let what = [t.title.clone().unwrap_or_default(), kind.to_string(), who].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" · ");
             Some(StarTx { date: t.date as i64, amount: a.amount, what, refund: t.refund, pending: t.pending })
         })
-        .flatten()
         .collect();
     (balance.amount, history)
 }
