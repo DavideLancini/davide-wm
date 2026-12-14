@@ -24,6 +24,9 @@ pub const BUBBLE_SELECTED: Color = rgb(0x3b6ea5);
 pub const FIELD: Color = rgb(0x171c22);
 /// The day separators and service messages.
 pub const PILL: Color = rgb(0x1a1f26);
+/// A reaction under a message, on an incoming and on an outgoing bubble.
+pub const CHIP_IN: Color = rgb(0x2f3d4f);
+pub const CHIP_OUT: Color = rgb(0x3f6d9a);
 /// What a name or a picture without one takes, by who it is.
 pub const PEOPLE: [Color; 7] = [rgb(0xff7b72), rgb(0xe9a15b), rgb(0xc79bff), rgb(0x6fcf86), rgb(0x56c2d6), rgb(0x6cb6ff), rgb(0xf08fc0)];
 

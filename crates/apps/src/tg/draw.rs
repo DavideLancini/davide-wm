@@ -5,7 +5,7 @@
 
 use ::tg::{Audio, Chat, ChatId, Kind, Msg, Status, Style};
 
-use super::chats::{Act, Chats, Focus, Menu, PlayState, Recording};
+use super::chats::{Act, Chats, Focus, Menu, Picker, PlayState, Recording, PICKER_COLS};
 use crate::canvas::{corner, Canvas, Color};
 use crate::glyphs::Glyphs;
 use crate::textedit::{cells, wrap};
@@ -58,6 +58,8 @@ pub struct Layout {
     pub entry_h: i32,
     /// The open chat's picture, name and the line under it.
     pub header: Rect,
+    /// The pinned message's bar under the header.
+    pub pinned: Option<Rect>,
     /// The search field, while typing a search.
     pub search: Option<Rect>,
     pub view: Rect,
@@ -89,14 +91,16 @@ pub fn layout(c: &Chats, (w, h): (i32, i32), (cw, ch): (i32, i32)) -> Layout {
     let list_y = title.3 + filter.map_or(0, |f| f.3 + PAD);
     let (rx, rwid) = (list_x + lw + 1, w - list_x - lw - 1);
     let header = (rx, 0, rwid, 2 * ch + 2 * PAD);
-    let search = (c.focus == Focus::Search).then_some((rx + PAD, header.3, rwid - 2 * PAD, field_h));
+    let pinned = c.open.filter(|_| c.found.is_none()).and_then(|o| c.pinned.get(&o)?.as_ref()).map(|_| (rx, header.3, rwid, ch + 10));
+    let below = header.3 + pinned.map_or(0, |p| p.3);
+    let search = (c.focus == Focus::Search).then_some((rx + PAD, below, rwid - 2 * PAD, field_h));
     let composer_h = COMPOSER_ROWS * ch + 4;
     let attach = (rx + PAD, h - PAD - BUTTON, BUTTON, BUTTON);
     let composer = (rx + 2 * PAD + BUTTON, h - PAD - composer_h, rwid - 4 * PAD - 2 * BUTTON, composer_h);
     let action = (composer.0 + composer.2 + PAD, h - PAD - BUTTON, BUTTON, BUTTON);
     let cancel = c.recording.is_some().then_some((composer.0 + PAD, composer.1 + (composer_h - 30) / 2, 30, 30));
     let bar = (c.reply.is_some() || c.editing.is_some()).then_some((rx + PAD, composer.1 - ch - 6, rwid - 2 * PAD, ch + 4));
-    let view_y = header.3 + search.map_or(0, |f| f.3 + PAD);
+    let view_y = below + search.map_or(0, |f| f.3 + PAD);
     let view_bottom = bar.map_or(composer.1, |b| b.1) - 4;
     Layout {
         rail: (0, 0, rw, h),
@@ -106,6 +110,7 @@ pub fn layout(c: &Chats, (w, h): (i32, i32), (cw, ch): (i32, i32)) -> Layout {
         list: (list_x, list_y, lw, h - list_y),
         entry_h: 2 * ch + 12,
         header,
+        pinned,
         search,
         view: (rx + PAD, view_y, rwid - 2 * PAD, view_bottom - view_y),
         bar,
@@ -208,6 +213,16 @@ pub struct Bubble {
     pub bottom: bool,
 }
 
+/// A reaction chip under a message, in cells from the bubble's text.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Chip {
+    pub emoji: String,
+    pub count: i32,
+    pub mine: bool,
+    pub left: usize,
+    pub width: usize,
+}
+
 /// A row of the message view: the message it belongs to, its pieces.
 pub struct Row {
     pub msg: Option<i32>,
@@ -224,13 +239,15 @@ pub struct Row {
     pub avatar: Option<ChatId>,
     /// The row is an audio message's player.
     pub audio: bool,
+    /// The row holds reactions.
+    pub chips: Vec<Chip>,
     /// Cells the content takes, when it is not its text's.
     pub span: Option<usize>,
 }
 
 impl Row {
     fn new(msg: Option<i32>, indent: usize, pieces: Vec<(String, Look)>) -> Row {
-        Row { msg, indent, pieces, picture: None, bubble: None, stamp: None, quote: false, avatar: None, audio: false, span: None }
+        Row { msg, indent, pieces, picture: None, bubble: None, stamp: None, quote: false, avatar: None, audio: false, chips: Vec::new(), span: None }
     }
 
     /// The link of the piece at column `col` (from the row's indent).
@@ -243,6 +260,11 @@ impl Row {
             }
         }
         None
+    }
+
+    /// The reaction at `col` cells from the row's indent.
+    pub fn chip_at(&self, col: usize) -> Option<&Chip> {
+        self.chips.iter().find(|c| (c.left..c.left + c.width).contains(&col))
     }
 
     /// Cells the content takes from the row's indent.
@@ -471,6 +493,26 @@ pub fn rows(c: &Chats, cols: usize, (cw, ch): (i32, i32)) -> Vec<Row> {
                 body.push(Row::new(id, 0, styled(m, l.start, l.end)));
             }
         }
+        // Reactions, as chips that wrap.
+        let mut line: Vec<Chip> = Vec::new();
+        let mut end = 0;
+        let flush = |line: &mut Vec<Chip>, body: &mut Vec<Row>, end: usize| {
+            if !line.is_empty() {
+                let mut r = Row::new(id, 0, Vec::new());
+                (r.chips, r.span) = (std::mem::take(line), Some(end));
+                body.push(r);
+            }
+        };
+        for r in &m.reactions {
+            let width = 5 + cells(&r.count.to_string());
+            if end > 0 && end + width > maxw {
+                flush(&mut line, &mut body, end - 1);
+                end = 0;
+            }
+            line.push(Chip { emoji: r.emoji.clone(), count: r.count, mine: r.mine, left: end, width });
+            end += width + 1;
+        }
+        flush(&mut line, &mut body, end.saturating_sub(1));
         // The time goes on the last row when there is room, else under it.
         // Our messages carry a check, two once the other side has read them.
         let checks = match (m.out, c.open.and_then(|o| c.chat(o))) {
@@ -637,6 +679,60 @@ fn draw_action(c: &mut Canvas, g: &mut Glyphs, chats: &Chats, (x, y, d, _): Rect
     glyph(c, g, if send { SEND } else { MIC }, (x, y, d), d / 2, theme::BG);
 }
 
+/// The reactions of a row, as rounded chips: the emoji, how many.
+fn draw_chips(c: &mut Canvas, g: &mut Glyphs, chips: &[Chip], (x, y): (i32, i32), out: bool) {
+    let (cw, ch) = g.cell;
+    for chip in chips {
+        let (cx, w) = (x + chip.left as i32 * cw, chip.width as i32 * cw);
+        let fill = if chip.mine { theme::ACCENT } else if out { theme::CHIP_OUT } else { theme::CHIP_IN };
+        c.fill_round(cx, y + 1, w, ch - 2, (ch - 2) / 2, corner::ALL, fill);
+        let first = chip.emoji.chars().next().unwrap_or(' ');
+        match g.emoji_image(first) {
+            Some(img) => c.image(cx + cw / 2 + (2 * cw - img.width as i32) / 2, y + 1 + (ch - 2 - img.height as i32) / 2, img.width as i32, img.height as i32, &img),
+            None => g.draw_text(c, (cx + cw, y), &chip.emoji, 2, theme::FG, false),
+        }
+        g.draw_text(c, (cx + 4 * cw, y), &chip.count.to_string(), usize::MAX, if chip.mine { theme::BG } else { theme::FG }, true);
+    }
+}
+
+/// The reactions picker's box and the size of one cell.
+fn picker_rect(p: &Picker, n: usize, (w, h): (i32, i32), (_, ch): (i32, i32)) -> (Rect, i32) {
+    let cell = ch + 12;
+    let (cols, rows) = (PICKER_COLS.min(n) as i32, n.div_ceil(PICKER_COLS) as i32);
+    let (mw, mh) = (cols * cell + 2 * PAD, rows * cell + 2 * PAD);
+    let x = p.at.0.min(w - mw).max(0);
+    let y = if p.at.1 + mh > h { (p.at.1 - mh).max(0) } else { p.at.1 };
+    ((x, y, mw, mh), cell)
+}
+
+/// The picker's item at (px, py).
+pub fn picker_item(p: &Picker, n: usize, size: (i32, i32), cell: (i32, i32), px: f64, py: f64) -> Option<usize> {
+    let ((x, y, w, h), side) = picker_rect(p, n, size, cell);
+    if !contains((x + PAD, y + PAD, w - 2 * PAD, h - 2 * PAD), px, py) {
+        return None;
+    }
+    let (col, row) = (((px as i32 - x - PAD) / side) as usize, ((py as i32 - y - PAD) / side) as usize);
+    Some(row * PICKER_COLS + col).filter(|i| *i < n && col < PICKER_COLS)
+}
+
+fn draw_picker(c: &mut Canvas, g: &mut Glyphs, chats: &Chats, p: &Picker, size: (i32, i32)) {
+    let items = chats.picker_items();
+    let ((x, y, w, h), side) = picker_rect(p, items.len(), size, g.cell);
+    c.fill_round(x - 1, y - 1, w + 2, h + 2, RADIUS, corner::ALL, theme::LINE);
+    c.fill_round(x, y, w, h, RADIUS, corner::ALL, theme::PANEL);
+    for (k, emoji) in items.iter().enumerate() {
+        let (ix, iy) = (x + PAD + (k % PICKER_COLS) as i32 * side, y + PAD + (k / PICKER_COLS) as i32 * side);
+        if k == p.hover {
+            c.fill_round(ix, iy, side, side, RADIUS - 2, corner::ALL, theme::SELECTED);
+        }
+        let first = emoji.chars().next().unwrap_or(' ');
+        match g.emoji_at(first, side - 8, side - 8) {
+            Some(img) => c.image(ix + (side - img.width as i32) / 2, iy + (side - img.height as i32) / 2, img.width as i32, img.height as i32, &img),
+            None => g.draw_text(c, (ix + 4, iy + (side - g.cell.1) / 2), emoji, 2, theme::FG, false),
+        }
+    }
+}
+
 /// A chat's (or a sender's) picture in a circle at (x, y), else its
 /// initial on a colour of its own.
 fn avatar(c: &mut Canvas, g: &mut Glyphs, chats: &Chats, id: ChatId, name: &str, (x, y, d): (i32, i32, i32)) {
@@ -774,6 +870,14 @@ pub fn draw(c: &mut Canvas, g: &mut Glyphs, chats: &Chats, size: (i32, i32), acc
     };
     g.draw_text(c, (tx, PAD + ch + 4), &line, hroom, color, false);
     c.fill(hx, hh - 1, hw, 1, theme::LINE);
+    if let (Some(r), Some(pin)) = (l.pinned, chats.open.and_then(|o| chats.pinned.get(&o)?.as_ref())) {
+        c.fill(r.0, r.1, r.2, r.3, theme::PANEL);
+        c.fill(r.0, r.1 + r.3 - 1, r.2, 1, theme::LINE);
+        c.fill(r.0 + PAD, r.1 + 5, 3, r.3 - 10, theme::ACCENT);
+        glyph(c, g, PIN, (r.0 + PAD + 10, r.1 + 5, ch), ch * 2 / 3, theme::ACCENT);
+        let room = ((r.2 - 2 * PAD - 30 - ch) / cw).max(1) as usize;
+        g.draw_text(c, (r.0 + PAD + 14 + ch, r.1 + 5), &clip(&pin.preview(), room), usize::MAX, theme::FG, false);
+    }
     if let Some(f) = l.search {
         chats.filter.draw_round(c, g, f, focused, "cerca nella chat…");
     }
@@ -813,6 +917,9 @@ pub fn draw(c: &mut Canvas, g: &mut Glyphs, chats: &Chats, size: (i32, i32), acc
         if let Some(id) = row.avatar {
             let name = chats.chat(id).map_or_else(|| row.pieces.first().map_or("", |p| p.0.as_str()), |c| c.name.as_str());
             avatar(c, g, chats, id, name, (vx, y + 2, AVATAR_MSG));
+        }
+        if !row.chips.is_empty() {
+            draw_chips(c, g, &row.chips, (x, y), row.bubble.is_some_and(|b| b.kind == BubbleKind::Out));
         }
         if row.audio {
             if let Some((m, a)) = row.msg.and_then(|id| chats.message(id)).and_then(|m| Some((m, m.audio.as_ref()?))) {
@@ -882,6 +989,9 @@ pub fn draw(c: &mut Canvas, g: &mut Glyphs, chats: &Chats, size: (i32, i32), acc
     if let Some(m) = &chats.menu {
         draw_menu(c, g, chats, m, size);
     }
+    if let Some(p) = &chats.picker {
+        draw_picker(c, g, chats, p, size);
+    }
 }
 
 #[cfg(test)]
@@ -909,6 +1019,26 @@ mod tests {
         assert_eq!((b.kind, b.left + b.width), (BubbleKind::Out, 24));
         assert!(out[0].bubble.unwrap().top && out.last().unwrap().bubble.unwrap().bottom);
         assert!(out.last().unwrap().stamp.is_some() || out.iter().any(|r| r.stamp.is_some()));
+    }
+
+    #[test]
+    fn reactions_are_chips_that_wrap_and_can_be_hit() {
+        let mut c = Chats::new();
+        c.apply(::tg::Event::Chats(vec![chat(1, "Anna", 0)]));
+        let a = c.list[0].id;
+        c.open_chat(a);
+        let mut m = msg(a, 1, false, "ciao");
+        m.reactions = (0..6).map(|i| ::tg::Reaction { emoji: ["👍", "🔥", "😁"][i % 3].into(), count: 10 + i as i32, mine: i == 1 }).collect();
+        c.apply(::tg::Event::History { chat: a, messages: vec![m], older: false });
+        let rows = rows(&c, 24, (8, 16));
+        let lines: Vec<&Row> = rows.iter().filter(|r| !r.chips.is_empty()).collect();
+        // Seven cells a chip, one between: three do not fit 21 cells with their gaps, two do.
+        assert!(lines.len() >= 2 && lines.iter().all(|r| r.chips.last().unwrap().left + r.chips.last().unwrap().width <= 21), "{}", lines.len());
+        assert_eq!(lines.iter().map(|r| r.chips.len()).sum::<usize>(), 6);
+        let first = lines[0];
+        assert_eq!(first.chip_at(0).map(|c| c.emoji.as_str()), Some("👍"));
+        assert_eq!(first.chip_at(8).map(|c| (c.emoji.as_str(), c.mine)), Some(("🔥", true)));
+        assert!(first.chip_at(first.chips[0].width).is_none());
     }
 
     #[test]

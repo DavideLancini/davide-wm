@@ -194,6 +194,31 @@ pub struct Span {
     pub style: Style,
 }
 
+/// One reaction under a message: an emoji, how many chose it, whether we did.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Reaction {
+    pub emoji: String,
+    pub count: i32,
+    pub mine: bool,
+}
+
+/// The reactions of a message, in the order Telegram counts them. Custom
+/// and paid ones show as a star: they have no emoji of their own.
+pub fn reactions_of(r: &tl::enums::MessageReactions) -> Vec<Reaction> {
+    let tl::enums::MessageReactions::Reactions(r) = r;
+    r.results
+        .iter()
+        .map(|rc| {
+            let tl::enums::ReactionCount::Count(rc) = rc;
+            let emoji = match &rc.reaction {
+                tl::enums::Reaction::Emoji(e) => e.emoticon.clone(),
+                _ => "⭐".to_string(),
+            };
+            Reaction { emoji, count: rc.count, mine: rc.chosen_order.is_some() }
+        })
+        .collect()
+}
+
 /// What an audio message or file carries.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Audio {
@@ -233,6 +258,7 @@ pub struct Msg {
     /// Whose message this one forwards.
     pub forwarded: Option<String>,
     pub audio: Option<Audio>,
+    pub reactions: Vec<Reaction>,
     /// A service message (joined, pinned, …): `text` describes it.
     pub service: bool,
 }
@@ -465,6 +491,10 @@ pub fn msg(m: &Message) -> Msg {
         sender: if m.outgoing() { "Tu".into() } else { m.sender().map(peer_name).unwrap_or_default() },
         sender_id: m.sender_id(),
         audio: content.as_ref().and_then(audio),
+        reactions: match &m.raw {
+            tl::enums::Message::Message(r) => r.reactions.as_ref().map(reactions_of).unwrap_or_default(),
+            _ => Vec::new(),
+        },
         date: m.date().as_second(),
         edited: m.edit_date().is_some() && !m.edit_hide(),
         text,

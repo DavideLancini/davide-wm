@@ -426,6 +426,7 @@ impl Client<Tg> {
         let visible = &rows[first..(first + view).min(n)];
         let shown: Vec<i32> = visible.iter().filter(|r| r.picture.is_some()).filter_map(|r| r.msg).collect();
         let mut cmds = c.want_pictures(shown);
+        cmds.extend(c.want_extras());
         let listed = c.visible();
         let top = c.list_top.min(listed.len().saturating_sub(1));
         let entries = (l.list.3 / l.entry_h).max(1) as usize + 1;
@@ -835,6 +836,7 @@ impl Client<Tg> {
         if button == 0x111 && pressed && ready {
             let (x, y) = self.mouse.pos;
             self.app.chats.menu = None;
+            self.app.chats.picker = None;
             let l = self.tg_layout(i);
             if let Some((id, _)) = self.tg_message_at(i, x, y) {
                 self.app.chats.open_menu(id, (x as i32, y as i32));
@@ -855,6 +857,24 @@ impl Client<Tg> {
             return self.app.editor().release();
         }
         let (x, y) = self.mouse.pos;
+        if ready && self.app.chats.picker.is_some() {
+            let (cell, size) = (self.cell(), self.app.windows[i].size);
+            let c = &mut self.app.chats;
+            let items = c.picker_items();
+            let p = c.picker.as_ref().unwrap();
+            let r = match draw::picker_item(p, items.len(), size, cell, x, y) {
+                Some(k) => {
+                    let id = p.msg;
+                    c.react(id, &items[k])
+                }
+                None => {
+                    c.picker = None;
+                    Reaction::default()
+                }
+            };
+            self.tg_react(i, r);
+            return self.tg_damage(s, i);
+        }
         if ready && self.app.chats.menu.is_some() {
             let (cell, size) = (self.cell(), self.app.windows[i].size);
             let c = &mut self.app.chats;
@@ -952,10 +972,22 @@ impl Client<Tg> {
             self.tg_react(i, r);
             return true;
         }
+        if l.pinned.is_some_and(|r| draw::contains(r, x, y)) {
+            let c = &mut self.app.chats;
+            if let Some(id) = c.open.and_then(|o| c.pinned.get(&o)?.as_ref().map(|m| m.id)) {
+                c.jump_to(id);
+            }
+            return true;
+        }
         if draw::contains(l.view, x, y) {
             if let Some((id, row)) = self.tg_message_at(i, x, y) {
                 let col = ((x - l.view.0 as f64) / cw as f64).max(0.0) as usize;
                 let rel = (x - (l.view.0 + row.indent as i32 * cw) as f64) as i32;
+                if let Some(chip) = col.checked_sub(row.indent).and_then(|col| row.chip_at(col)) {
+                    let r = self.app.chats.react(id, &chip.emoji);
+                    self.tg_react(i, r);
+                    return true;
+                }
                 let cell = self.cell();
                 let c = &mut self.app.chats;
                 if row.audio {
@@ -989,6 +1021,16 @@ impl Client<Tg> {
 
     pub(crate) fn tg_motion(&mut self, s: &mut State, i: usize) {
         let (x, y) = self.mouse.pos;
+        if let Some(p) = &self.app.chats.picker {
+            let n = self.app.chats.picker_items().len();
+            if let Some(k) = draw::picker_item(p, n, self.app.windows[i].size, self.cell(), x, y) {
+                if k != p.hover {
+                    self.app.chats.picker.as_mut().unwrap().hover = k;
+                    self.tg_damage(s, i);
+                }
+            }
+            return;
+        }
         if let Some(m) = &self.app.chats.menu {
             let hover = draw::menu_item(m, self.app.windows[i].size, self.cell(), x, y);
             if hover != m.hover {
@@ -1145,12 +1187,14 @@ impl Tg {
             m.date = 1_764_590_400 + t;
             m
         };
+        let mut lunch = said(5, Some(2), "Va bene, porto il vino", 90_000);
+        lunch.reactions = [("👍", 3, false), ("🔥", 1, true), ("😁", 12, false)].map(|(e, count, mine)| ::tg::Reaction { emoji: e.into(), count, mine }).to_vec();
         let mut messages = vec![
             said(1, Some(0), "Ciao a tutti, domenica pranzo da me?", 0),
             said(2, Some(0), "Porto io il dolce", 30),
-            said(3, Some(1), "Io ci sono! A che ora?", 120),
+            said(3, Some(1), "Io ci sono! A che ora? 😀🎉", 120),
             said(4, None, "Alle 13 va bene per tutti? Così abbiamo il tempo di fare con calma, senza correre.", 400),
-            said(5, Some(2), "Va bene, porto il vino", 90_000),
+            lunch,
         ];
         let mut svc = said(6, None, "ha fissato un messaggio", 90_100);
         (svc.service, svc.sender) = (true, "Giulia".into());
@@ -1167,6 +1211,7 @@ impl Tg {
         messages.extend([voice, mine, song]);
         self.chats.apply(Event::History { chat: g, messages, older: false });
         let face = |hue: u8| ::tg::Picture { width: 80, height: 80, rgba: (0..80 * 80).flat_map(|p| [hue, (p % 80 * 3) as u8, (p / 80 * 3) as u8, 255]).collect() };
+        self.chats.apply(Event::Pinned { chat: g, msg: Some(said(1, Some(0), "Ciao a tutti, domenica pranzo da me?", 0)) });
         self.chats.toggle_audio(7);
         self.chats.player_event(crate::audio::PlayEvent::Started { total: 23.0 });
         self.chats.player_event(crate::audio::PlayEvent::Position(9.0));
@@ -1218,6 +1263,7 @@ mod tests {
             ("tg-group", Step::Ready("Davide Lancini".into()), None, ""),
             ("tg-rec", Step::Ready("Davide Lancini".into()), None, ""),
             ("tg-drop", Step::Ready("Davide Lancini".into()), None, ""),
+            ("tg-react", Step::Ready("Davide Lancini".into()), None, ""),
         ];
         for (name, step, error, text) in shots {
             a.app.test_step(step, error);
@@ -1227,12 +1273,18 @@ mod tests {
             if name == "tg-none" {
                 a.app.test_close();
             }
-            if name == "tg-group" || name == "tg-rec" || name == "tg-drop" {
+            if name == "tg-group" || name == "tg-rec" || name == "tg-drop" || name == "tg-react" {
                 a.app.test_close();
                 a.app.test_group();
             }
             if name == "tg-rec" {
                 a.app.test_recording();
+            }
+            if name == "tg-react" {
+                a.app.chats.picker = Some(chats::Picker { msg: 5, at: (640, 330), hover: 1 });
+                a.app.chats.dropping = false;
+                a.app.chats.note = None;
+                a.app.chats.scroll = 4;
             }
             if name == "tg-drop" {
                 a.app.chats.dropping = true;

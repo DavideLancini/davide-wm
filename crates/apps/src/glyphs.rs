@@ -72,6 +72,8 @@ pub struct Glyphs {
     cache: HashMap<(char, bool, bool), Option<Rc<Mask>>>,
     /// Glyphs drawn as icons of a given size, centred in their box.
     icons: HashMap<(char, i32), Option<Rc<Mask>>>,
+    /// Colour emoji, opened the first time one is drawn.
+    emoji: Option<Option<crate::emoji::Emoji>>,
 }
 
 impl Glyphs {
@@ -90,6 +92,7 @@ impl Glyphs {
             faces,
             cache: HashMap::new(),
             icons: HashMap::new(),
+            emoji: None,
         })
     }
 
@@ -115,6 +118,14 @@ impl Glyphs {
             if col + w > room {
                 break;
             }
+            if w == 2 {
+                if let Some(img) = self.emoji_image(ch) {
+                    let (iw, ih) = (img.width as i32, img.height as i32);
+                    c.image(x + col as i32 * self.cell.0 + (2 * self.cell.0 - iw) / 2, y + (self.cell.1 - ih) / 2, iw, ih, &img);
+                    col += w;
+                    continue;
+                }
+            }
             if ch != ' ' {
                 if let Some(m) = self.get(ch, bold, w == 2) {
                     c.mask(x + col as i32 * self.cell.0, y, &m, color);
@@ -122,6 +133,17 @@ impl Glyphs {
             }
             col += w;
         }
+    }
+
+    /// The colour bitmap of an emoji, two cells wide.
+    pub fn emoji_image(&mut self, c: char) -> Option<Rc<files::png::Image>> {
+        let (cw, ch) = self.cell;
+        self.emoji_at(c, 2 * cw, ch - 2)
+    }
+
+    /// The colour bitmap of an emoji fitting a `w`×`h` box.
+    pub fn emoji_at(&mut self, c: char, w: i32, h: i32) -> Option<Rc<files::png::Image>> {
+        self.emoji.get_or_insert_with(crate::emoji::Emoji::open).as_mut()?.get(c, w, h)
     }
 
     /// `c` scaled to fit a `size`×`size` box.
@@ -179,4 +201,31 @@ fn coverage(outline: &OutlinedGlyph) -> Option<Mask> {
         }
     });
     Some(Mask { w, h, dx: 0, dy: 0, alpha })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::canvas::Canvas;
+
+    /// An emoji in a text is drawn as a colour bitmap two cells wide
+    /// (skipped without the fonts).
+    #[test]
+    fn an_emoji_in_text_is_drawn_in_colour() {
+        let Some(mut g) = Glyphs::new() else { return };
+        if g.emoji_image('😀').is_none() {
+            return;
+        }
+        let (cw, ch) = g.cell;
+        let (w, h) = (6 * cw, ch);
+        let mut px = vec![0u32; (w * h) as usize];
+        g.draw_text(&mut Canvas::new(&mut px, w, h), (0, 0), "a😀b", usize::MAX, [1.0, 1.0, 1.0, 1.0], false);
+        // The emoji's cells (the second and third) hold yellow-ish pixels: red and green high, blue low.
+        let cols = |a: i32, b: i32| -> Vec<u32> { (a..b).flat_map(|c| (0..h).map(|y| px[(y * w + c) as usize]).collect::<Vec<_>>()).collect() };
+        let yellow = cols(cw, 3 * cw).into_iter().filter(|p| (p >> 16 & 0xff) > 200 && (p >> 8 & 0xff) > 150 && (p & 0xff) < 100).count();
+        assert!(yellow > 20, "{yellow}");
+        // The letters either side are white text, not touched by the bitmap.
+        assert!(cols(0, cw).iter().any(|p| p & 0xffffff == 0xffffff));
+        assert!(cols(3 * cw, 4 * cw).iter().any(|p| p & 0xffffff == 0xffffff));
+    }
 }

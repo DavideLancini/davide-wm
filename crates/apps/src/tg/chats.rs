@@ -101,6 +101,17 @@ pub struct Recording {
     pub levels: Vec<f32>,
 }
 
+/// The reactions picker, opened from a message's menu.
+pub struct Picker {
+    pub msg: i32,
+    /// Its top left corner, in the window.
+    pub at: (i32, i32),
+    pub hover: usize,
+}
+
+/// Reactions in a row of the picker.
+pub const PICKER_COLS: usize = 8;
+
 /// How long someone stays "typing" without another sign of it.
 const TYPING_FOR: Duration = Duration::from_secs(6);
 /// How often our own typing is announced.
@@ -128,6 +139,11 @@ pub enum Act {
     Open,
     /// Its photo or file, saved where the file chooser says.
     Save,
+    /// Opens the reactions to pick one.
+    React,
+    /// Pins the message in its chat, or unpins it.
+    PinMessage,
+    UnpinMessage,
     // What can be done to a chat, from its entry in the list.
     MarkRead,
     MarkUnread,
@@ -151,6 +167,9 @@ impl Act {
             Act::OpenLink => "Apri il link",
             Act::Open => "Apri il file",
             Act::Save => "Salva con nome…",
+            Act::React => "Reagisci…",
+            Act::PinMessage => "Fissa il messaggio",
+            Act::UnpinMessage => "Non fissare più",
             Act::MarkRead => "Segna come letta",
             Act::MarkUnread => "Segna come non letta",
             Act::Pin => "Fissa in alto",
@@ -173,6 +192,7 @@ impl Act {
             Act::Copy => "c",
             Act::OpenLink | Act::Open => "o",
             Act::Save => "s",
+            Act::React | Act::PinMessage | Act::UnpinMessage => "",
             Act::MarkRead | Act::MarkUnread => "Ctrl+U",
             Act::Pin | Act::Unpin => "Ctrl+P",
             Act::Mute | Act::Unmute => "Ctrl+M",
@@ -273,6 +293,12 @@ pub struct Chats {
     pub dropping: bool,
     /// Who is typing where.
     pub typing: HashMap<ChatId, Vec<Typist>>,
+    /// Each chat's latest pinned message, once known.
+    pub pinned: HashMap<ChatId, Option<Msg>>,
+    /// The emoji one can react with.
+    pub reaction_list: Vec<String>,
+    reactions_asked: bool,
+    pub picker: Option<Picker>,
     /// When our own typing was last announced.
     last_ping: Option<Instant>,
 }
@@ -313,6 +339,10 @@ impl Chats {
             recording: None,
             dropping: false,
             typing: HashMap::new(),
+            pinned: HashMap::new(),
+            reaction_list: Vec::new(),
+            reactions_asked: false,
+            picker: None,
             last_ping: None,
         }
     }
@@ -418,6 +448,7 @@ impl Chats {
                 e.insert(History { loading: true, ..History::default() });
                 cmds.push(Cmd::Open(id));
             }
+
         }
         let active = self.active;
         if let Some(c) = self.chat_mut(id).filter(|c| active && c.unread > 0) {
@@ -512,6 +543,11 @@ impl Chats {
         let mut cmds = Vec::new();
         match e {
             Event::Chats(list) => self.list = list,
+            Event::ReactionList(list) => self.reaction_list = list,
+            Event::Pinned { chat, msg } => {
+                self.pinned.insert(chat, msg);
+            }
+            Event::Reactions { chat, id, reactions } => self.set_reactions(chat, id, reactions),
             Event::Folders(folders) => {
                 let archive = self.folder == Some(self.folders.len());
                 let shown = self.folder.and_then(|k| self.folders.get(k)).map(|f| f.id);
@@ -808,6 +844,22 @@ impl Chats {
         Some(Cmd::Typing(chat))
     }
 
+    /// What the open chat and the account need that is not their messages,
+    /// each asked for once: the chat's pinned message, the reactions to offer.
+    pub fn want_extras(&mut self) -> Vec<Cmd> {
+        let mut cmds = Vec::new();
+        if let Some(o) = self.open {
+            if let std::collections::hash_map::Entry::Vacant(e) = self.pinned.entry(o) {
+                e.insert(None);
+                cmds.push(Cmd::Pinned(o));
+            }
+        }
+        if !self.list.is_empty() && !std::mem::replace(&mut self.reactions_asked, true) {
+            cmds.push(Cmd::ReactionList);
+        }
+        cmds
+    }
+
     /// Asks for the profile pictures of these chats, once each.
     pub fn want_avatars(&mut self, ids: impl IntoIterator<Item = ChatId>) -> Vec<Cmd> {
         ids.into_iter().filter(|id| self.avatars_wanted.insert(*id)).map(Cmd::Avatar).collect()
@@ -821,6 +873,9 @@ impl Chats {
         }
         if m.audio.is_some() {
             acts.push(Act::Play);
+        }
+        if !m.service {
+            acts.push(Act::React);
         }
         if m.file {
             acts.push(Act::Open);
@@ -837,10 +892,90 @@ impl Chats {
         acts
     }
 
+    fn set_reactions(&mut self, chat: ChatId, id: i32, reactions: Vec<::tg::Reaction>) {
+        for m in self.history.get_mut(&chat).into_iter().flat_map(|h| h.messages.iter_mut()).filter(|m| m.id == id) {
+            m.reactions = reactions.clone();
+        }
+        if let Some((_, found)) = &mut self.found {
+            for m in found.iter_mut().filter(|m| m.chat == chat && m.id == id) {
+                m.reactions = reactions.clone();
+            }
+        }
+    }
+
+    /// The emoji the picker offers.
+    pub fn picker_items(&self) -> Vec<String> {
+        if self.reaction_list.is_empty() {
+            return ["👍", "👎", "❤", "🔥", "🥰", "👏", "😁", "🤔"].map(str::to_string).to_vec();
+        }
+        self.reaction_list.iter().take(PICKER_COLS * 3).cloned().collect()
+    }
+
+    /// Reacts to message `id` with `emoji`; the same again takes it back.
+    /// The message shows it at once, the back end is told.
+    pub fn react(&mut self, id: i32, emoji: &str) -> Reaction {
+        self.picker = None;
+        let Some(m) = self.message(id).cloned() else { return Reaction::default() };
+        let mine = m.reactions.iter().find(|r| r.mine).map(|r| r.emoji.clone());
+        let remove = mine.as_deref() == Some(emoji);
+        let mut next = m.reactions.clone();
+        if let Some(prev) = &mine {
+            next.iter_mut().filter(|r| &r.emoji == prev).for_each(|r| (r.count, r.mine) = (r.count - 1, false));
+        }
+        if !remove {
+            match next.iter_mut().find(|r| r.emoji == emoji) {
+                Some(r) => (r.count, r.mine) = (r.count + 1, true),
+                None => next.push(::tg::Reaction { emoji: emoji.to_string(), count: 1, mine: true }),
+            }
+        }
+        next.retain(|r| r.count > 0);
+        self.set_reactions(m.chat, id, next);
+        Reaction::cmd(Cmd::React { chat: m.chat, id, emoji: (!remove).then(|| emoji.to_string()) })
+    }
+
+    /// Keys while the picker is open: arrows move, Enter picks.
+    fn picker_key(&mut self, sym: u32, enter: bool) -> Option<Reaction> {
+        let items = self.picker_items();
+        let n = items.len();
+        let p = self.picker.as_mut()?;
+        match sym {
+            key::ESCAPE => self.picker = None,
+            key::LEFT => p.hover = (p.hover + n - 1) % n,
+            key::RIGHT => p.hover = (p.hover + 1) % n,
+            key::UP => p.hover = p.hover.checked_sub(PICKER_COLS).unwrap_or(p.hover),
+            key::DOWN => p.hover = (p.hover + PICKER_COLS).min(n - 1),
+            _ if enter => {
+                let (id, emoji) = (p.msg, items.get(p.hover).cloned());
+                return Some(emoji.map_or_else(Reaction::default, |e| self.react(id, &e)));
+            }
+            _ => self.picker = None,
+        }
+        Some(Reaction::default())
+    }
+
+    /// Selects message `id` of the open chat, to be shown; false if it is not loaded.
+    pub fn jump_to(&mut self, id: i32) -> bool {
+        if self.message(id).is_none() {
+            self.note = Some("il messaggio è più in alto: scorri per caricare la cronologia".into());
+            return false;
+        }
+        (self.selected, self.focus, self.confirm) = (Some(id), Focus::Messages, None);
+        true
+    }
+
+    /// The act pinning message `m`: or unpinning it, if it is the pinned one.
+    fn pin_act(&self, m: &Msg) -> Act {
+        if self.pinned.get(&m.chat).and_then(Option::as_ref).is_some_and(|p| p.id == m.id) { Act::UnpinMessage } else { Act::PinMessage }
+    }
+
     /// Opens the menu of message `id` at `at`.
     pub fn open_menu(&mut self, id: i32, at: (i32, i32)) {
         let Some(m) = self.message(id) else { return };
-        let acts = Chats::acts(m);
+        let mut acts = Chats::acts(m);
+        if !m.service {
+            let before = acts.iter().position(|a| *a == Act::Reply).unwrap_or(0);
+            acts.insert(before, self.pin_act(m));
+        }
         (self.selected, self.focus, self.confirm) = (Some(id), Focus::Messages, None);
         self.menu = Some(Menu { msg: id, chat: None, at, acts, hover: None });
     }
@@ -907,10 +1042,15 @@ impl Chats {
 
     /// Does `act` to message `id`.
     pub fn act(&mut self, id: i32, act: Act) -> Reaction {
-        self.menu = None;
+        let menu_at = self.menu.take().map_or((0, 0), |m| m.at);
         let Some(m) = self.message(id).cloned() else { return Reaction::default() };
         let cmds = match act {
             Act::Play => return self.toggle_audio(id),
+            Act::React => {
+                self.picker = Some(Picker { msg: id, at: menu_at, hover: 0 });
+                return Reaction::default();
+            }
+            Act::PinMessage | Act::UnpinMessage => return Reaction::cmd(Cmd::PinMessage { chat: m.chat, id, on: act == Act::PinMessage }),
             // A chat's, done through its menu or the shortcuts.
             Act::MarkRead | Act::MarkUnread | Act::Pin | Act::Unpin | Act::Mute | Act::Unmute | Act::Archive | Act::Unarchive => return Reaction::default(),
             Act::Reply => {
@@ -1026,6 +1166,9 @@ impl Chats {
         let (ctrl, shift, alt) = (m & mods::CTRL != 0, m & mods::SHIFT != 0, m & mods::ALT != 0);
         let enter = matches!(sym, key::RETURN | key::KP_ENTER);
         self.note = None;
+        if let Some(r) = self.picker_key(sym, enter) {
+            return r;
+        }
         if let Some(r) = self.menu_key(sym, enter) {
             return r;
         }
@@ -1249,7 +1392,7 @@ pub mod tests {
     use super::*;
 
     pub fn msg(chat: ChatId, id: i32, out: bool, text: &str) -> Msg {
-        Msg { chat, id, out, sender: if out { "Tu".into() } else { "Anna".into() }, sender_id: None, date: 1_764_590_400 + id as i64 * 60, edited: false, text: text.into(), spans: Vec::new(), links: Vec::new(), media: None, file: false, file_name: None, picture: None, reply_to: None, forwarded: None, audio: None, service: false }
+        Msg { chat, id, out, sender: if out { "Tu".into() } else { "Anna".into() }, sender_id: None, date: 1_764_590_400 + id as i64 * 60, edited: false, text: text.into(), spans: Vec::new(), links: Vec::new(), media: None, file: false, file_name: None, picture: None, reply_to: None, forwarded: None, audio: None, reactions: Vec::new(), service: false }
     }
 
     pub fn chat(id: i64, name: &str, unread: i32) -> Chat {
@@ -1310,6 +1453,76 @@ pub mod tests {
         let r = c.player_event(PlayEvent::Failed("formato non supportato".into()));
         assert_eq!(r.open.as_deref(), Some("/x/5.flac"));
         assert!(c.playback.is_none());
+    }
+
+    #[test]
+    fn reacting_shows_at_once_and_the_same_emoji_takes_it_back() {
+        let mut c = Chats::new();
+        c.apply(Event::Chats(vec![chat(1, "Anna", 0)]));
+        let a = c.list[0].id;
+        c.open_chat(a);
+        let mut m = msg(a, 5, false, "bella");
+        m.reactions = vec![::tg::Reaction { emoji: "👍".into(), count: 2, mine: false }];
+        c.apply(Event::History { chat: a, messages: vec![m], older: false });
+        let r = c.react(5, "👍");
+        assert!(matches!(&r.cmds[..], [Cmd::React { id: 5, emoji: Some(e), .. }] if e == "👍"));
+        assert_eq!(c.message(5).unwrap().reactions, vec![::tg::Reaction { emoji: "👍".into(), count: 3, mine: true }]);
+        // Another emoji replaces ours; the first loses ours and, at zero, goes.
+        c.react(5, "🔥");
+        let (up, fire) = (c.message(5).unwrap().reactions[0].clone(), c.message(5).unwrap().reactions[1].clone());
+        assert_eq!((up.count, up.mine, fire.emoji.as_str(), fire.mine), (2, false, "🔥", true));
+        // The same again takes it back.
+        let r = c.react(5, "🔥");
+        assert!(matches!(&r.cmds[..], [Cmd::React { emoji: None, .. }]));
+        assert_eq!(c.message(5).unwrap().reactions.len(), 1);
+        // The server's word replaces ours.
+        c.apply(Event::Reactions { chat: a, id: 5, reactions: Vec::new() });
+        assert!(c.message(5).unwrap().reactions.is_empty());
+    }
+
+    #[test]
+    fn the_picker_takes_arrows_and_enter() {
+        let mut c = Chats::new();
+        c.apply(Event::Chats(vec![chat(1, "Anna", 0)]));
+        let a = c.list[0].id;
+        c.open_chat(a);
+        c.apply(Event::History { chat: a, messages: vec![msg(a, 5, false, "ciao")], older: false });
+        c.open_menu(5, (10, 10));
+        assert!(Chats::acts(c.message(5).unwrap()).contains(&Act::React));
+        c.menu_act(5, Act::React);
+        assert!(c.picker.is_some() && c.menu.is_none());
+        c.key(0xff53, None, None, 0);
+        c.key(0xff54, None, None, 0);
+        assert_eq!(c.picker.as_ref().unwrap().hover, 7);
+        let r = c.key(0xff0d, None, None, 0);
+        assert!(matches!(&r.cmds[..], [Cmd::React { emoji: Some(_), .. }]));
+        assert!(c.picker.is_none());
+        c.menu_act(5, Act::React);
+        c.key(0xff1b, None, None, 0);
+        assert!(c.picker.is_none());
+    }
+
+    #[test]
+    fn a_message_is_pinned_and_unpinned_and_the_bar_jumps_to_it() {
+        let mut c = Chats::new();
+        c.apply(Event::Chats(vec![chat(1, "Anna", 0)]));
+        let a = c.list[0].id;
+        c.open_chat(a);
+        let cmds = c.want_extras();
+        assert!(matches!(&cmds[..], [Cmd::Pinned(_), Cmd::ReactionList]));
+        assert!(c.want_extras().is_empty());
+        c.apply(Event::History { chat: a, messages: vec![msg(a, 5, false, "avviso"), msg(a, 6, false, "altro")], older: false });
+        assert!(Chats::acts(c.message(5).unwrap()).contains(&Act::React));
+        c.open_menu(5, (0, 0));
+        assert!(c.menu.as_ref().unwrap().acts.contains(&Act::PinMessage));
+        assert!(matches!(&c.act(5, Act::PinMessage).cmds[..], [Cmd::PinMessage { id: 5, on: true, .. }]));
+        c.apply(Event::Pinned { chat: a, msg: Some(msg(a, 5, false, "avviso")) });
+        c.open_menu(5, (0, 0));
+        assert!(c.menu.as_ref().unwrap().acts.contains(&Act::UnpinMessage));
+        assert!(matches!(&c.act(5, Act::UnpinMessage).cmds[..], [Cmd::PinMessage { on: false, .. }]));
+        // The bar selects the message when it is loaded, says so when it is not.
+        assert!(c.jump_to(5) && c.selected == Some(5));
+        assert!(!c.jump_to(99) && c.note.is_some());
     }
 
     #[test]
@@ -1557,7 +1770,7 @@ pub mod tests {
         m.links = vec![::tg::Anchor { start: 5, end: 24, url: "https://example.org".into() }];
         c.apply(Event::History { chat: a, messages: vec![m], older: false });
         c.open_menu(7, (10, 10));
-        assert_eq!(c.menu.as_ref().unwrap().acts, [Act::OpenLink, Act::Reply, Act::Forward, Act::Edit, Act::Copy, Act::Delete]);
+        assert_eq!(c.menu.as_ref().unwrap().acts, [Act::OpenLink, Act::React, Act::PinMessage, Act::Reply, Act::Forward, Act::Edit, Act::Copy, Act::Delete]);
         // Delete asks twice, the menu staying open.
         assert!(c.menu_act(7, Act::Delete).cmds.is_empty());
         assert!(c.menu.is_some());

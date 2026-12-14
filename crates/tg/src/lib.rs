@@ -25,7 +25,7 @@ use grammers_client::update::Update;
 use grammers_client::{tl, Client, InvocationError, SenderPool, SignInError};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
-pub use chat::{Anchor, Audio, Chat, ChatId, Doing, Folder, Kind, Msg, Span, Status, Style};
+pub use chat::{Anchor, Audio, Chat, ChatId, Doing, Folder, Kind, Msg, Reaction, Span, Status, Style};
 use session::FileSession;
 
 /// Wait before trying again to reach Telegram.
@@ -69,6 +69,14 @@ pub enum Cmd {
     Avatar(ChatId),
     /// The user is typing in this chat.
     Typing(ChatId),
+    /// React to a message with this emoji, or take the reaction back (None).
+    React { chat: ChatId, id: i32, emoji: Option<String> },
+    /// Pin a message of a chat, or unpin it.
+    PinMessage { chat: ChatId, id: i32, on: bool },
+    /// The chat's latest pinned message.
+    Pinned(ChatId),
+    /// The reactions one can pick from.
+    ReactionList,
     /// The chat pinned to the top of the list, or not.
     Pin { chat: ChatId, on: bool },
     /// The chat's notifications off, or back on.
@@ -127,6 +135,12 @@ pub enum Event {
     Note(String),
     /// Someone is typing, recording or sending in a chat (`who` is a person; in a private chat, the chat).
     Typing { chat: ChatId, who: Option<ChatId>, doing: Doing },
+    /// A message's reactions changed.
+    Reactions { chat: ChatId, id: i32, reactions: Vec<Reaction> },
+    /// The chat's latest pinned message, if any.
+    Pinned { chat: ChatId, msg: Option<Msg> },
+    /// The emoji reactions that can be used.
+    ReactionList(Vec<String>),
     /// A user's last-seen status changed.
     Status { chat: ChatId, status: Status },
     /// The other side read our messages up to `max_id`.
@@ -567,6 +581,29 @@ impl Link {
                     }
                 });
             }
+            Cmd::React { chat, id, emoji } => {
+                use grammers_client::message::InputReactions;
+                let peer = self.peer(chat).await?;
+                let reactions = emoji.as_deref().map_or_else(InputReactions::remove, InputReactions::emoticon);
+                self.client.send_reactions(peer, id, reactions).await.map_err(e)?;
+            }
+            Cmd::PinMessage { chat, id, on } => {
+                let peer = self.peer(chat).await?;
+                let pin = tl::functions::messages::UpdatePinnedMessage { silent: true, unpin: !on, pm_oneside: false, peer: peer.into(), id };
+                self.client.invoke(&pin).await.map_err(e)?;
+                self.pinned(chat).await;
+            }
+            Cmd::Pinned(chat) => self.pinned(chat).await,
+            Cmd::ReactionList => {
+                let all = self.client.invoke(&tl::functions::messages::GetAvailableReactions { hash: 0 }).await.map_err(e)?;
+                if let tl::enums::messages::AvailableReactions::Reactions(r) = all {
+                    let list = r.reactions.into_iter().map(|a| {
+                        let tl::enums::AvailableReaction::Reaction(a) = a;
+                        a
+                    });
+                    self.out.send(Event::ReactionList(list.filter(|a| !a.inactive && !a.premium).map(|a| a.reaction).collect()));
+                }
+            }
             Cmd::Pin { chat, on } => {
                 let peer = self.peer(chat).await?;
                 let toggle = tl::functions::messages::ToggleDialogPin { pinned: on, peer: tl::enums::InputDialogPeer::Peer(tl::types::InputDialogPeer { peer: peer.into() }) };
@@ -671,7 +708,16 @@ impl Link {
         }
     }
 
-        /// Uploads and sends `files` to `chat`, one message each.
+        /// The latest pinned message of `chat`, as the window shows it.
+    async fn pinned(&self, chat: ChatId) {
+        let Ok(peer) = self.peer(chat).await else { return };
+        let mut it = self.client.search_messages(peer).filter(tl::enums::MessagesFilter::InputMessagesFilterPinned).limit(1);
+        if let Ok(found) = it.next().await {
+            self.out.send(Event::Pinned { chat, msg: found.map(|m| chat::msg(&m)) });
+        }
+    }
+
+    /// Uploads and sends `files` to `chat`, one message each.
     async fn send_files(&self, chat: ChatId, files: Vec<PathBuf>, caption: String, reply_to: Option<i32>) -> Result<(), String> {
         let peer = self.peer(chat).await?;
         for (k, path) in files.iter().enumerate() {
@@ -790,6 +836,17 @@ impl Link {
                 U::ChannelUserTyping(t) => {
                     if let (Some(chat), Some(doing)) = (ChatId::channel(t.channel_id), chat::doing(&t.action)) {
                         self.out.send(Event::Typing { chat, who: Some(t.from_id.into()), doing });
+                    }
+                }
+                U::MessageReactions(r) => self.out.send(Event::Reactions { chat: r.peer.into(), id: r.msg_id, reactions: chat::reactions_of(&r.reactions) }),
+                U::PinnedMessages(r) => {
+                    let (link, chat) = (self.clone(), ChatId::from(r.peer));
+                    tokio::spawn(async move { link.pinned(chat).await });
+                }
+                U::PinnedChannelMessages(r) => {
+                    if let Some(chat) = ChatId::channel(r.channel_id) {
+                        let link = self.clone();
+                        tokio::spawn(async move { link.pinned(chat).await });
                     }
                 }
                 U::UserStatus(u) => {

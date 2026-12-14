@@ -20,6 +20,7 @@ pub fn program() -> String {
 pub mod audio;
 pub mod bus;
 pub mod canvas;
+pub mod emoji;
 pub mod client;
 pub mod files;
 pub mod glyphs;

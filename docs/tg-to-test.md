@@ -55,3 +55,13 @@ Tick a line when it works, note what does not.
 - [ ] Mark as unread: the chat gets a badge (and shows unread on the phone). Mark as read clears it.
 - [ ] Ctrl+P, Ctrl+M, Ctrl+E, Ctrl+U do the same on the open chat, or on the highlighted one with none open.
 - [ ] Pinning, muting or archiving a chat on the phone shows up in tg without restarting.
+
+## Reactions, pinned messages, emoji (2026-12-14)
+
+- [ ] Emoji in any message show in colour (not as empty boxes), also in the chat list's previews.
+- [ ] A message's reactions show under it as chips with the count; yours is filled.
+- [ ] Clicking a chip reacts with that emoji (or takes yours back); the phone agrees. Reactions from the phone appear without reopening the chat.
+- [ ] The message menu's "Reagisci…" opens a row of emoji: arrows + Enter, or a click; Esc closes it.
+- [ ] "Fissa il messaggio" pins it (the phone shows it pinned; others are not notified); "Non fissare più" unpins.
+- [ ] A chat with a pinned message shows a bar under the header with its text; clicking it selects that message when it is loaded, else says to scroll.
+- [ ] Pinning or unpinning on the phone changes the bar without restarting.
