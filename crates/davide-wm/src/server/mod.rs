@@ -303,9 +303,10 @@ pub struct PromptView {
     /// Waiting for the answer to a submitted password.
     pub busy: bool,
     pub dirty: bool,
-    /// Rendered card: height and pixels, waiting for upload.
+    /// Rendered card, waiting for upload (or to be painted, as a scene).
     pub card: Option<Card>,
     tex: Option<Texture>,
+    scene: Option<ui::Scene>,
     size: (i32, i32),
 }
 
@@ -355,16 +356,28 @@ impl PromptView {
         self.dirty = true;
     }
 
-    fn draw(&mut self, r: &mut Renderer, output: &Output) {
-        if let Some((h, px)) = self.card.take() {
-            let w = launcher::card::PROMPT_WIDTH as i32;
-            self.tex = Some(r.upload(self.tex.take(), w, h as i32, w * 4, &px));
-            self.size = (w, h as i32);
+    fn draw(&mut self, r: &mut Renderer, output: &Output, painter: &mut ui::Painter) {
+        let w = launcher::card::PROMPT_WIDTH as i32;
+        match self.card.take() {
+            Some(Card::Pixels(h, px)) => {
+                self.tex = Some(r.upload(self.tex.take(), w, h as i32, w * 4, &px));
+                (self.scene, self.size) = (None, (w, h as i32));
+            }
+            Some(Card::Scene(h, scene)) => {
+                if let Some(t) = self.tex.take() {
+                    r.destroy_texture(t);
+                }
+                (self.scene, self.size) = (Some(scene), (w, h as i32));
+            }
+            None => {}
         }
+        let (w, h) = self.size;
+        let (x, y) = ((output.width - w) / 2, (output.height - h) / 2);
         if let Some(t) = &self.tex {
-            let (w, h) = self.size;
-            let (x, y) = ((output.width - w) / 2, (output.height - h) / 2);
             r.draw(t, Quad { x: x as f32, y: y as f32, w: w as f32, h: h as f32 }, true);
+        }
+        if let Some(scene) = &self.scene {
+            painter.draw(r, scene, x, y);
         }
     }
 }
@@ -393,16 +406,38 @@ impl ShotView {
     }
 }
 
-/// A rendered card: height and ARGB pixels.
-pub type Card = (u32, Vec<u8>);
+/// A rendered card: its height and either ARGB pixels or a scene.
+pub enum Card {
+    Pixels(u32, Vec<u8>),
+    Scene(u32, ui::Scene),
+}
 
-/// A notification popup.
+impl Card {
+    pub fn height(&self) -> u32 {
+        match self {
+            Card::Pixels(h, _) | Card::Scene(h, _) => *h,
+        }
+    }
+}
+
+/// A notification popup, or another card on the screen.
 pub struct NoticeView {
     pub id: u32,
     pub rect: Rect,
     /// Rendered card waiting for upload.
     pub pixels: Option<Vec<u8>>,
     pub tex: Option<Texture>,
+    /// Or the card as a scene, painted by the GPU each frame.
+    pub scene: Option<ui::Scene>,
+}
+
+impl NoticeView {
+    fn new(id: u32, rect: Rect, card: Card) -> NoticeView {
+        match card {
+            Card::Pixels(_, px) => NoticeView { id, rect, pixels: Some(px), tex: None, scene: None },
+            Card::Scene(_, scene) => NoticeView { id, rect, pixels: None, tex: None, scene: Some(scene) },
+        }
+    }
 }
 
 pub struct LauncherView {
@@ -543,8 +578,8 @@ impl State {
             bar: BarSurface { visible: true, ..Default::default() },
             painter: {
                 let mut p = ui::Painter::new();
-                // Face 0 is the bar's, `launcher::FACE` the launcher's.
-                for face in [bar::face(), launcher::face()] {
+                // Face 0 is the bar's, `launcher::FACE` the launcher's, `launcher::card::FACE` the cards'.
+                for face in [bar::face(), launcher::face(), launcher::card::face()] {
                     match face {
                         Ok(face) => {
                             p.add_face(face);
@@ -903,11 +938,11 @@ impl State {
         for (id, card) in cards {
             let prev = old.iter().position(|n| n.id == id).map(|i| old.remove(i));
             let view = match (card, prev) {
-                (Some((h, px)), prev) => {
+                (Some(card), prev) => {
                     if let Some(t) = prev.and_then(|p| p.tex) {
                         self.dead_textures.push(t);
                     }
-                    NoticeView { id, rect: Rect::new(x, y, launcher::card::CARD_WIDTH as i32, h as i32), pixels: Some(px), tex: None }
+                    NoticeView::new(id, Rect::new(x, y, launcher::card::CARD_WIDTH as i32, card.height() as i32), card)
                 }
                 (None, Some(mut p)) => {
                     p.rect.x = x;
@@ -928,10 +963,10 @@ impl State {
         if let Some(t) = self.osd.take().and_then(|o| o.tex) {
             self.dead_textures.push(t);
         }
-        self.osd = card.map(|(h, px)| {
-            let w = launcher::card::OSD_WIDTH as i32;
-            let rect = Rect::new((self.output.width - w) / 2, self.output.height - h as i32 - 80, w, h as i32);
-            NoticeView { id: 0, rect, pixels: Some(px), tex: None }
+        self.osd = card.map(|card| {
+            let (w, h) = (launcher::card::OSD_WIDTH as i32, card.height() as i32);
+            let rect = Rect::new((self.output.width - w) / 2, self.output.height - h - 80, w, h);
+            NoticeView::new(0, rect, card)
         });
         self.needs_redraw = true;
     }
@@ -941,9 +976,9 @@ impl State {
         if let Some(t) = self.panel.take().and_then(|o| o.tex) {
             self.dead_textures.push(t);
         }
-        self.panel = card.map(|(h, px)| {
-            let (w, h) = (width as i32, h as i32);
-            NoticeView { id: 0, rect: Rect::new((self.output.width - w) / 2, (self.output.height - h) / 2, w, h), pixels: Some(px), tex: None }
+        self.panel = card.map(|card| {
+            let (w, h) = (width as i32, card.height() as i32);
+            NoticeView::new(0, Rect::new((self.output.width - w) / 2, (self.output.height - h) / 2, w, h), card)
         });
         self.needs_redraw = true;
     }
@@ -953,10 +988,10 @@ impl State {
         if let Some(t) = self.calendar.take().and_then(|o| o.tex) {
             self.dead_textures.push(t);
         }
-        self.calendar = card.map(|(h, px)| {
+        self.calendar = card.map(|card| {
             let w = launcher::card::CALENDAR_WIDTH as i32;
             let top = if self.bar.visible { self.bar.height } else { 0 } + 8;
-            NoticeView { id: 0, rect: Rect::new(self.output.width - w - 12, top, w, h as i32), pixels: Some(px), tex: None }
+            NoticeView::new(0, Rect::new(self.output.width - w - 12, top, w, card.height() as i32), card)
         });
         self.needs_redraw = true;
     }
@@ -1362,7 +1397,7 @@ impl State {
         if let Some(l) = &mut self.lock {
             // Nothing of the session shows while locked; clients wait.
             r.begin(target, [0.0, 0.0, 0.0, 1.0]);
-            l.draw(r, &self.output);
+            l.draw(r, &self.output, &mut self.painter);
             r.finish();
             self.needs_redraw = false;
             return;
@@ -1404,6 +1439,9 @@ impl State {
             if let Some(t) = &n.tex {
                 r.draw(t, Quad { x: n.rect.x as f32, y: n.rect.y as f32, w: n.rect.w as f32, h: n.rect.h as f32 }, true);
             }
+            if let Some(scene) = &n.scene {
+                self.painter.draw(r, scene, n.rect.x, n.rect.y);
+            }
         }
         if let Some(l) = &mut self.launcher {
             let rect = l.rect(&self.output);
@@ -1423,7 +1461,7 @@ impl State {
         }
         if let Some(p) = &mut self.prompt {
             r.fill(Quad { x: 0.0, y: 0.0, w: self.output.width as f32, h: self.output.height as f32 }, [0.0, 0.0, 0.0, 0.5]);
-            p.draw(r, &self.output);
+            p.draw(r, &self.output, &mut self.painter);
         }
         dnd::draw_icon(self, r);
         self.draw_shot(r);

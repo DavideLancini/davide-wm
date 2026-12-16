@@ -600,7 +600,14 @@ impl App {
         if ui.data.is_none() {
             rows.push(launcher::card::MixRow { title: "Lettura dell'audio…".into(), detail: String::new(), volume: None, header: true, marked: false });
         }
-        let card = cards.mixer(["Uscita", "Ingresso"], if ui.output { 0 } else { 1 }, &rows, ui.selected(), ui.scroll(), mixer::HELP);
+        let tab = if ui.output { 0 } else { 1 };
+        let card = if self.state.gpu_ui {
+            let (h, s) = cards.mixer_scene(["Uscita", "Ingresso"], tab, &rows, ui.selected(), ui.scroll(), mixer::HELP);
+            server::Card::Scene(h, s)
+        } else {
+            let (h, px) = cards.mixer(["Uscita", "Ingresso"], tab, &rows, ui.selected(), ui.scroll(), mixer::HELP);
+            server::Card::Pixels(h, px)
+        };
         self.state.set_panel(launcher::card::MIXER_WIDTH, Some(card));
     }
 
@@ -807,7 +814,14 @@ impl App {
         let days = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month as usize - 1];
         // Weekday of the 1st, Monday first.
         let first = ((tm.tm_wday + 6 - (day as i32 - 1) % 7) % 7 + 7) as u32 % 7;
-        self.state.set_calendar(Some(cards.calendar(year, month, days, first, Some(day))));
+        let card = if self.state.gpu_ui {
+            let (h, s) = cards.calendar_scene(year, month, days, first, Some(day));
+            server::Card::Scene(h, s)
+        } else {
+            let (h, px) = cards.calendar(year, month, days, first, Some(day));
+            server::Card::Pixels(h, px)
+        };
+        self.state.set_calendar(Some(card));
     }
 
     /// Applies the night light for the current hour when it changed.
@@ -943,7 +957,14 @@ impl App {
                 p.message = format!("Password di {}", lock::user());
             }
             let status = if p.busy { "Verifica…" } else { p.error.as_str() };
-            p.card = Some(cards.prompt(&p.title, &p.message, p.typed.chars().count(), status));
+            let typed = p.typed.chars().count();
+            p.card = Some(if self.state.gpu_ui {
+                let (h, s) = cards.prompt_scene(&p.title, &p.message, typed, status);
+                server::Card::Scene(h, s)
+            } else {
+                let (h, px) = cards.prompt(&p.title, &p.message, typed, status);
+                server::Card::Pixels(h, px)
+            });
         }
     }
 
@@ -966,7 +987,14 @@ impl App {
             self.cards = launcher::card::Cards::new().inspect_err(|e| log!("{e}")).ok();
         }
         let Some(cards) = &self.cards else { return };
-        self.state.set_osd(Some(cards.osd(label, fraction)));
+        let card = if self.state.gpu_ui {
+            let (h, s) = cards.osd_scene(label, fraction);
+            server::Card::Scene(h, s)
+        } else {
+            let (h, px) = cards.osd(label, fraction);
+            server::Card::Pixels(h, px)
+        };
+        self.state.set_osd(Some(card));
         event_loop::arm_timer(&self.osd_timer, std::time::Duration::from_millis(config::OSD_TIMEOUT_MS));
     }
 
@@ -1191,7 +1219,22 @@ impl App {
             self.cards = launcher::card::Cards::new().map_err(|e| log!("notification cards: {e}")).ok();
         }
         let Some(cards) = &self.cards else { return };
-        let list = self.notifier.popups().into_iter().map(|n| (n.id, Some(cards.render(&n.title(), &n.body, n.critical)))).collect();
+        let gpu = self.state.gpu_ui;
+        let list = self
+            .notifier
+            .popups()
+            .into_iter()
+            .map(|n| {
+                let card = if gpu {
+                    let (h, s) = cards.render_scene(&n.title(), &n.body, n.critical);
+                    server::Card::Scene(h, s)
+                } else {
+                    let (h, px) = cards.render(&n.title(), &n.body, n.critical);
+                    server::Card::Pixels(h, px)
+                };
+                (n.id, Some(card))
+            })
+            .collect();
         self.state.set_notices(list);
     }
 

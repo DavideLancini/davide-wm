@@ -22,3 +22,14 @@ you switch it on. Close nothing: `davide-wm msg gpu-ui on` is enough, and `off` 
 - [ ] The pickers (clipboard, notifications, power menu, Wi-Fi, Bluetooth…) look and work the same.
 - [ ] Emoji and `=` calculations (the launcher's modes) still show their rows.
 - Cards (notifications, volume indicator, calendar, mixer, password prompt) are still drawn by the CPU: they should not change.
+
+## The cards (2026-12-16), with `gpu-ui on`
+
+(A card already on screen when you switch keeps its old look until it is made again.)
+
+- [ ] A notification popup (`notify-send "Titolo" "un corpo abbastanza lungo da andare a capo"`; a critical one with `-u critical`): border, title, wrapped body.
+- [ ] The volume and brightness indicator (the keys): label and level bar.
+- [ ] The calendar (click the clock): month, weekdays, today highlighted, weekends red.
+- [ ] The mixer (Main+A or the volume widget): tabs, rows, bars, the key help at the foot.
+- [ ] The password prompts (polkit, the keyring at the start of the session) and the lock screen's: title, message, dots, error line.
+- [ ] Nothing is blurry or shifted by a pixel against the CPU look (`gpu-ui off`).
