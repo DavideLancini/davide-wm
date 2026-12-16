@@ -7,9 +7,11 @@
 //! Layout stays with whoever makes the scene (it needs the font's metrics,
 //! which both sides read from the same font file); painting is what moves.
 
+pub mod brush;
 pub mod cpu;
 mod gpu;
 
+pub use brush::{Brush, Picture, Shapes};
 pub use gpu::Painter;
 
 /// A colour as `0xRRGGBB`.

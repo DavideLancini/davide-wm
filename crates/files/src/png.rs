@@ -4,9 +4,18 @@
 use crate::inflate::{self, DIST_BASE, DIST_EXTRA, LEN_BASE, LEN_EXTRA};
 
 pub struct Image {
+    /// Unique to this picture's pixels, for whoever caches what they draw.
+    pub id: u64,
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
+}
+
+impl Image {
+    pub fn new(width: u32, height: u32, rgba: Vec<u8>) -> Image {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Image { id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), width, height, rgba }
+    }
 }
 
 const SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
@@ -200,7 +209,7 @@ pub fn decode(data: &[u8]) -> Result<Image, String> {
             std::mem::swap(&mut row, &mut prev);
         }
     }
-    Ok(Image { width, height, rgba })
+    Ok(Image::new(width, height, rgba))
 }
 
 fn crc32(data: &[u8]) -> u32 {

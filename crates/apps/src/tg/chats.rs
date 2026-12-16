@@ -618,7 +618,7 @@ impl Chats {
                 }
             }
             Event::Picture { chat, id, picture } => {
-                self.pictures.insert((chat, id), Image { width: picture.width, height: picture.height, rgba: picture.rgba });
+                self.pictures.insert((chat, id), Image::new(picture.width, picture.height, picture.rgba));
             }
             Event::Note(text) => self.note = (!text.is_empty()).then_some(text),
             Event::Typing { chat, who, doing } => {
@@ -642,7 +642,7 @@ impl Chats {
                 }
             }
             Event::Avatar { chat, picture } => {
-                self.avatars.insert(chat, Image { width: picture.width, height: picture.height, rgba: picture.rgba });
+                self.avatars.insert(chat, Image::new(picture.width, picture.height, picture.rgba));
             }
             Event::Found { chat, query, messages } if self.open == Some(chat) => {
                 self.note = Some(format!("{} risultati per «{query}»; Esc torna alla chat", messages.len()));

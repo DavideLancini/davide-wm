@@ -55,7 +55,7 @@ fn fit(img: Image, size: u32) -> Image {
             o[3] = ((acc[3] + n / 2) / n) as u8;
         }
     }
-    Image { width: tw as u32, height: th as u32, rgba: out }
+    Image::new(tw as u32, th as u32, out)
 }
 
 /// A cached thumbnail at least `size` big and fresh for `mtime`, shrunk to
@@ -89,7 +89,7 @@ fn render(path: &Path, mime: &str, size: u32) -> Option<Image> {
     while img.width.max(img.height) >= 2 * s && img.width.min(img.height) >= 2 {
         img = jpeg::halve(&img);
     }
-    let img = Image { width: img.width as u32, height: img.height as u32, rgba: img.pixels };
+    let img = Image::new(img.width as u32, img.height as u32, img.pixels);
     Some(fit(img, size))
 }
 
@@ -125,15 +125,15 @@ mod tests {
 
     #[test]
     fn fit_keeps_aspect() {
-        let img = Image { width: 300, height: 100, rgba: [10, 20, 30, 255].repeat(300 * 100) };
+        let img = Image::new(300, 100, [10, 20, 30, 255].repeat(300 * 100));
         let t = fit(img, 128);
         assert_eq!((t.width, t.height), (128, 43));
         assert!(t.rgba.as_chunks::<4>().0.iter().all(|p| *p == [10, 20, 30, 255]));
-        let small = fit(Image { width: 3, height: 5, rgba: vec![1; 60] }, 128);
+        let small = fit(Image::new(3, 5, vec![1; 60]), 128);
         assert_eq!((small.width, small.height), (3, 5));
         let mut rgba = vec![0u8; 8];
         rgba[..4].copy_from_slice(&[200, 100, 0, 255]);
-        let half = fit(Image { width: 2, height: 1, rgba }, 1);
+        let half = fit(Image::new(2, 1, rgba), 1);
         assert_eq!(half.rgba, [200, 100, 0, 128]);
     }
 

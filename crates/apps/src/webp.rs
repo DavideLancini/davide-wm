@@ -146,7 +146,7 @@ unsafe fn to_rgba(frame: *const u8) -> Option<Image> {
                 }
             }
         }
-        Some(Image { width: w as u32, height: h as u32, rgba })
+        Some(Image::new(w as u32, h as u32, rgba))
     }
 }
 
@@ -169,7 +169,7 @@ fn halve(img: &Image) -> Image {
             }
         }
     }
-    Image { width: w as u32, height: h as u32, rgba }
+    Image::new(w as u32, h as u32, rgba)
 }
 
 #[cfg(test)]

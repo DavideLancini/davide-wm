@@ -1,5 +1,6 @@
-//! Drawing into a window's shared-memory buffer (XRGB8888): rectangles,
-//! glyph masks and scaled images, all on the CPU.
+//! What apps draw with: rectangles, glyph masks, scaled images, rounded
+//! rectangles and circles. Into a window's shared-memory buffer (XRGB8888) on
+//! the CPU, or, inside the compositor, straight into its frame on the GPU.
 
 use crate::glyphs::Mask;
 
@@ -16,8 +17,13 @@ pub mod corner {
     pub const ALL: u8 = TOP | BOTTOM;
 }
 
+enum Target<'a> {
+    Pixels(&'a mut [u32]),
+    Gpu(ui::Brush<'a>),
+}
+
 pub struct Canvas<'a> {
-    px: &'a mut [u32],
+    target: Target<'a>,
     w: i32,
     h: i32,
 }
@@ -38,7 +44,12 @@ fn blend(dst: u32, src: u32, a: u32) -> u32 {
 
 impl<'a> Canvas<'a> {
     pub fn new(px: &'a mut [u32], w: i32, h: i32) -> Canvas<'a> {
-        Canvas { px, w, h }
+        Canvas { target: Target::Pixels(px), w, h }
+    }
+
+    /// A canvas of `w`×`h` on the GPU: a brush of that size.
+    pub fn gpu(brush: ui::Brush<'a>, w: i32, h: i32) -> Canvas<'a> {
+        Canvas { target: Target::Gpu(brush), w, h }
     }
 
     /// The part of a rectangle inside the canvas.
@@ -49,10 +60,14 @@ impl<'a> Canvas<'a> {
 
     pub fn fill(&mut self, x: i32, y: i32, w: i32, h: i32, c: Color) {
         let Some((x0, y0, x1, y1)) = self.clip(x, y, w, h) else { return };
-        let v = pack(c);
+        let (cw, v) = (self.w, pack(c));
+        let px = match &mut self.target {
+            Target::Pixels(px) => px,
+            Target::Gpu(b) => return b.fill(x0, y0, x1 - x0, y1 - y0, c),
+        };
         for row in y0..y1 {
-            let start = (row * self.w) as usize;
-            self.px[start + x0 as usize..start + x1 as usize].fill(v);
+            let start = (row * cw) as usize;
+            px[start + x0 as usize..start + x1 as usize].fill(v);
         }
     }
 
@@ -60,16 +75,20 @@ impl<'a> Canvas<'a> {
     pub fn mask(&mut self, x: i32, y: i32, m: &Mask, c: Color) {
         let (gx, gy) = (x + m.dx, y + m.dy);
         let Some((x0, y0, x1, y1)) = self.clip(gx, gy, m.w, m.h) else { return };
-        let v = pack(c);
+        let (cw, v) = (self.w, pack(c));
+        let px = match &mut self.target {
+            Target::Pixels(px) => px,
+            Target::Gpu(b) => return b.mask(gx, gy, m.id, m.w, m.h, &m.alpha, c),
+        };
         for row in y0..y1 {
             let src = ((row - gy) * m.w) as usize;
-            let dst = (row * self.w) as usize;
+            let dst = (row * cw) as usize;
             for col in x0..x1 {
                 let a = m.alpha[src + (col - gx) as usize] as u32;
                 if a == 0 {
                     continue;
                 }
-                let p = &mut self.px[dst + col as usize];
+                let p = &mut px[dst + col as usize];
                 *p = if a == 255 { v } else { blend(*p, v, a) };
             }
         }
@@ -88,14 +107,19 @@ impl<'a> Canvas<'a> {
         if iw == 0 || ih == 0 {
             return;
         }
+        let cw = self.w;
+        let px = match &mut self.target {
+            Target::Pixels(px) => px,
+            Target::Gpu(b) => return b.image(x, y, w, h, picture(img), clip),
+        };
         for row in y0..y1 {
             let sy = (((row - y) as i64 * ih as i64) / h as i64).min(ih as i64 - 1) as usize;
-            let dst = (row * self.w) as usize;
+            let dst = (row * cw) as usize;
             for col in x0..x1 {
                 let sx = (((col - x) as i64 * iw as i64) / w as i64).min(iw as i64 - 1) as usize;
                 let s = &img.rgba[(sy * iw as usize + sx) * 4..][..4];
                 let src = 0xff00_0000 | (s[0] as u32) << 16 | (s[1] as u32) << 8 | s[2] as u32;
-                let p = &mut self.px[dst + col as usize];
+                let p = &mut px[dst + col as usize];
                 *p = match s[3] {
                     0 => *p,
                     255 => src,
@@ -110,16 +134,23 @@ impl<'a> Canvas<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn fill_round(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, corners: u8, c: Color) {
         let Some((x0, y0, x1, y1)) = self.clip(x, y, w, h) else { return };
-        let v = pack(c);
+        let (cw, v) = (self.w, pack(c));
         let r = r.min(w / 2).min(h / 2).max(0);
+        let px = match &mut self.target {
+            Target::Pixels(px) => px,
+            Target::Gpu(b) => {
+                let on = |bit: u8| if corners & bit != 0 { r as f32 } else { 0.0 };
+                return b.round(x, y, w, h, [on(corner::TOP_LEFT), on(corner::TOP_RIGHT), on(corner::BOTTOM_RIGHT), on(corner::BOTTOM_LEFT)], c);
+            }
+        };
         for row in y0..y1 {
-            let dst = (row * self.w) as usize;
+            let dst = (row * cw) as usize;
             for col in x0..x1 {
                 let a = round_coverage(col - x, row - y, w, h, r, corners);
                 if a == 0 {
                     continue;
                 }
-                let p = &mut self.px[dst + col as usize];
+                let p = &mut px[dst + col as usize];
                 *p = if a == 255 { v } else { blend(*p, v, a) };
             }
         }
@@ -129,20 +160,28 @@ impl<'a> Canvas<'a> {
     /// of `img`, scaled. Without a picture the circle is plain `c`.
     pub fn disc(&mut self, x: i32, y: i32, d: i32, img: Option<&files::png::Image>, c: Color) {
         let Some((x0, y0, x1, y1)) = self.clip(x, y, d, d) else { return };
-        let fill = pack(c);
+        let (cw, fill) = (self.w, pack(c));
+        let px = match &mut self.target {
+            Target::Pixels(px) => px,
+            Target::Gpu(b) => return b.disc(x, y, d, img.map(picture), c),
+        };
         for row in y0..y1 {
-            let dst = (row * self.w) as usize;
+            let dst = (row * cw) as usize;
             for col in x0..x1 {
                 let a = round_coverage(col - x, row - y, d, d, d / 2, corner::ALL);
                 if a == 0 {
                     continue;
                 }
                 let src = img.map_or(fill, |img| sample(img, (col - x) as f32 / d as f32, (row - y) as f32 / d as f32, d));
-                let p = &mut self.px[dst + col as usize];
+                let p = &mut px[dst + col as usize];
                 *p = if a == 255 { src } else { blend(*p, src, a) };
             }
         }
     }
+}
+
+fn picture(img: &files::png::Image) -> ui::Picture<'_> {
+    ui::Picture { id: img.id, width: img.width as i32, height: img.height as i32, rgba: &img.rgba }
 }
 
 /// How much of pixel (px, py) of a `w`×`h` rectangle is inside it when
@@ -185,4 +224,71 @@ fn sample(img: &files::png::Image, u: f32, v: f32, size: i32) -> u32 {
         (r, g, b, n) = (r + p[0] as u32, g + p[1] as u32, b + p[2] as u32, n + 1);
     }
     0xff00_0000 | ((r / n) << 16) | ((g / n) << 8) | (b / n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scene(c: &mut Canvas, mask: &Mask, photo: &files::png::Image) {
+        c.fill(0, 0, 200, 120, [0.1, 0.12, 0.2, 1.0]);
+        c.fill(10, 10, 60, 30, [0.8, 0.3, 0.3, 1.0]);
+        c.fill_round(80, 10, 100, 40, 12, corner::ALL, [0.3, 0.7, 0.4, 1.0]);
+        c.fill_round(10, 60, 60, 40, 10, corner::TOP, [0.9, 0.8, 0.2, 1.0]);
+        c.mask(20, 20, mask, [1.0, 1.0, 1.0, 1.0]);
+        c.image(80, 60, 50, 40, photo);
+        c.image_in(135, 60, 60, 50, photo, (150, 70, 30, 30));
+        c.disc(140, 62, 40, Some(photo), [0.5, 0.5, 0.5, 1.0]);
+        c.disc(100, 100, 16, None, [0.9, 0.2, 0.9, 1.0]);
+    }
+
+    /// The GPU canvas draws what the CPU one does: the same shapes, the edges
+    /// blended alike, the scaled pictures close (skipped without a render
+    /// node).
+    #[test]
+    fn the_gpu_canvas_is_the_cpu_canvas() {
+        let Ok(mut r) = render::Renderer::new("/dev/dri/renderD128") else { return eprintln!("apps: no render node, skipped") };
+        let (w, h) = (200, 120);
+        let mut alpha = vec![0u8; 20 * 14];
+        for y in 0..14 {
+            for x in 0..20 {
+                alpha[y * 20 + x] = ((x * 13 + y * 7) % 256) as u8;
+            }
+        }
+        let mask = Mask::new(20, 14, 0, 0, alpha);
+        let mut rgba = Vec::new();
+        for y in 0..64u32 {
+            for x in 0..96u32 {
+                rgba.extend_from_slice(&[(x * 2) as u8, (y * 4) as u8, 128, if (x + y) % 17 == 0 { 0 } else { 255 }]);
+            }
+        }
+        let photo = files::png::Image::new(96, 64, rgba);
+        let mut cpu = vec![0u32; (w * h) as usize];
+        scene(&mut Canvas::new(&mut cpu, w, h), &mask, &photo);
+
+        let target = r.create_target(w, h, 0).expect("target");
+        r.begin(&target, [0.0, 0.0, 0.0, 1.0]);
+        let mut shapes = ui::Shapes::new();
+        scene(&mut Canvas::gpu(ui::Brush::new(&mut r, &mut shapes, 0, 0, w, h), w, h), &mask, &photo);
+        r.finish();
+        let gpu = r.read_target(&target);
+
+        let (mut big, mut total) = (0, 0);
+        for (i, px) in cpu.iter().enumerate() {
+            let g = &gpu[i * 4..][..3];
+            let c = [(px >> 16 & 0xff) as i32, (px >> 8 & 0xff) as i32, (px & 0xff) as i32];
+            let d = (0..3).map(|k| (g[k] as i32 - c[k]).abs()).max().unwrap();
+            total += 1;
+            big += (d > 40) as i32;
+        }
+        // The pictures are sampled differently (nearest against filtered): a
+        // few edge pixels differ much, none of the flat or blended ones.
+        assert!(big * 50 < total, "{big} of {total} pixels differ a lot");
+        let flat = |x: usize, y: usize| &gpu[(y * w as usize + x) * 4..][..3];
+        let near = |got: &[u8], want: [i32; 3]| got.iter().zip(want).all(|(g, w)| (*g as i32 - w).abs() <= 2);
+        assert!(near(flat(12, 12), [204, 77, 77]), "a flat rectangle: {:?}", flat(12, 12));
+        assert!(near(flat(120, 30), [77, 179, 102]), "inside a rounded one: {:?}", flat(120, 30));
+        shapes.release(&mut r);
+        r.destroy_target(target);
+    }
 }

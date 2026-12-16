@@ -131,6 +131,10 @@ struct Program {
     color: gl::GLint,
     tex: gl::GLint,
     opaque: gl::GLint,
+    /// Only the shape program has these.
+    radii: gl::GLint,
+    uvrect: gl::GLint,
+    textured: gl::GLint,
 }
 
 pub struct Renderer {
@@ -147,6 +151,7 @@ pub struct Renderer {
     solid: Program,
     textured: Program,
     batch: Program,
+    shape: Program,
     viewport: (i32, i32),
     /// The damaged area of this frame: drawing never leaves it.
     region: Option<Quad>,
@@ -207,6 +212,35 @@ void main() {
 }
 ";
 
+// A rectangle with each corner rounded by its own radius (top left, top
+// right, bottom right, bottom left), the edge blended over one pixel, filled
+// with `color` or with a straight-alpha RGBA texture (`uvrect` the part of it
+// shown). Output is premultiplied.
+const SHAPE: &str = "#version 100
+precision highp float;
+uniform vec4 rect;
+uniform vec4 color;
+uniform vec4 radii;
+uniform vec4 uvrect;
+uniform float textured;
+uniform sampler2D tex;
+varying vec2 uv;
+void main() {
+    vec2 p = uv * rect.zw;
+    float r = p.y < rect.w * 0.5 ? (p.x < rect.z * 0.5 ? radii.x : radii.y) : (p.x < rect.z * 0.5 ? radii.w : radii.z);
+    vec2 c = vec2(p.x < rect.z * 0.5 ? r : rect.z - r, p.y < rect.w * 0.5 ? r : rect.w - r);
+    bool corner = (p.x < r || p.x > rect.z - r) && (p.y < r || p.y > rect.w - r);
+    float cover = corner ? clamp(r - length(p - c) + 0.5, 0.0, 1.0) : 1.0;
+    vec4 base = color;
+    if (textured > 0.5) {
+        vec4 t = texture2D(tex, mix(uvrect.xy, uvrect.zw, uv));
+        base = vec4(t.rgb, t.a);
+    }
+    float a = base.a * cover;
+    gl_FragColor = vec4(base.rgb * a, a);
+}
+";
+
 const PACK_ALIGNMENT: gl::GLenum = 0x0D05;
 
 const UNIT_SQUARE: [f32; 8] = [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0];
@@ -258,6 +292,9 @@ unsafe fn program_with(vertex: &str, fragment: &str) -> Result<Program, Error> {
         color: gl::glGetUniformLocation(p, c"color".as_ptr()),
         tex: gl::glGetUniformLocation(p, c"tex".as_ptr()),
         opaque: gl::glGetUniformLocation(p, c"opaque".as_ptr()),
+        radii: gl::glGetUniformLocation(p, c"radii".as_ptr()),
+        uvrect: gl::glGetUniformLocation(p, c"uvrect".as_ptr()),
+        textured: gl::glGetUniformLocation(p, c"textured".as_ptr()),
     })
 }
 
@@ -306,6 +343,7 @@ impl Renderer {
             let solid = program(SOLID)?;
             let textured = program(TEXTURED)?;
             let batch = program_with(BATCH_VERTEX, BATCH)?;
+            let shape = program(SHAPE)?;
             gl::glEnableVertexAttribArray(0);
             gl::glVertexAttribPointer(0, 2, gl::FLOAT, 0, 0, UNIT_SQUARE.as_ptr().cast());
             gl::glEnable(gl::BLEND);
@@ -324,6 +362,7 @@ impl Renderer {
                 solid,
                 textured,
                 batch,
+                shape,
                 viewport: (1, 1),
                 region: None,
             })
@@ -490,6 +529,28 @@ impl Renderer {
         self.use_program(&self.solid, q);
         unsafe {
             gl::glUniform4f(self.solid.color, color[0], color[1], color[2], color[3]);
+            gl::glDrawArrays(gl::TRIANGLE_STRIP, 0, 4);
+        }
+    }
+
+    /// A rectangle with corner radii `radii` (top left, top right, bottom
+    /// right, bottom left), `color` straight RGBA; or, with `image`, a
+    /// straight-alpha RGBA texture and the part of it (`uv`, 0..1) to show.
+    pub fn shape(&mut self, q: Quad, radii: [f32; 4], color: [f32; 4], image: Option<(&Texture, [f32; 4])>) {
+        self.use_program(&self.shape, q);
+        unsafe {
+            gl::glUniform4f(self.shape.color, color[0], color[1], color[2], color[3]);
+            gl::glUniform4f(self.shape.radii, radii[0], radii[1], radii[2], radii[3]);
+            match image {
+                Some((tex, uv)) => {
+                    gl::glActiveTexture(gl::TEXTURE0);
+                    gl::glBindTexture(gl::TEXTURE_2D, tex.id);
+                    gl::glUniform1i(self.shape.tex, 0);
+                    gl::glUniform4f(self.shape.uvrect, uv[0], uv[1], uv[2], uv[3]);
+                    gl::glUniform1f(self.shape.textured, 1.0);
+                }
+                None => gl::glUniform1f(self.shape.textured, 0.0),
+            }
             gl::glDrawArrays(gl::TRIANGLE_STRIP, 0, 4);
         }
     }

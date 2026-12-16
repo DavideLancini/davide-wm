@@ -55,11 +55,20 @@ impl Drop for Face {
 /// A glyph's coverage and where it goes relative to its cell's (or icon
 /// box's) top-left corner.
 pub struct Mask {
+    /// Unique to this mask, for whoever caches what they draw.
+    pub id: u64,
     pub w: i32,
     pub h: i32,
     pub dx: i32,
     pub dy: i32,
     pub alpha: Vec<u8>,
+}
+
+impl Mask {
+    pub fn new(w: i32, h: i32, dx: i32, dy: i32, alpha: Vec<u8>) -> Mask {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Mask { id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), w, h, dx, dy, alpha }
+    }
 }
 
 pub struct Glyphs {
@@ -200,7 +209,7 @@ fn coverage(outline: &OutlinedGlyph) -> Option<Mask> {
             *p = (v.clamp(0.0, 1.0) * 255.0) as u8;
         }
     });
-    Some(Mask { w, h, dx: 0, dy: 0, alpha })
+    Some(Mask::new(w, h, 0, 0, alpha))
 }
 
 #[cfg(test)]

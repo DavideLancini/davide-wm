@@ -158,7 +158,7 @@ fn fit(img: &Image, w: i32, h: i32) -> Image {
             }
         }
     }
-    Image { width: ow as u32, height: oh as u32, rgba }
+    Image::new(ow as u32, oh as u32, rgba)
 }
 
 #[cfg(test)]
