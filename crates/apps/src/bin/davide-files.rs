@@ -30,7 +30,7 @@ fn main() {
     if uris.is_empty() && !service {
         uris.push(files::uri::to_uri(&home()));
     }
-    let mut manager = match Manager::start(&uris) {
+    let manager = match Manager::start(&uris) {
         Ok(Some(m)) => Some(m),
         Ok(None) => return,
         Err(e) => {
@@ -43,7 +43,7 @@ fn main() {
         for r in show(paths, false) {
             c.request(r);
         }
-        run(c, manager.as_mut().map(|m| m as &mut dyn Service<Files>))
+        run(c, manager.into_iter().map(|m| Box::new(m) as Box<dyn Service<Files>>).collect())
     });
     if let Err(e) = r {
         log!("{e}");

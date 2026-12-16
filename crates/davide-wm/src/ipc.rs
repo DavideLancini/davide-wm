@@ -94,6 +94,9 @@ pub enum Command {
     Night(Option<String>),
     /// Opens a built-in terminal, in a directory if given.
     Term(Option<String>),
+    /// Opens a file manager window on a folder (a file: on its folder), home
+    /// without one.
+    Files(Option<String>),
     /// Runs a shell command in a new built-in terminal.
     TermRun(String),
     /// Appends the entries of a history file (same format) below ours.
@@ -170,6 +173,7 @@ fn parse(line: &str) -> Result<Command, String> {
         },
         "cursor" if arg == "hw" || arg == "sw" => Ok(Command::HwCursor(arg == "hw")),
         "night" => Ok(Command::Night((!arg.is_empty()).then(|| arg.to_string()))),
+        "files" => Ok(Command::Files((!arg.is_empty()).then(|| arg.to_string()))),
         "term" => Ok(Command::Term((!arg.is_empty()).then(|| arg.to_string()))),
         "term-run" if !arg.is_empty() => Ok(Command::TermRun(arg.to_string())),
         "clipboard-import" if !arg.is_empty() => Ok(Command::ClipboardImport(arg.to_string())),

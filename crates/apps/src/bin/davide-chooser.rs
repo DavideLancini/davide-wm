@@ -7,7 +7,7 @@ use apps::files::Files;
 use apps::log;
 
 fn main() {
-    let mut chooser = match Chooser::start() {
+    let chooser = match Chooser::start() {
         Ok(Some(c)) => c,
         Ok(None) => return,
         Err(e) => {
@@ -15,7 +15,7 @@ fn main() {
             std::process::exit(1);
         }
     };
-    if let Err(e) = Client::connect(Files::default()).and_then(|c| run(c, Some(&mut chooser as &mut dyn Service<Files>))) {
+    if let Err(e) = Client::connect(Files::default()).and_then(|c| run(c, vec![Box::new(chooser) as Box<dyn Service<Files>>])) {
         log!("{e}");
         std::process::exit(1);
     }

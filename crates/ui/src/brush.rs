@@ -146,6 +146,7 @@ impl<'a> Brush<'a> {
 
     /// A mask of coverage values (`w`×`h`, one byte each) with its corner at
     /// (x, y), tinted with `c`.
+    #[allow(clippy::too_many_arguments)]
     pub fn mask(&mut self, x: i32, y: i32, id: u64, w: i32, h: i32, alpha: &[u8], c: Color) {
         if w <= 0 || h <= 0 {
             return;

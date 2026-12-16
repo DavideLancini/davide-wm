@@ -317,6 +317,8 @@ fn save_surface(sf: &Surface, e: &mut Enc, r: &mut Renderer) {
             id.save(e);
         }
         Content::Term => 3u8.save(e),
+        // Its app does not outlive an upgrade.
+        Content::App => 0u8.save(e),
     }
     (*size, *opaque).save(e);
     frames.save(e);
@@ -397,6 +399,8 @@ impl State {
             needs_redraw: _,
             uploads_pending: _,
             terms,
+            apps: _,
+            shapes: _,
             cast_windows: _,
             damage: _,
             cursor_changed: _,

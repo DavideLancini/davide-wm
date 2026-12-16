@@ -598,6 +598,7 @@ name = "davide-wm"
 version = "0.1.0"
 dependencies = [
  "ab_glyph",
+ "apps",
  "bar",
  "config",
  "dbus",

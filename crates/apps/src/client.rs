@@ -195,7 +195,7 @@ impl<A: Program> Client<A> {
         Client::with_stream(UnixStream::connect(&path)?, app)
     }
 
-    pub(crate) fn with_stream(stream: UnixStream, app: A) -> io::Result<Client<A>> {
+    pub fn with_stream(stream: UnixStream, app: A) -> io::Result<Client<A>> {
         stream.set_nonblocking(true)?;
         let timer = unsafe { libc::timerfd_create(libc::CLOCK_MONOTONIC, libc::TFD_NONBLOCK | libc::TFD_CLOEXEC) };
         if timer < 0 {
@@ -769,40 +769,152 @@ pub fn quote(s: &str) -> String {
 /// more work before it exits.
 const LINGER: Duration = Duration::from_secs(30);
 
+/// An app, its connection, its worker threads and its bus services: what
+/// `run` loops over, and what the compositor drives from its own loop when
+/// the app runs inside it (no buffers then: it draws itself, see `draw`).
+pub struct Host<A: Program> {
+    pub client: Client<A>,
+    pub state: State,
+    worker: Worker<A::Done>,
+    services: Vec<Box<dyn Service<A>>>,
+    idle_since: Option<Instant>,
+    /// Inside the compositor: windows are drawn by it, from the app.
+    embedded: bool,
+    /// Windows to show: surface and size, for the compositor to take.
+    pub shown: Vec<(u32, (i32, i32))>,
+    /// Sizes already committed (embedded).
+    committed: HashMap<u32, (i32, i32)>,
+}
+
+impl<A: Program> Host<A> {
+    pub fn new(client: Client<A>, services: Vec<Box<dyn Service<A>>>, embedded: bool) -> io::Result<Host<A>> {
+        Ok(Host { client, state: State::default(), worker: Worker::new()?, services, idle_since: None, embedded, shown: Vec::new(), committed: HashMap::new() })
+    }
+
+    /// Work to do before waiting: the jobs, what the bus has to send, the
+    /// windows to draw. True when something on screen changed (embedded).
+    pub fn pump(&mut self) -> bool {
+        for job in A::jobs(&mut self.client) {
+            self.worker.run(job);
+        }
+        for b in &mut self.services {
+            b.after(&mut self.client);
+        }
+        let changed = if self.embedded {
+            self.show()
+        } else {
+            self.client.render(&mut self.state);
+            false
+        };
+        self.client.flush();
+        changed
+    }
+
+    /// Embedded: the windows marked dirty are to be shown at their sizes;
+    /// a commit tells the server a new size took.
+    fn show(&mut self) -> bool {
+        let dirty: Vec<u32> = self.state.dirty.drain().collect();
+        let mut changed = false;
+        for surface in dirty {
+            let Some(size) = self.client.app.size_of(surface) else {
+                self.committed.remove(&surface);
+                continue;
+            };
+            if size.0 <= 0 || size.1 <= 0 {
+                continue;
+            }
+            changed = true;
+            self.shown.push((surface, size));
+            if self.committed.insert(surface, size) != Some(size) {
+                self.client.send(Msg::new(surface, wl_surface::req::COMMIT));
+            }
+        }
+        changed
+    }
+
+    /// Windows or work: the app must stay.
+    pub fn busy(&self) -> bool {
+        self.client.app.busy() || self.services.iter().any(|b| b.waiting())
+    }
+
+    /// True once nothing has kept the app busy for `LINGER`.
+    pub fn expired(&mut self) -> bool {
+        if self.busy() {
+            self.idle_since = None;
+            return false;
+        }
+        self.idle_since.get_or_insert_with(Instant::now).elapsed() >= LINGER
+    }
+
+    /// Messages the services already read.
+    pub fn queued(&self) -> bool {
+        self.services.iter().any(|b| b.queued())
+    }
+
+    /// Every descriptor to wait on.
+    pub fn fds(&self) -> Vec<RawFd> {
+        let mut fds = vec![self.client.fd(), self.worker.fd(), self.client.timer.as_raw_fd()];
+        fds.extend(self.services.iter().map(|b| b.fd()));
+        fds.extend(self.client.app.fds());
+        fds.extend(self.client.paste_fds());
+        fds
+    }
+
+    /// Handles what is ready among `fds` (and the services' queued messages).
+    pub fn ready(&mut self, ready: &dyn Fn(RawFd) -> bool) -> io::Result<()> {
+        let queued = self.queued();
+        let own = self.client.app.fds();
+        let pastes = self.client.paste_fds();
+        let services: Vec<RawFd> = self.services.iter().map(|b| b.fd()).collect();
+        if ready(self.client.fd()) {
+            self.client.dispatch(&mut self.state)?;
+        }
+        if ready(self.worker.fd()) {
+            for done in self.worker.take() {
+                A::done(&mut self.client, &mut self.state, done);
+            }
+        }
+        if ready(self.client.timer.as_raw_fd()) {
+            self.client.timer_fired(&mut self.state);
+        }
+        for fd in own.into_iter().filter(|fd| ready(*fd)) {
+            A::fd_ready(&mut self.client, &mut self.state, fd);
+        }
+        for fd in pastes.into_iter().filter(|fd| ready(*fd)) {
+            self.client.paste_ready(&mut self.state, fd);
+        }
+        for (b, fd) in self.services.iter_mut().zip(services) {
+            if queued || ready(fd) {
+                // A bus gone (dbus-broker restarted) would leave our names to
+                // another instance: end rather than run twice.
+                b.dispatch(&mut self.client, &mut self.state).map_err(|e| io::Error::other(format!("session bus: {e}")))?;
+            }
+        }
+        self.client.flush();
+        Ok(())
+    }
+
+    /// Draws window `surface` with its corner at (`ox`, `oy`) of the frame.
+    pub fn draw(&self, r: &mut render::Renderer, shapes: &mut ui::Shapes, surface: u32, ox: i32, oy: i32, focused: bool) {
+        let Some((w, h)) = self.client.app.size_of(surface).filter(|s| s.0 > 0 && s.1 > 0) else { return };
+        let mut canvas = Canvas::gpu(ui::Brush::new(r, shapes, ox, oy, w, h), w, h);
+        A::draw(&self.client, &mut canvas, surface, focused);
+    }
+}
+
 /// The event loop: the compositor, the worker, the timer, the app's own
 /// descriptors and the bus, until the connection fails or, idle, after
 /// `LINGER`.
-pub fn run<A: Program>(mut c: Client<A>, mut bus: Option<&mut dyn Service<A>>) -> io::Result<()> {
-    let mut s = State::default();
-    let worker = Worker::new()?;
-    let mut idle_since: Option<Instant> = None;
+pub fn run<A: Program>(c: Client<A>, services: Vec<Box<dyn Service<A>>>) -> io::Result<()> {
+    let mut host = Host::new(c, services, false)?;
     loop {
-        for job in A::jobs(&mut c) {
-            worker.run(job);
-        }
-        if let Some(b) = bus.as_deref_mut() {
-            b.after(&mut c);
-        }
-        c.render(&mut s);
-
-        let busy = c.app.busy() || bus.as_deref().is_some_and(|b| b.waiting());
-        if busy {
-            idle_since = None;
-        } else if idle_since.get_or_insert_with(Instant::now).elapsed() >= LINGER {
+        host.pump();
+        if host.expired() {
             return Ok(());
         }
-
-        let mut fds = vec![c.fd(), worker.fd(), c.timer.as_raw_fd()];
-        if let Some(b) = bus.as_deref() {
-            fds.push(b.fd());
-        }
-        let own = c.app.fds();
-        fds.extend(&own);
-        let pastes = c.paste_fds();
-        fds.extend(&pastes);
+        let fds = host.fds();
         let mut pfds: Vec<libc::pollfd> = fds.iter().map(|fd| libc::pollfd { fd: *fd, events: libc::POLLIN, revents: 0 }).collect();
-        let queued = bus.as_deref().is_some_and(|b| b.queued());
-        let timeout = if queued { 0 } else if busy { -1 } else { 1000 };
+        let timeout = if host.queued() { 0 } else if host.busy() { -1 } else { 1000 };
         let n = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout) };
         if n < 0 {
             let e = io::Error::last_os_error();
@@ -811,29 +923,6 @@ pub fn run<A: Program>(mut c: Client<A>, mut bus: Option<&mut dyn Service<A>>) -
             }
             return Err(e);
         }
-        let ready = |fd: i32| pfds.iter().any(|p| p.fd == fd && p.revents != 0);
-        if ready(c.fd()) {
-            c.dispatch(&mut s)?;
-        }
-        if ready(worker.fd()) {
-            for done in worker.take() {
-                A::done(&mut c, &mut s, done);
-            }
-        }
-        if ready(c.timer.as_raw_fd()) {
-            c.timer_fired(&mut s);
-        }
-        for fd in own.into_iter().filter(|fd| ready(*fd)) {
-            A::fd_ready(&mut c, &mut s, fd);
-        }
-        for fd in pastes.into_iter().filter(|fd| ready(*fd)) {
-            c.paste_ready(&mut s, fd);
-        }
-        if let Some(b) = bus.as_deref_mut().filter(|b| queued || ready(b.fd())) {
-            // A bus gone (dbus-broker restarted) would leave our names to
-            // another instance: end rather than run twice.
-            b.dispatch(&mut c, &mut s).map_err(|e| io::Error::other(format!("session bus: {e}")))?;
-        }
-        c.flush();
+        host.ready(&|fd| pfds.iter().any(|p| p.fd == fd && p.revents != 0))?;
     }
 }

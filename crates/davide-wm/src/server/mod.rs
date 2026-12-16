@@ -171,6 +171,8 @@ pub enum Content {
     Dmabuf(u32),
     /// A window of the built-in terminal, drawn from its cells.
     Term,
+    /// A window of an app running in the compositor, drawn by the app.
+    App,
 }
 
 pub struct Surface {
@@ -527,6 +529,10 @@ pub struct State {
     pub uploads_pending: bool,
     /// The built-in terminal, once a window of it was asked for.
     pub terms: Option<crate::terminal::Terms>,
+    /// The apps that run inside (the file manager, ...).
+    pub apps: Option<crate::apps::Apps>,
+    /// What they keep on the GPU between frames.
+    pub shapes: std::cell::RefCell<ui::Shapes>,
     /// Windows being cast: they keep drawing even when not on screen.
     pub cast_windows: Vec<SKey>,
     /// Areas to draw again when `needs_redraw` is not set.
@@ -609,6 +615,8 @@ impl State {
             needs_redraw: true,
             uploads_pending: false,
             terms: None,
+            apps: None,
+            shapes: Default::default(),
             cast_windows: Vec::new(),
             damage: Vec::new(),
             cursor_changed: false,
@@ -1553,12 +1561,12 @@ impl State {
 
     /// Something is drawn for the surface: a buffer or terminal cells.
     pub fn has_content(&self, key: SKey) -> bool {
-        self.texture(key).is_some() || self.surfaces.get(&key).is_some_and(|s| matches!(s.content, Content::Term))
+        self.texture(key).is_some() || self.surfaces.get(&key).is_some_and(|s| matches!(s.content, Content::Term | Content::App))
     }
 
     fn texture(&self, key: SKey) -> Option<&Texture> {
         match &self.surfaces.get(&key)?.content {
-            Content::None | Content::Term => None,
+            Content::None | Content::Term | Content::App => None,
             Content::Shm(t) => Some(t),
             Content::Dmabuf(id) => match self.buffers.get(&SKey { client: key.client, id: *id })? {
                 Buffer::Dmabuf { tex, .. } => tex.as_ref(),
@@ -1583,6 +1591,8 @@ impl State {
             r.draw(t, Quad { x: x as f32, y: y as f32, w: s.size.0 as f32, h: s.size.1 as f32 }, s.opaque);
         } else if let (Content::Term, Some(terms)) = (&s.content, &self.terms) {
             terms.draw(r, key.id, x, y, self.focus == Some(key));
+        } else if let (Content::App, Some(apps)) = (&s.content, &self.apps) {
+            apps.draw(r, &mut self.shapes.borrow_mut(), key.id, x, y, self.focus == Some(key));
         }
         for (k, o) in s.above.iter().filter_map(child) {
             self.draw_tree(r, k, o);

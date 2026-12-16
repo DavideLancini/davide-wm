@@ -11,7 +11,7 @@ fn main() {
         println!("usage: davide-tg   open tg, the Telegram client");
         return;
     }
-    let mut bus = match TgBus::start() {
+    let bus = match TgBus::start() {
         Ok(Some(b)) => Some(b),
         Ok(None) => return,
         Err(e) => {
@@ -21,7 +21,7 @@ fn main() {
     };
     let r = Client::connect(Tg::default()).and_then(|mut c| {
         c.request(Open);
-        run(c, bus.as_mut().map(|b| b as &mut dyn Service<Tg>))
+        run(c, bus.into_iter().map(|b| Box::new(b) as Box<dyn Service<Tg>>).collect())
     });
     if let Err(e) = r {
         log!("{e}");

@@ -8,6 +8,7 @@ edition = "2021"
 license = "MIT"
 
 [workspace.dependencies]
+apps = { path = "crates/apps" }
 bar = { path = "crates/bar" }
 libc = "0.2"
 fontdue = "0.9"

@@ -3,6 +3,7 @@ macro_rules! log {
 }
 
 mod agents;
+mod apps;
 mod backend;
 mod brightness;
 mod cast;
@@ -26,7 +27,8 @@ mod xwayland;
 
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixListener;
 use std::os::unix::process::CommandExt;
@@ -68,6 +70,8 @@ const TOKEN_SECRETS: u64 = 25;
 const TOKEN_PTY: u64 = 1 << 40;
 /// Plus the pipe's fd.
 const TOKEN_PASTE: u64 = 1 << 41;
+/// Plus the fd of the apps' (the file manager's) connection, worker, bus...
+const TOKEN_APPS: u64 = 1 << 42;
 const TOKEN_CLIENT: u64 = 1 << 32;
 
 static WALLPAPER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/wallpaper.jpg"));
@@ -255,6 +259,12 @@ struct App {
     term_open: Vec<terminal::Open>,
     /// Terminal fds in the epoll set, with their tokens.
     term_watched: HashMap<RawFd, u64>,
+    /// Folders the file manager is asked to show.
+    files_open: Vec<PathBuf>,
+    /// The apps' fds in the epoll set.
+    apps_watched: HashSet<RawFd>,
+    /// When the apps last failed: they start again a little later.
+    apps_failed: Option<Instant>,
 }
 
 type Job = Box<dyn FnOnce() -> Result<worker::Done, String> + Send>;
@@ -429,7 +439,7 @@ impl App {
             Action::Files => {
                 let cwd = self.state.focus.and_then(|f| self.state.terms.as_ref().filter(|t| t.is_ours(f)).and_then(|t| t.cwd_of(f.id)));
                 let dir = cwd.or_else(|| std::env::var("HOME").ok()).unwrap_or_else(|| "/".into());
-                self.spawn(&format!("davide-files {}", terminal::shell_quote(&dir)));
+                self.files_open.push(PathBuf::from(dir));
             }
             Action::Exit => self.running = false,
         }
@@ -1424,6 +1434,10 @@ impl App {
                 self.night_light();
                 return format!("{:?}\n", self.night).to_lowercase();
             }
+            ipc::Command::Files(path) => {
+                let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
+                self.files_open.push(PathBuf::from(path.unwrap_or(home)));
+            }
             ipc::Command::Term(cwd) => self.term_open.push(terminal::Open { cwd, ..Default::default() }),
             ipc::Command::TermRun(cmd) => self.term_open.push(terminal::Open { cwd: None, cmd: Some(cmd), hold: false }),
             ipc::Command::ClipboardImport(path) => {
@@ -2038,6 +2052,9 @@ fn new_app(backend: Backend, state: State, socket: Socket, ipc: ipc::Ipc, main_m
         mixer: None,
         term_open: Vec::new(),
         term_watched: HashMap::new(),
+        files_open: Vec::new(),
+        apps_watched: HashSet::new(),
+        apps_failed: None,
     }
 }
 
@@ -2202,6 +2219,81 @@ impl App {
         let out = f(&mut t, &mut self.state);
         self.state.terms = Some(t);
         out
+    }
+
+    /// Runs `f` on the apps, which live in the state they also change. A panic
+    /// in them drops them (and their windows): they start again later.
+    fn with_apps<T: Default>(&mut self, f: impl FnOnce(&mut apps::Apps, &mut server::State) -> T) -> T {
+        let Some(mut a) = self.state.apps.take() else { return T::default() };
+        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut a, &mut self.state)));
+        match out {
+            Ok(out) => {
+                self.state.apps = Some(a);
+                out
+            }
+            Err(_) => {
+                log!("the apps panicked: dropped, to start again");
+                self.apps_failed = Some(Instant::now());
+                // Its connection closes with it; the server forgets the windows.
+                if let Some(c) = self.state.clients.get_mut(&a.client) {
+                    c.dead = true;
+                }
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(a)));
+                T::default()
+            }
+        }
+    }
+
+    /// Starts the apps when they are wanted, hands them the work asked for,
+    /// and keeps the epoll set in step with their fds.
+    fn apps(&mut self, ep: &Epoll) -> io::Result<()> {
+        let retry = self.apps_failed.is_none_or(|t| t.elapsed() > Duration::from_secs(2));
+        if self.state.apps.is_none() && retry {
+            match apps::Apps::start(&mut self.state) {
+                Ok(a) => {
+                    let id = a.client;
+                    ep.add(self.state.clients[&id].conn.raw_fd(), TOKEN_CLIENT + id as u64)?;
+                    self.state.apps = Some(a);
+                    self.apps_failed = None;
+                }
+                Err(e) => {
+                    log!("apps: {e}");
+                    self.apps_failed = Some(Instant::now());
+                }
+            }
+        }
+        if self.state.apps.as_ref().is_some_and(|a| a.poisoned.get()) {
+            log!("an app panicked while drawing: dropped, to start again");
+            if let Some(a) = self.state.apps.take() {
+                if let Some(c) = self.state.clients.get_mut(&a.client) {
+                    c.dead = true;
+                }
+            }
+            self.apps_failed = Some(Instant::now());
+        }
+        let paths = std::mem::take(&mut self.files_open);
+        if self.state.apps.is_none() && !paths.is_empty() {
+            // Not running (it failed): the old way.
+            for p in paths {
+                self.spawn(&format!("davide-files {}", terminal::shell_quote(&p.to_string_lossy())));
+            }
+        } else {
+            self.with_apps(|a, _| a.show(paths));
+        }
+        self.with_apps(|a, s| a.pump(s));
+        if self.state.apps.is_none() {
+            // Closed with the apps: epoll forgot them.
+            self.apps_watched.clear();
+        }
+        let wanted: HashSet<RawFd> = self.state.apps.as_ref().map(|a| a.fds().into_iter().collect()).unwrap_or_default();
+        for fd in self.apps_watched.difference(&wanted) {
+            ep.delete(*fd);
+        }
+        for fd in wanted.difference(&self.apps_watched) {
+            ep.add(*fd, TOKEN_APPS + *fd as u64)?;
+        }
+        self.apps_watched = wanted;
+        Ok(())
     }
 
     /// Opens the terminal windows asked for and keeps the epoll set in step
@@ -2389,6 +2481,7 @@ fn finish(mut app: App, renderer: Renderer, exe: PathBuf) -> io::Result<Ctx> {
     }
     app.watch_xwayland(&ep)?;
     app.terminals(&ep)?;
+    app.apps(&ep)?;
     app.take_sleep_inhibitor();
     let agents_wanted = matches!(app.backend, Backend::Drm(_)) || std::env::var_os("DAVIDE_WM_AGENTS").is_some();
     if agents_wanted && app.agents.is_none() {
@@ -2837,6 +2930,18 @@ fn run_loop(ctx: &mut Ctx) -> io::Result<()> {
                         }
                     }
                 },
+                t if t >= TOKEN_APPS => {
+                    let fd = (t - TOKEN_APPS) as RawFd;
+                    if let Some(Err(e)) = app.with_apps(|a, s| Some(a.ready(s, Some(fd)))) {
+                        log!("apps: {e}");
+                        app.apps_failed = Some(Instant::now());
+                        if let Some(a) = app.state.apps.take() {
+                            if let Some(c) = app.state.clients.get_mut(&a.client) {
+                                c.dead = true;
+                            }
+                        }
+                    }
+                }
                 TOKEN_TERM => {
                     if let Some(Err(e)) = app.with_terms(|t, s| Some(t.dispatch(s))) {
                         log!("terminal: {e}");
