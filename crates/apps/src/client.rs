@@ -1,7 +1,7 @@
 //! The Wayland client: one connection for the windows of an app, with the
 //! seat (pointer, keyboard, clipboard, drag and drop) and the windows'
 //! shared-memory buffers. The app is a `Program`: events for its windows go
-//! to it; `run` is the event loop around both.
+//! to it; `Host` is what drives both.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -187,14 +187,7 @@ pub struct Client<A: Program> {
 }
 
 impl<A: Program> Client<A> {
-    /// Connects to the compositor named by `WAYLAND_DISPLAY`.
-    pub fn connect(app: A) -> io::Result<Client<A>> {
-        let runtime = std::env::var("XDG_RUNTIME_DIR").map_err(|_| io::Error::other("XDG_RUNTIME_DIR is not set"))?;
-        let display = std::env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| "wayland-0".into());
-        let path = if display.starts_with('/') { PathBuf::from(display) } else { PathBuf::from(runtime).join(display) };
-        Client::with_stream(UnixStream::connect(&path)?, app)
-    }
-
+    /// A client of the compositor at the other end of `stream`.
     pub fn with_stream(stream: UnixStream, app: A) -> io::Result<Client<A>> {
         stream.set_nonblocking(true)?;
         let timer = unsafe { libc::timerfd_create(libc::CLOCK_MONOTONIC, libc::TFD_NONBLOCK | libc::TFD_CLOEXEC) };
@@ -899,30 +892,5 @@ impl<A: Program> Host<A> {
         let Some((w, h)) = self.client.app.size_of(surface).filter(|s| s.0 > 0 && s.1 > 0) else { return };
         let mut canvas = Canvas::gpu(ui::Brush::new(r, shapes, ox, oy, w, h), w, h);
         A::draw(&self.client, &mut canvas, surface, focused);
-    }
-}
-
-/// The event loop: the compositor, the worker, the timer, the app's own
-/// descriptors and the bus, until the connection fails or, idle, after
-/// `LINGER`.
-pub fn run<A: Program>(c: Client<A>, services: Vec<Box<dyn Service<A>>>) -> io::Result<()> {
-    let mut host = Host::new(c, services, false)?;
-    loop {
-        host.pump();
-        if host.expired() {
-            return Ok(());
-        }
-        let fds = host.fds();
-        let mut pfds: Vec<libc::pollfd> = fds.iter().map(|fd| libc::pollfd { fd: *fd, events: libc::POLLIN, revents: 0 }).collect();
-        let timeout = if host.queued() { 0 } else if host.busy() { -1 } else { 1000 };
-        let n = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout) };
-        if n < 0 {
-            let e = io::Error::last_os_error();
-            if e.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(e);
-        }
-        host.ready(&|fd| pfds.iter().any(|p| p.fd == fd && p.revents != 0))?;
     }
 }

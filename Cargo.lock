@@ -602,6 +602,7 @@ dependencies = [
  "bar",
  "config",
  "dbus",
+ "files",
  "jpeg",
  "launcher",
  "libc",

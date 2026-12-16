@@ -1,6 +1,6 @@
 [package]
 name = "apps"
-description = "The desktop apps of the davide-wm session, one binary and process each: davide-files (file manager), davide-chooser (the portal's file chooser), davide-tg (Telegram)"
+description = "The desktop apps of the davide-wm session, run inside the compositor: the file manager, the portal's file chooser, tg (Telegram)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

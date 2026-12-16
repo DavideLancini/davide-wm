@@ -580,7 +580,7 @@ impl State {
             idle_inhibitors: HashMap::new(),
             wallpaper: None,
             urgent_ws: HashSet::new(),
-            gpu_ui: false,
+            gpu_ui: true,
             bar: BarSurface { visible: true, ..Default::default() },
             painter: {
                 let mut p = ui::Painter::new();

@@ -1,7 +1,7 @@
-//! The desktop apps of the davide-wm session, each its own binary and
-//! process (`src/bin`): davide-files, the file manager; davide-chooser, the
-//! file chooser behind davide-wm's portal; davide-tg, the Telegram client.
-//! They share the Wayland client (`client`, a `Program` per app), drawing
+//! The desktop apps of the davide-wm session, which run inside the
+//! compositor (`davide-wm`'s `apps.rs`) and draw with its GPU: the file
+//! manager and the file chooser behind its portal (`files`), and tg, the
+//! Telegram client. They share the Wayland client (`client`, a `Program` per app), drawing
 //! (`canvas`, `glyphs`, `theme`), the keyboard, the text field and the
 //! worker.
 

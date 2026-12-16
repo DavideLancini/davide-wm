@@ -1439,7 +1439,12 @@ impl App {
             }
             ipc::Command::Files(path) => {
                 let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
-                self.files_open.push(PathBuf::from(path.unwrap_or(home)));
+                let path = path.unwrap_or(home);
+                let path = if path.contains("://") { files::uri::from_uri(&path) } else { Some(PathBuf::from(path)) };
+                match path {
+                    Some(p) => self.files_open.push(p),
+                    None => return "error: files takes a path or a file: URI\n".into(),
+                }
             }
             ipc::Command::Tg => self.tg_open = true,
             ipc::Command::Term(cwd) => self.term_open.push(terminal::Open { cwd, ..Default::default() }),
@@ -2504,6 +2509,7 @@ fn finish(mut app: App, renderer: Renderer, exe: PathBuf) -> io::Result<Ctx> {
     }
     app.sync_notices();
     bar.send(bar::ToBar::Dnd(notify::dnd()));
+    bar.send(bar::ToBar::Scenes(app.state.gpu_ui));
     app.bar = Some(bar);
     for (id, fd) in app.state.client_fds() {
         ep.add(fd, TOKEN_CLIENT + id as u64)?;

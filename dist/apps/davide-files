@@ -1,0 +1,14 @@
+#!/bin/sh
+# Opens file manager windows in davide-wm: on folders (home without
+# arguments), or on the folders of files, with those selected.
+if [ $# -eq 0 ]; then
+    exec davide-wm msg files
+fi
+for a in "$@"; do
+    case "$a" in
+        *://*) ;;
+        /*) ;;
+        *) a="$PWD/$a" ;;
+    esac
+    davide-wm msg files "$a" || exit 1
+done

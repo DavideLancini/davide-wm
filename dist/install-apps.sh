@@ -1,22 +1,20 @@
 #!/bin/sh
-# Builds the apps (davide-files, davide-chooser, davide-tg) and installs
-# them for the current user: the binaries (copies in ~/7Scripts; the build
-# is removed afterwards), D-Bus activation for FileManager1 and the file
-# chooser davide-wm's portal forwards to, the desktop entries (the file
-# manager's as the folder handler). Only these crates are built: davide-wm
-# itself goes through run.sh.
+# Installs the entries of the apps that run inside davide-wm (the file
+# manager, the file chooser behind its portal, tg): the commands davide-files
+# and davide-tg (copies in ~/7Scripts that ask davide-wm over its socket),
+# the desktop entries (the file manager's as the folder handler). Their D-Bus
+# names (FileManager1, the portal's chooser, tg's) are davide-wm's own now:
+# the activation files of the days they were programs of their own go.
 set -eu
 cd "$(dirname "$0")/.."
-cargo build --release -p apps
 bin="$HOME/7Scripts"
-mkdir -p "$bin" "$HOME/.local/share/dbus-1/services" "$HOME/.local/share/applications"
-for b in davide-files davide-chooser davide-tg; do
-    install -m755 "target/release/$b" "$bin/$b.new"
+mkdir -p "$bin" "$HOME/.local/share/applications"
+for b in davide-files davide-tg; do
+    install -m755 "dist/apps/$b" "$bin/$b.new"
     mv -f "$bin/$b.new" "$bin/$b"
 done
-cargo clean --release -p apps -p files -p tg
-for f in dist/apps/*.service; do
-    sed "s|@BIN@|$bin|" "$f" > "$HOME/.local/share/dbus-1/services/$(basename "$f")"
-done
+rm -f "$bin/davide-chooser" \
+    "$HOME/.local/share/dbus-1/services/org.freedesktop.FileManager1.service" \
+    "$HOME/.local/share/dbus-1/services/org.freedesktop.impl.portal.desktop.davideapps.service"
 cp dist/apps/*.desktop "$HOME/.local/share/applications/"
 xdg-mime default davide-files.desktop inode/directory
