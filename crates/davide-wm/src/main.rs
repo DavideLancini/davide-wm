@@ -165,8 +165,6 @@ struct App {
     backend: Backend,
     /// Started once the environment for spawned programs is set.
     bar: Option<bar::Bar>,
-    /// The bar is painted by the GPU from scenes (`davide-wm msg gpu-ui`).
-    gpu_ui: bool,
     bar_width: u32,
     state: State,
     socket: Socket,
@@ -1356,12 +1354,13 @@ impl App {
             }
             ipc::Command::GpuUi(on) => {
                 if let Some(on) = on {
-                    self.gpu_ui = on;
+                    self.state.gpu_ui = on;
+                    self.state.needs_redraw = true;
                     if let Some(bar) = &self.bar {
                         bar.send(bar::ToBar::Scenes(on));
                     }
                 }
-                return format!("{}\n", if self.gpu_ui { "on" } else { "off" });
+                return format!("{}\n", if self.state.gpu_ui { "on" } else { "off" });
             }
             ipc::Command::Damage(on) => {
                 self.damage_tracking = on;
@@ -1944,7 +1943,6 @@ fn new_app(backend: Backend, state: State, socket: Socket, ipc: ipc::Ipc, main_m
     App {
         backend,
         bar: None,
-        gpu_ui: false,
         bar_width: 0,
         state,
         socket,

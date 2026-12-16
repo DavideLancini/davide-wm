@@ -406,6 +406,7 @@ impl State {
             pointer_dirty: _,
             dead_textures: _,
             painter: _,
+            gpu_ui: _,
         } = self;
         clients.save(e);
         next_client.save(e);

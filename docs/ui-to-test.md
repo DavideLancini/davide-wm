@@ -14,3 +14,11 @@ you switch it on. Close nothing: `davide-wm msg gpu-ui on` is enough, and `off` 
 - [ ] `davide-wm msg gpu-ui off` goes back, with no flicker worth noting.
 - [ ] A screenshot (`davide-wm msg screenshot x.png`) shows the bar in both modes.
 - If a frame is wrong (garbled text, missing icon): note which glyph; the atlas is the likely place.
+
+## The launcher's box (2026-12-16), with `gpu-ui on`
+
+- [ ] Main+Space (or your launcher key): the box looks as before (the search row with its cursor, the rows, the highlighted one).
+- [ ] Typing filters; the arrows move the highlight; the list scrolls when it is longer than the box.
+- [ ] The pickers (clipboard, notifications, power menu, Wi-Fi, Bluetooth…) look and work the same.
+- [ ] Emoji and `=` calculations (the launcher's modes) still show their rows.
+- Cards (notifications, volume indicator, calendar, mixer, password prompt) are still drawn by the CPU: they should not change.

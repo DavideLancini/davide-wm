@@ -18,6 +18,14 @@ mod settings;
 
 pub use settings::{WINDOW_HEIGHT as HEIGHT, WINDOW_WIDTH as WIDTH};
 
+/// The number the launcher's font has in the compositor's painter.
+pub const FACE: u8 = 1;
+
+/// The launcher's font and size, for painting its scenes.
+pub fn face() -> Result<ui::Face, String> {
+    Ok(ui::Face { font: draw::load_font()?, size: settings::FONT_SIZE })
+}
+
 pub enum Outcome {
     Nothing,
     Redraw,
@@ -237,22 +245,38 @@ impl Launcher {
         let mut buf = vec![0u8; (w * h * 4) as usize];
         let area = draw::Box2D { x: 0, y: 0, w, h };
         let offset = self.scroll_offset();
+        let rows = self.rows(offset);
+        draw::draw_window(&mut buf, w, h, &area, &self.font, &self.query, &rows);
+        buf
+    }
+
+    /// The box as a scene, for the GPU (face 1 of the painter: `face()`).
+    pub fn scene(&self) -> ui::Scene {
+        let rows = self.rows(self.scroll_offset());
+        let mut scene = draw::window_scene(settings::WINDOW_WIDTH, settings::WINDOW_HEIGHT, &self.font, &self.query, &rows);
+        scene.ops.iter_mut().for_each(|op| {
+            if let ui::Op::Text { font, .. } = op {
+                *font = FACE;
+            }
+        });
+        scene
+    }
+
+    /// The rows on screen, from `offset`.
+    fn rows(&self, offset: usize) -> Vec<draw::ResultRow<'_>> {
         let label = |idx: usize| -> &str {
             match self.is_special() {
                 true => &self.special[idx].0,
                 false => &self.labels[idx],
             }
         };
-        let rows: Vec<draw::ResultRow> = self
-            .filtered
+        self.filtered
             .iter()
             .skip(offset)
             .take(settings::VISIBLE_RESULTS as usize)
             .enumerate()
             .map(|(i, &idx)| draw::ResultRow { label: label(idx), selected: offset + i == self.selected })
-            .collect();
-        draw::draw_window(&mut buf, w, h, &area, &self.font, &self.query, &rows);
-        buf
+            .collect()
     }
 }
 

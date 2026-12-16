@@ -7,3 +7,4 @@ license.workspace = true
 
 [dependencies]
 fontdue.workspace = true
+ui.workspace = true

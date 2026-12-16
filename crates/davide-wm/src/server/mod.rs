@@ -453,8 +453,10 @@ pub struct State {
     /// Workspaces marked by a desktop notification, until visited.
     pub urgent_ws: HashSet<WsId>,
     pub bar: BarSurface,
-    /// Paints the scenes of the bar (and what follows it).
+    /// Paints the scenes of the bar and the launcher.
     pub painter: ui::Painter,
+    /// They are painted by the GPU from scenes, not from pixels.
+    pub gpu_ui: bool,
     /// The launcher while it is open; it has the keyboard to itself.
     pub launcher: Option<LauncherView>,
     /// Notification popups, top to bottom.
@@ -537,15 +539,18 @@ impl State {
             idle_inhibitors: HashMap::new(),
             wallpaper: None,
             urgent_ws: HashSet::new(),
+            gpu_ui: false,
             bar: BarSurface { visible: true, ..Default::default() },
             painter: {
                 let mut p = ui::Painter::new();
-                // Face 0 is the bar's.
-                match bar::face() {
-                    Ok(face) => {
-                        p.add_face(face);
+                // Face 0 is the bar's, `launcher::FACE` the launcher's.
+                for face in [bar::face(), launcher::face()] {
+                    match face {
+                        Ok(face) => {
+                            p.add_face(face);
+                        }
+                        Err(e) => log!("interface font: {e}"),
                     }
-                    Err(e) => log!("bar font: {e}"),
                 }
                 p
             },
@@ -1401,15 +1406,19 @@ impl State {
             }
         }
         if let Some(l) = &mut self.launcher {
-            if l.dirty {
-                l.dirty = false;
-                let pixels = l.launcher.render();
-                let (w, h) = (launcher::WIDTH as i32, launcher::HEIGHT as i32);
-                l.tex = Some(r.upload(l.tex.take(), w, h, w * 4, &pixels));
-            }
             let rect = l.rect(&self.output);
-            if let Some(t) = &l.tex {
-                r.draw(t, Quad { x: rect.x as f32, y: rect.y as f32, w: rect.w as f32, h: rect.h as f32 }, true);
+            if self.gpu_ui {
+                self.painter.draw(r, &l.launcher.scene(), rect.x, rect.y);
+            } else {
+                if l.dirty {
+                    l.dirty = false;
+                    let pixels = l.launcher.render();
+                    let (w, h) = (launcher::WIDTH as i32, launcher::HEIGHT as i32);
+                    l.tex = Some(r.upload(l.tex.take(), w, h, w * 4, &pixels));
+                }
+                if let Some(t) = &l.tex {
+                    r.draw(t, Quad { x: rect.x as f32, y: rect.y as f32, w: rect.w as f32, h: rect.h as f32 }, true);
+                }
             }
         }
         if let Some(p) = &mut self.prompt {

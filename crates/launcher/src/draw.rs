@@ -108,6 +108,32 @@ pub fn draw_window(
 
 }
 
+/// The box as a scene, laid out as `draw_window` does at the box's own origin.
+/// The text sits where `draw_text` puts it: its `target_bottom` is the last
+/// row of the glyphs' pixels, one above the scene's baseline convention.
+pub fn window_scene(w: u32, h: u32, font: &Font, query: &str, results: &[ResultRow]) -> ui::Scene {
+    let mut scene = ui::Scene::new(w as i32, h as i32, config::BG_COLOR);
+    let row_h = config::ROW_HEIGHT;
+    let rise = glyph_rise(font);
+    let bottom = row_target_bottom(row_h, rise) + 1;
+    scene.text(PAD, bottom, query, config::FG_COLOR, 0);
+    let cursor_x = PAD + text_width(font, query);
+    let cursor_h = config::FONT_SIZE as u32;
+    scene.fill(cursor_x.max(0), ((row_h - cursor_h) / 2 + 2) as i32, 2, cursor_h as i32, config::FG_COLOR);
+    scene.fill(0, row_h as i32 - 1, w as i32, 1, config::BORDER_COLOR);
+    for (i, row) in results.iter().enumerate() {
+        let y0 = row_h * (1 + i as u32);
+        if y0 >= h {
+            break;
+        }
+        if row.selected {
+            scene.fill(0, y0 as i32, w as i32, row_h as i32, config::SELECTED_BG_COLOR);
+        }
+        scene.text(PAD, y0 as i32 + bottom, row.label, config::FG_COLOR, 0);
+    }
+    scene
+}
+
 fn draw_search_row(
     buf: &mut [u8],
     stride: usize,
@@ -243,6 +269,25 @@ pub fn draw_text(
             }
         }
         x += metrics.advance_width.ceil() as i32;
+    }
+}
+
+#[cfg(test)]
+mod scene_tests {
+    use super::*;
+
+    /// The scene, rasterised, is the box `draw_window` makes.
+    #[test]
+    fn the_scene_is_the_box() {
+        let font = load_font().unwrap();
+        let (w, h) = (600u32, 160u32);
+        let rows = [ResultRow { label: "gpqjy Applications gnome", selected: false }, ResultRow { label: "Firefox Telegram Signal", selected: true }, ResultRow { label: "Terminale", selected: false }];
+        let mut drawn = vec![0u8; (w * h * 4) as usize];
+        draw_window(&mut drawn, w, h, &Box2D { x: 0, y: 0, w, h }, &font, "search gxyz", &rows);
+        let scene = window_scene(w, h, &font, "search gxyz", &rows);
+        let raster = ui::cpu::raster(&scene, &[ui::Face { font: load_font().unwrap(), size: config::FONT_SIZE }]);
+        let off = drawn.iter().zip(&raster).filter(|(a, b)| (**a as i32 - **b as i32).abs() > 1).count();
+        assert_eq!(off, 0, "{off} bytes differ");
     }
 }
 
