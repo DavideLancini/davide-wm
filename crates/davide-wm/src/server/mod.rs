@@ -258,6 +258,8 @@ pub struct BarSurface {
     pub height: i32,
     pub visible: bool,
     pub tex: Option<Texture>,
+    /// The bar as a scene, when the GPU paints it (`tex` is then empty).
+    pub scene: Option<ui::Scene>,
     /// Last snapshot sent to the bar thread, to send only changes.
     pub sent: Option<(Vec<bar::WsEntry>, Vec<bar::Client>)>,
 }
@@ -451,6 +453,8 @@ pub struct State {
     /// Workspaces marked by a desktop notification, until visited.
     pub urgent_ws: HashSet<WsId>,
     pub bar: BarSurface,
+    /// Paints the scenes of the bar (and what follows it).
+    pub painter: ui::Painter,
     /// The launcher while it is open; it has the keyboard to itself.
     pub launcher: Option<LauncherView>,
     /// Notification popups, top to bottom.
@@ -534,6 +538,17 @@ impl State {
             wallpaper: None,
             urgent_ws: HashSet::new(),
             bar: BarSurface { visible: true, ..Default::default() },
+            painter: {
+                let mut p = ui::Painter::new();
+                // Face 0 is the bar's.
+                match bar::face() {
+                    Ok(face) => {
+                        p.add_face(face);
+                    }
+                    Err(e) => log!("bar font: {e}"),
+                }
+                p
+            },
             launcher: None,
             notices: Vec::new(),
             osd: None,
@@ -1061,14 +1076,27 @@ impl State {
     /// True when a point falls on the visible bar (not covered by a fullscreen window).
     pub fn in_bar(&self, y: f64) -> bool {
         let covered = self.workspaces.get(&workspaces::focused_ws(self)).is_some_and(|w| matches!(w.fullscreen, Some((_, wm::FsMode::Fullscreen))));
-        self.bar.visible && self.bar.tex.is_some() && y < self.bar.height as f64 && !covered
+        self.bar.visible && (self.bar.tex.is_some() || self.bar.scene.is_some()) && y < self.bar.height as f64 && !covered
     }
 
     pub fn set_bar_frame(&mut self, r: &mut Renderer, width: u32, height: u32, pixels: &[u8]) {
         let old = self.bar.tex.take();
         self.bar.tex = Some(r.upload(old, width as i32, height as i32, width as i32 * 4, pixels));
+        self.bar.scene = None;
         if self.bar.visible {
             self.damage(Rect::new(0, 0, width as i32, height as i32));
+        }
+    }
+
+    /// The bar as a scene: the GPU paints it each frame.
+    pub fn set_bar_scene(&mut self, r: &mut Renderer, scene: ui::Scene) {
+        if let Some(t) = self.bar.tex.take() {
+            r.destroy_texture(t);
+        }
+        let (w, h) = (scene.width, scene.height);
+        self.bar.scene = Some(scene);
+        if self.bar.visible {
+            self.damage(Rect::new(0, 0, w, h));
         }
     }
 
@@ -1340,6 +1368,8 @@ impl State {
         self.draw_background(r);
         if let Some(t) = self.bar.tex.as_ref().filter(|_| self.bar.visible) {
             r.draw(t, Quad { x: 0.0, y: 0.0, w: t.width as f32, h: t.height as f32 }, true);
+        } else if let (Some(scene), true) = (self.bar.scene.as_ref(), self.bar.visible) {
+            self.painter.draw(r, scene, 0, 0);
         }
         for (i, (key, rect)) in self.layout.clone().into_iter().enumerate() {
             if i == self.special_start {

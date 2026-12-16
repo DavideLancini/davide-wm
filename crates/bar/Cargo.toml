@@ -9,4 +9,5 @@ license.workspace = true
 libc.workspace = true
 dbus.workspace = true
 fontdue.workspace = true
+ui.workspace = true
 ureq.workspace = true

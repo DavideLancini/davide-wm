@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 launcher.workspace = true
 bar.workspace = true
+ui.workspace = true
 state.workspace = true
 config.workspace = true
 dbus.workspace = true

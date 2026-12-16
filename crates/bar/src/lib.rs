@@ -23,6 +23,11 @@ use std::sync::{mpsc, Arc};
 
 use event_loop::EventFd;
 
+/// The bar's font and its size, for painting the scenes it sends.
+pub fn face() -> Result<ui::Face, String> {
+    Ok(ui::Face { font: draw::load_font()?, size: settings::FONT_SIZE })
+}
+
 /// One workspace as the compositor sees it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WsEntry {
@@ -74,6 +79,8 @@ pub enum ToBar {
     MixerClosed,
     /// Make this sink the default output.
     SetOutput(String),
+    /// Send the bar as scenes for the GPU to paint, not as pixels.
+    Scenes(bool),
 }
 
 /// A sink or a source, as the mixer shows it.
@@ -152,6 +159,8 @@ pub enum FromBar {
     /// A new frame: `pixels` is `width * height` ARGB8888 little endian
     /// (bytes B, G, R, A), stride `width * 4`.
     Frame { width: u32, height: u32, pixels: Vec<u8> },
+    /// The same frame as a scene, when the compositor asked for scenes.
+    Scene(ui::Scene),
     /// A workspace entry was clicked.
     Workspace { id: i32, name: String },
     /// Focus the window of this app (case-insensitive app id match).

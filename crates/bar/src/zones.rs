@@ -103,6 +103,11 @@ impl Zones {
         self.clickable.regions = regions;
     }
 
+    /// The cached content as a scene, for the GPU to paint.
+    pub fn scene(&self, font: &fontdue::Font, width: u32, height: u32) -> ui::Scene {
+        draw::bar_scene(width, height, font, &self.left, &self.left_colors, &self.right, &self.right_colors)
+    }
+
     /// Draws the cached content into a fresh `width * height` ARGB8888 buffer.
     pub fn render(&self, font: &fontdue::Font, width: u32, height: u32) -> Vec<u8> {
         let mut pixels = vec![0u8; width as usize * height as usize * 4];

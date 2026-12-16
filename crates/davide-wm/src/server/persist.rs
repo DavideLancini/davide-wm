@@ -405,6 +405,7 @@ impl State {
             hw_cursor: _,
             pointer_dirty: _,
             dead_textures: _,
+            painter: _,
         } = self;
         clients.save(e);
         next_client.save(e);

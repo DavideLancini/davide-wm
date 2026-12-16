@@ -86,6 +86,8 @@ pub enum Command {
     Dnd(Option<bool>),
     /// Partial redraws on (default) or off, for debugging.
     Damage(bool),
+    /// The bar painted by the GPU from scenes, or from pixels; None asks which.
+    GpuUi(Option<bool>),
     /// The cursor on its own plane (default) or drawn in the scene.
     HwCursor(bool),
     /// Shows the night light mode, or sets it: on, off, auto.
@@ -161,13 +163,18 @@ fn parse(line: &str) -> Result<Command, String> {
             _ => Err("dnd takes on or off".into()),
         },
         "damage" if arg == "on" || arg == "off" => Ok(Command::Damage(arg == "on")),
+        "gpu-ui" => match arg {
+            "" => Ok(Command::GpuUi(None)),
+            "on" | "off" => Ok(Command::GpuUi(Some(arg == "on"))),
+            _ => Err("gpu-ui takes on or off".into()),
+        },
         "cursor" if arg == "hw" || arg == "sw" => Ok(Command::HwCursor(arg == "hw")),
         "night" => Ok(Command::Night((!arg.is_empty()).then(|| arg.to_string()))),
         "term" => Ok(Command::Term((!arg.is_empty()).then(|| arg.to_string()))),
         "term-run" if !arg.is_empty() => Ok(Command::TermRun(arg.to_string())),
         "clipboard-import" if !arg.is_empty() => Ok(Command::ClipboardImport(arg.to_string())),
         "exit" => Ok(Command::Exit),
-        _ => Err("commands: workspace <1-41|chat|special>, exec <cmd>, close, windows, focus-app <app-id>, upgrade, pointer <x> <y>, click, press, release, key <code>..., focused, blank, wake, screensaver [cycle|on|off|auto|<secs>], lid-inhibit [toggle], outputs, clipboard, notifications, screenshot <file.png>, cast [window], cast-stop <id>, lock, dnd [on|off], damage on|off, cursor hw|sw, night [on|off|auto], term [dir], term-run <cmd>, clipboard-import <file>, exit".into()),
+        _ => Err("commands: workspace <1-41|chat|special>, exec <cmd>, close, windows, focus-app <app-id>, upgrade, pointer <x> <y>, click, press, release, key <code>..., focused, blank, wake, screensaver [cycle|on|off|auto|<secs>], lid-inhibit [toggle], outputs, clipboard, notifications, screenshot <file.png>, cast [window], cast-stop <id>, lock, dnd [on|off], damage on|off, cursor hw|sw, night [on|off|auto], gpu-ui [on|off], term [dir], term-run <cmd>, clipboard-import <file>, exit".into()),
     }
 }
 

@@ -1,0 +1,10 @@
+[package]
+name = "ui"
+description = "Interface scenes: what the bar, the launcher and the cards draw, as rectangles and text, painted by the GPU (or by the CPU, for tests)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fontdue.workspace = true
+render.workspace = true

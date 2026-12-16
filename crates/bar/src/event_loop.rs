@@ -167,6 +167,8 @@ struct Loop<'a> {
     next_spotify: Instant,
     /// Width of the last frame sent; None forces the next one out.
     rendered: Option<u32>,
+    /// Frames go out as scenes, not as pixels.
+    scenes: bool,
 }
 
 impl<'a> Loop<'a> {
@@ -202,6 +204,7 @@ impl<'a> Loop<'a> {
             next_mega: Instant::now(),
             next_spotify: Instant::now() + crate::modules::spotify::NowPlaying::poll_interval(),
             rendered: None,
+            scenes: false,
         };
         this.ctl(libc::EPOLL_CTL_ADD, link.wake.raw(), TAG_WAKE)?;
         this.ctl(libc::EPOLL_CTL_ADD, this.timer.as_raw_fd(), TAG_TICK)?;
@@ -370,6 +373,11 @@ impl<'a> Loop<'a> {
                 snap.width = Some(width);
                 true
             }
+            ToBar::Scenes(on) => {
+                self.scenes = on;
+                self.rendered = None;
+                true
+            }
             ToBar::Workspaces(list) => {
                 snap.workspaces = list;
                 true
@@ -491,8 +499,11 @@ impl<'a> Loop<'a> {
         if !changed && self.rendered == Some(width) {
             return;
         }
-        let pixels = self.zones.render(self.font, width, self.height);
         self.rendered = Some(width);
+        if self.scenes {
+            return self.link.send(FromBar::Scene(self.zones.scene(self.font, width, self.height)));
+        }
+        let pixels = self.zones.render(self.font, width, self.height);
         self.link.send(FromBar::Frame { width, height: self.height, pixels });
     }
 }

@@ -146,6 +146,23 @@ pub fn draw_bar(
     draw_zone(buf, stride, width, height, font, anchor, base, right, right_colors);
 }
 
+/// The bar as a scene: what `draw_bar` paints, as a background, and a line of
+/// text for each widget.
+pub fn bar_scene(width: u32, height: u32, font: &Font, left: &str, left_colors: &[u32], right: &str, right_colors: &[u32]) -> ui::Scene {
+    let mut scene = ui::Scene::new(width as i32, height as i32, settings::BG_COLOR);
+    let base = baseline(font, height);
+    let anchor = right_anchor(font, width, right);
+    for (start, text, colors) in [(settings::PAD, left, left_colors), (anchor, right, right_colors)] {
+        if text.is_empty() {
+            continue;
+        }
+        for (i, (segment, x)) in text.split(crate::modules::layout::SEP).zip(segment_positions(font, start, text)).enumerate() {
+            scene.text(x, base, segment, colors.get(i).copied().unwrap_or(settings::FG_COLOR), 0);
+        }
+    }
+    scene
+}
+
 /// Draws one zone from `start_x`, each widget in its own colour.
 #[allow(clippy::too_many_arguments)]
 fn draw_zone(
@@ -327,6 +344,27 @@ fn draw_line(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The bar's scene, drawn by the scene's own rasteriser, is the bar
+    /// `draw_bar` makes (glyphs that touch may blend differently at their
+    /// edges: `draw_bar` always blends with the background).
+    #[test]
+    fn the_scene_is_the_bar() {
+        let font = load_font().unwrap();
+        let (width, height) = (1400u32, settings::bar_height(&font));
+        let left = format!("1{s}2{s}3{s}chat", s = crate::modules::layout::SEP);
+        let right = format!("\u{f2c9} 51°C{s}65% 3.1G{s}18:00", s = crate::modules::layout::SEP);
+        let (lc, rc) = ([0xa0b7e6u32, 0xffe07a, 0xa0b7e6, 0xa0b7e6], [0x9f75e6u32, 0xe69e74, 0x8ac4e6]);
+        let mut drawn = vec![0u8; (width * height * 4) as usize];
+        draw_bar(&mut drawn, width, height, &font, &left, &lc, &right, &rc);
+        let scene = bar_scene(width, height, &font, &left, &lc, &right, &rc);
+        assert_eq!(scene.ops.len(), 4 + 3);
+        let faces = [ui::Face { font: load_font().unwrap(), size: settings::FONT_SIZE }];
+        let raster = ui::cpu::raster(&scene, &faces);
+        let off = drawn.iter().zip(&raster).filter(|(a, b)| (**a as i32 - **b as i32).abs() > 1).count();
+        assert!(off < 60, "{off} bytes differ");
+        assert!(drawn.iter().any(|b| *b > 0x80));
+    }
 
     fn lit_columns(buf: &[u8], width: u32, height: u32) -> Vec<usize> {
         let stride = (width * 4) as usize;
