@@ -1311,6 +1311,8 @@ mod tests {
         let mut a = Client::with_stream(ours, Tg::default()).unwrap();
         (a.compositor, a.wm_base, a.shm) = (100, 101, 102);
         let mut s = State::default();
+        let mut gpu = render::Renderer::new("/dev/dri/renderD128").ok();
+        let mut shapes = ui::Shapes::new();
         a.request(Open);
         let surface = a.app.windows[0].surface;
         a.app.set_pending(a.app.windows[0].toplevel(), (1100, 760));
@@ -1370,6 +1372,19 @@ mod tests {
             a.draw_tg(&mut Canvas::new(&mut px, 1100, 760), surface, true);
             let rgba: Vec<u8> = px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();
             std::fs::write(out.join(format!("{name}.png")), files::png::encode(1100, 760, &rgba, &[])).unwrap();
+            // The GPU draws the same window: close to the CPU's, edge for edge.
+            if let Some(r) = gpu.as_mut() {
+                let target = r.create_target(1100, 760, 0).expect("target");
+                r.begin(&target, [0.0, 0.0, 0.0, 1.0]);
+                a.draw_tg(&mut Canvas::gpu(ui::Brush::new(r, &mut shapes, 0, 0, 1100, 760), 1100, 760), surface, true);
+                r.finish();
+                let on_gpu = r.read_target(&target);
+                r.destroy_target(target);
+                let far = px.iter().zip(on_gpu.chunks(4)).filter(|(c, g)| (0..3).any(|k| (((**c >> (16 - 8 * k)) & 0xff) as i32 - g[k] as i32).abs() > 48)).count();
+                let shot: Vec<u8> = on_gpu.chunks(4).flat_map(|p| [p[0], p[1], p[2], 255]).collect();
+                std::fs::write(out.join(format!("{name}-gpu.png")), files::png::encode(1100, 760, &shot, &[])).unwrap();
+                assert!(far * 50 < px.len(), "{name}: {far} pixels differ a lot on the GPU");
+            }
         }
     }
 

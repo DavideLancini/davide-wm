@@ -261,8 +261,11 @@ struct App {
     term_watched: HashMap<RawFd, u64>,
     /// Folders the file manager is asked to show.
     files_open: Vec<PathBuf>,
-    /// The apps' fds in the epoll set.
+    /// The apps' fds in the epoll set, and their connections to the server.
     apps_watched: HashSet<RawFd>,
+    apps_clients: HashSet<ClientId>,
+    /// tg is asked for.
+    tg_open: bool,
     /// When the apps last failed: they start again a little later.
     apps_failed: Option<Instant>,
 }
@@ -1438,6 +1441,7 @@ impl App {
                 let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
                 self.files_open.push(PathBuf::from(path.unwrap_or(home)));
             }
+            ipc::Command::Tg => self.tg_open = true,
             ipc::Command::Term(cwd) => self.term_open.push(terminal::Open { cwd, ..Default::default() }),
             ipc::Command::TermRun(cmd) => self.term_open.push(terminal::Open { cwd: None, cmd: Some(cmd), hold: false }),
             ipc::Command::ClipboardImport(path) => {
@@ -2054,6 +2058,8 @@ fn new_app(backend: Backend, state: State, socket: Socket, ipc: ipc::Ipc, main_m
         term_watched: HashMap::new(),
         files_open: Vec::new(),
         apps_watched: HashSet::new(),
+        apps_clients: HashSet::new(),
+        tg_open: false,
         apps_failed: None,
     }
 }
@@ -2235,13 +2241,27 @@ impl App {
                 log!("the apps panicked: dropped, to start again");
                 self.apps_failed = Some(Instant::now());
                 // Its connection closes with it; the server forgets the windows.
-                if let Some(c) = self.state.clients.get_mut(&a.client) {
-                    c.dead = true;
+                for id in a.clients() {
+                    if let Some(c) = self.state.clients.get_mut(&id) {
+                        c.dead = true;
+                    }
                 }
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(a)));
                 T::default()
             }
         }
+    }
+
+    /// Drops the apps and their windows; they start again later.
+    fn drop_apps(&mut self) {
+        if let Some(a) = self.state.apps.take() {
+            for id in a.clients() {
+                if let Some(c) = self.state.clients.get_mut(&id) {
+                    c.dead = true;
+                }
+            }
+        }
+        self.apps_failed = Some(Instant::now());
     }
 
     /// Starts the apps when they are wanted, hands them the work asked for,
@@ -2251,8 +2271,6 @@ impl App {
         if self.state.apps.is_none() && retry {
             match apps::Apps::start(&mut self.state) {
                 Ok(a) => {
-                    let id = a.client;
-                    ep.add(self.state.clients[&id].conn.raw_fd(), TOKEN_CLIENT + id as u64)?;
                     self.state.apps = Some(a);
                     self.apps_failed = None;
                 }
@@ -2264,12 +2282,7 @@ impl App {
         }
         if self.state.apps.as_ref().is_some_and(|a| a.poisoned.get()) {
             log!("an app panicked while drawing: dropped, to start again");
-            if let Some(a) = self.state.apps.take() {
-                if let Some(c) = self.state.clients.get_mut(&a.client) {
-                    c.dead = true;
-                }
-            }
-            self.apps_failed = Some(Instant::now());
+            self.drop_apps();
         }
         let paths = std::mem::take(&mut self.files_open);
         if self.state.apps.is_none() && !paths.is_empty() {
@@ -2277,14 +2290,27 @@ impl App {
             for p in paths {
                 self.spawn(&format!("davide-files {}", terminal::shell_quote(&p.to_string_lossy())));
             }
-        } else {
+        } else if !paths.is_empty() {
             self.with_apps(|a, _| a.show(paths));
+        }
+        if std::mem::take(&mut self.tg_open) {
+            if self.state.apps.is_none() {
+                self.spawn("davide-tg");
+            } else if let Some(Err(e)) = self.with_apps(|a, s| Some(a.open_tg(s))) {
+                log!("tg: {e}");
+            }
         }
         self.with_apps(|a, s| a.pump(s));
         if self.state.apps.is_none() {
             // Closed with the apps: epoll forgot them.
             self.apps_watched.clear();
+            self.apps_clients.clear();
         }
+        let clients: HashSet<ClientId> = self.state.apps.as_ref().map(|a| a.clients().into_iter().collect()).unwrap_or_default();
+        for id in clients.difference(&self.apps_clients) {
+            ep.add(self.state.clients[id].conn.raw_fd(), TOKEN_CLIENT + *id as u64)?;
+        }
+        self.apps_clients = clients;
         let wanted: HashSet<RawFd> = self.state.apps.as_ref().map(|a| a.fds().into_iter().collect()).unwrap_or_default();
         for fd in self.apps_watched.difference(&wanted) {
             ep.delete(*fd);
@@ -2293,6 +2319,9 @@ impl App {
             ep.add(*fd, TOKEN_APPS + *fd as u64)?;
         }
         self.apps_watched = wanted;
+        if let Some(a) = &mut self.state.apps {
+            a.bury();
+        }
         Ok(())
     }
 
@@ -2934,12 +2963,7 @@ fn run_loop(ctx: &mut Ctx) -> io::Result<()> {
                     let fd = (t - TOKEN_APPS) as RawFd;
                     if let Some(Err(e)) = app.with_apps(|a, s| Some(a.ready(s, Some(fd)))) {
                         log!("apps: {e}");
-                        app.apps_failed = Some(Instant::now());
-                        if let Some(a) = app.state.apps.take() {
-                            if let Some(c) = app.state.clients.get_mut(&a.client) {
-                                c.dead = true;
-                            }
-                        }
+                        app.drop_apps();
                     }
                 }
                 TOKEN_TERM => {

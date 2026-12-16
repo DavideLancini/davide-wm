@@ -94,6 +94,8 @@ pub enum Command {
     Night(Option<String>),
     /// Opens a built-in terminal, in a directory if given.
     Term(Option<String>),
+    /// Opens tg, the Telegram client, or its window if it is open.
+    Tg,
     /// Opens a file manager window on a folder (a file: on its folder), home
     /// without one.
     Files(Option<String>),
@@ -173,6 +175,7 @@ fn parse(line: &str) -> Result<Command, String> {
         },
         "cursor" if arg == "hw" || arg == "sw" => Ok(Command::HwCursor(arg == "hw")),
         "night" => Ok(Command::Night((!arg.is_empty()).then(|| arg.to_string()))),
+        "tg" => Ok(Command::Tg),
         "files" => Ok(Command::Files((!arg.is_empty()).then(|| arg.to_string()))),
         "term" => Ok(Command::Term((!arg.is_empty()).then(|| arg.to_string()))),
         "term-run" if !arg.is_empty() => Ok(Command::TermRun(arg.to_string())),

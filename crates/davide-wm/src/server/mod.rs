@@ -1592,7 +1592,7 @@ impl State {
         } else if let (Content::Term, Some(terms)) = (&s.content, &self.terms) {
             terms.draw(r, key.id, x, y, self.focus == Some(key));
         } else if let (Content::App, Some(apps)) = (&s.content, &self.apps) {
-            apps.draw(r, &mut self.shapes.borrow_mut(), key.id, x, y, self.focus == Some(key));
+            apps.draw(r, &mut self.shapes.borrow_mut(), key, x, y, self.focus == Some(key));
         }
         for (k, o) in s.above.iter().filter_map(child) {
             self.draw_tree(r, k, o);

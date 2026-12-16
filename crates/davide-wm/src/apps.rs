@@ -8,38 +8,85 @@
 //! names it serves) are watched by the compositor's own loop. A panic in the
 //! app drops it and its windows; it starts again at the next request.
 
+use std::cell::Cell;
 use std::io;
 use std::os::fd::{OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 
-use apps::client::{Client, Host, Service};
+use apps::client::{Client, Host, Program, Service};
 use apps::files::service::{show, Chooser, Manager};
 use apps::files::Files;
+use apps::tg::service::TgBus;
+use apps::tg::{Open, Tg};
 use render::Renderer;
 
 use crate::server::{ClientId, SKey, State};
 
+/// What the compositor asks of an app, whatever it is.
+trait Embedded {
+    fn fds(&self) -> Vec<RawFd>;
+    fn ready(&mut self, fd: Option<RawFd>) -> io::Result<()>;
+    fn pump(&mut self) -> bool;
+    fn take_shown(&mut self) -> Vec<(u32, (i32, i32))>;
+    fn draw(&self, r: &mut Renderer, shapes: &mut ui::Shapes, surface: u32, x: i32, y: i32, focused: bool);
+}
+
+impl<A: Program> Embedded for Host<A> {
+    fn fds(&self) -> Vec<RawFd> {
+        Host::fds(self)
+    }
+
+    fn ready(&mut self, fd: Option<RawFd>) -> io::Result<()> {
+        Host::ready(self, &|f| Some(f) == fd)
+    }
+
+    fn pump(&mut self) -> bool {
+        Host::pump(self)
+    }
+
+    fn take_shown(&mut self) -> Vec<(u32, (i32, i32))> {
+        std::mem::take(&mut self.shown)
+    }
+
+    fn draw(&self, r: &mut Renderer, shapes: &mut ui::Shapes, surface: u32, x: i32, y: i32, focused: bool) {
+        Host::draw(self, r, shapes, surface, x, y, focused)
+    }
+}
+
+/// A host and its connection's id on the server.
+struct Slot<A: Program> {
+    host: Host<A>,
+    client: ClientId,
+}
+
 pub struct Apps {
-    pub files: Host<Files>,
-    /// Our id as a client of the server.
-    pub client: ClientId,
+    files: Slot<Files>,
+    tg: Option<Slot<Tg>>,
+    /// tg after it ended, kept open until the event loop stopped watching it
+    /// (its descriptors' numbers must not be reused before).
+    buried: Vec<Slot<Tg>>,
     /// An app panicked while drawing: to be dropped by the main loop.
-    pub poisoned: std::cell::Cell<bool>,
+    pub poisoned: Cell<bool>,
+}
+
+/// A connection to the server for an app, and its end for the server.
+fn connect(s: &mut State) -> io::Result<(UnixStream, ClientId)> {
+    let (ours, theirs) = UnixStream::pair()?;
+    ours.set_nonblocking(true)?;
+    theirs.set_nonblocking(true)?;
+    Ok((ours, s.add_client(OwnedFd::from(theirs))))
 }
 
 impl Apps {
-    /// Connects the apps' client to the server and takes the bus names.
+    /// The file manager, with the bus names it serves.
     pub fn start(s: &mut State) -> io::Result<Apps> {
         Apps::start_with(s, true)
     }
 
     /// `Apps::start`, with or without the bus names (tests go without).
     pub fn start_with(s: &mut State, bus: bool) -> io::Result<Apps> {
-        let (ours, theirs) = UnixStream::pair()?;
-        ours.set_nonblocking(true)?;
-        theirs.set_nonblocking(true)?;
-        let client = s.add_client(OwnedFd::from(theirs));
+        let (ours, client) = connect(s)?;
         let mut services: Vec<Box<dyn Service<Files>>> = Vec::new();
         if bus {
             match Manager::start(&[]) {
@@ -53,45 +100,109 @@ impl Apps {
                 Err(e) => log!("file chooser: no session bus ({e})"),
             }
         }
-        let files = Host::new(Client::with_stream(ours, Files::default())?, services, true)?;
-        Ok(Apps { files, client, poisoned: std::cell::Cell::new(false) })
+        let host = Host::new(Client::with_stream(ours, Files::default())?, services, true)?;
+        Ok(Apps { files: Slot { host, client }, tg: None, buried: Vec::new(), poisoned: Cell::new(false) })
+    }
+
+    /// Starts tg if it is not running, and asks it for its window.
+    pub fn open_tg(&mut self, s: &mut State) -> io::Result<()> {
+        if self.tg.is_none() {
+            let (ours, client) = connect(s)?;
+            let mut services: Vec<Box<dyn Service<Tg>>> = Vec::new();
+            match TgBus::start() {
+                Ok(Some(b)) => services.push(Box::new(b)),
+                Ok(None) => {}
+                Err(e) => log!("tg: no session bus ({e})"),
+            }
+            let host = Host::new(Client::with_stream(ours, Tg::default())?, services, true)?;
+            self.tg = Some(Slot { host, client });
+        }
+        if let Some(t) = &mut self.tg {
+            t.host.client.request(Open);
+        }
+        Ok(())
     }
 
     /// Windows on these folders (a file shows in its folder, selected).
     pub fn show(&mut self, paths: Vec<PathBuf>) {
         for r in show(paths, false) {
-            self.files.client.request(r);
+            self.files.host.client.request(r);
         }
     }
 
-    /// The descriptors to watch: the connection, the worker, the timer, the bus names.
+    /// Their ids as clients of the server.
+    pub fn clients(&self) -> Vec<ClientId> {
+        std::iter::once(self.files.client).chain(self.tg.as_ref().map(|t| t.client)).collect()
+    }
+
+    fn hosts(&mut self) -> Vec<(ClientId, &mut dyn Embedded)> {
+        let mut v: Vec<(ClientId, &mut dyn Embedded)> = vec![(self.files.client, &mut self.files.host)];
+        if let Some(t) = &mut self.tg {
+            v.push((t.client, &mut t.host));
+        }
+        v
+    }
+
+    /// The descriptors to watch: the connections, the workers, the timers,
+    /// the bus names.
     pub fn fds(&self) -> Vec<RawFd> {
-        self.files.fds()
-    }
-
-    /// What is ready among `fd`, and what changed on screen: the windows to
-    /// show, their sizes taken by the server.
-    pub fn ready(&mut self, s: &mut State, fd: Option<RawFd>) -> io::Result<()> {
-        self.files.ready(&|f| Some(f) == fd)?;
-        self.pump(s);
-        Ok(())
-    }
-
-    /// The jobs, the bus, the windows to show.
-    pub fn pump(&mut self, s: &mut State) {
-        let changed = self.files.pump();
-        for (surface, (w, h)) in self.files.shown.drain(..) {
-            let key = SKey { client: self.client, id: surface };
-            s.set_app_content(key, w, h);
-            s.damage_surface(key);
+        let mut fds = self.files.host.fds();
+        if let Some(t) = &self.tg {
+            fds.extend(t.host.fds());
         }
-        if changed {
+        fds
+    }
+
+    /// What is ready on `fd`, and what changed on screen.
+    pub fn ready(&mut self, s: &mut State, fd: Option<RawFd>) -> io::Result<()> {
+        let mut result = Ok(());
+        for (_, h) in self.hosts() {
+            if fd.is_none_or(|fd| h.fds().contains(&fd)) {
+                result = result.and(h.ready(fd));
+            }
+        }
+        self.pump(s);
+        result
+    }
+
+    /// The jobs, the bus, the windows to show; tg's end, once it has no
+    /// window for a while.
+    pub fn pump(&mut self, s: &mut State) {
+        let mut redraw = false;
+        for (client, h) in self.hosts() {
+            redraw |= h.pump();
+            for (surface, (w, h)) in h.take_shown() {
+                let key = SKey { client, id: surface };
+                s.set_app_content(key, w, h);
+                s.damage_surface(key);
+            }
+        }
+        if self.tg.as_mut().is_some_and(|t| t.host.expired()) {
+            if let Some(t) = self.tg.take() {
+                if let Some(c) = s.clients.get_mut(&t.client) {
+                    c.dead = true;
+                }
+                self.buried.push(t);
+                redraw = true;
+            }
+        }
+        if redraw {
             s.needs_redraw = true;
         }
     }
 
-    pub fn draw(&self, r: &mut Renderer, shapes: &mut ui::Shapes, surface: u32, x: i32, y: i32, focused: bool) {
-        let drawn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.files.draw(r, shapes, surface, x, y, focused)));
+    /// Lets go of what ended, once the event loop stopped watching it.
+    pub fn bury(&mut self) {
+        self.buried.clear();
+    }
+
+    pub fn draw(&self, r: &mut Renderer, shapes: &mut ui::Shapes, key: SKey, x: i32, y: i32, focused: bool) {
+        let host: &dyn Embedded = match (&self.tg, key.client) {
+            (Some(t), c) if c == t.client => &t.host,
+            (_, c) if c == self.files.client => &self.files.host,
+            _ => return,
+        };
+        let drawn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| host.draw(r, shapes, key.id, x, y, focused)));
         if drawn.is_err() {
             self.poisoned.set(true);
         }
@@ -121,7 +232,9 @@ mod tests {
         for _ in 0..rounds {
             let mut apps = s.apps.take().expect("apps");
             apps.pump(s);
-            s.dispatch_client(apps.client);
+            for id in apps.clients() {
+                s.dispatch_client(id);
+            }
             s.flush_clients();
             for fd in apps.fds() {
                 apps.ready(s, Some(fd)).expect("apps");
@@ -159,7 +272,7 @@ mod tests {
         let mut apps = Apps::start_with(&mut s, false).expect("apps");
         apps.show(vec![dir.clone()]);
         s.apps = Some(apps);
-        let find = |s: &State| s.surfaces.iter().find(|(k, sf)| Some(k.client) == s.apps.as_ref().map(|a| a.client) && matches!(sf.content, Content::App)).map(|(k, sf)| (*k, sf.size));
+        let find = |s: &State| s.surfaces.iter().find(|(k, sf)| s.apps.as_ref().is_some_and(|a| a.clients().contains(&k.client)) && matches!(sf.content, Content::App)).map(|(k, sf)| (*k, sf.size));
         let mut shown = None;
         for _ in 0..300 {
             settle(&mut s, 1);
