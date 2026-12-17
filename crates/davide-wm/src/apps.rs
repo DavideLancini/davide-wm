@@ -20,6 +20,7 @@ use apps::files::Files;
 use apps::tg::service::TgBus;
 use apps::tg::{Open, Tg};
 use apps::contacts::{Contacts, Open as OpenContacts};
+use apps::mail::{Mail, Open as OpenMail};
 use apps::wa::{Open as OpenWa, Wa};
 use render::Renderer;
 
@@ -67,6 +68,7 @@ pub struct Apps {
     tg: Option<Slot<Tg>>,
     wa: Option<Slot<Wa>>,
     contacts: Option<Slot<Contacts>>,
+    mail: Option<Slot<Mail>>,
     /// tg and wa after they ended, kept open until the event loop stopped watching it
     /// (its descriptors' numbers must not be reused before).
     buried: Vec<Box<dyn std::any::Any>>,
@@ -105,7 +107,7 @@ impl Apps {
             }
         }
         let host = Host::new(Client::with_stream(ours, Files::default())?, services, true)?;
-        Ok(Apps { files: Slot { host, client }, tg: None, wa: None, contacts: None, buried: Vec::new(), poisoned: Cell::new(false) })
+        Ok(Apps { files: Slot { host, client }, tg: None, wa: None, contacts: None, mail: None, buried: Vec::new(), poisoned: Cell::new(false) })
     }
 
     /// Starts tg if it is not running, and asks it for its window.
@@ -153,6 +155,19 @@ impl Apps {
         Ok(())
     }
 
+    /// Starts mail if it is not running, and asks it for its window.
+    pub fn open_mail(&mut self, s: &mut State) -> io::Result<()> {
+        if self.mail.is_none() {
+            let (ours, client) = connect(s)?;
+            let host = Host::new(Client::with_stream(ours, Mail::default())?, Vec::new(), true)?;
+            self.mail = Some(Slot { host, client });
+        }
+        if let Some(m) = &mut self.mail {
+            m.host.client.request(OpenMail);
+        }
+        Ok(())
+    }
+
     /// Windows on these folders (a file shows in its folder, selected).
     pub fn show(&mut self, paths: Vec<PathBuf>) {
         for r in show(paths, false) {
@@ -162,7 +177,7 @@ impl Apps {
 
     /// Their ids as clients of the server.
     pub fn clients(&self) -> Vec<ClientId> {
-        std::iter::once(self.files.client).chain(self.tg.as_ref().map(|t| t.client)).chain(self.wa.as_ref().map(|w| w.client)).chain(self.contacts.as_ref().map(|c| c.client)).collect()
+        std::iter::once(self.files.client).chain(self.tg.as_ref().map(|t| t.client)).chain(self.wa.as_ref().map(|w| w.client)).chain(self.contacts.as_ref().map(|c| c.client)).chain(self.mail.as_ref().map(|m| m.client)).collect()
     }
 
     fn hosts(&mut self) -> Vec<(ClientId, &mut dyn Embedded)> {
@@ -175,6 +190,9 @@ impl Apps {
         }
         if let Some(c) = &mut self.contacts {
             v.push((c.client, &mut c.host));
+        }
+        if let Some(m) = &mut self.mail {
+            v.push((m.client, &mut m.host));
         }
         v
     }
@@ -191,6 +209,9 @@ impl Apps {
         }
         if let Some(c) = &self.contacts {
             fds.extend(c.host.fds());
+        }
+        if let Some(m) = &self.mail {
+            fds.extend(m.host.fds());
         }
         fds
     }
@@ -237,6 +258,15 @@ impl Apps {
                 redraw = true;
             }
         }
+        if self.mail.as_mut().is_some_and(|m| m.host.expired()) {
+            if let Some(m) = self.mail.take() {
+                if let Some(cl) = s.clients.get_mut(&m.client) {
+                    cl.dead = true;
+                }
+                self.buried.push(Box::new(m));
+                redraw = true;
+            }
+        }
         if self.contacts.as_mut().is_some_and(|c| c.host.expired()) {
             if let Some(c) = self.contacts.take() {
                 if let Some(cl) = s.clients.get_mut(&c.client) {
@@ -261,6 +291,7 @@ impl Apps {
             (Some(t), c) if c == t.client => &t.host,
             _ if self.wa.as_ref().is_some_and(|w| w.client == key.client) => &self.wa.as_ref().unwrap().host,
             _ if self.contacts.as_ref().is_some_and(|c| c.client == key.client) => &self.contacts.as_ref().unwrap().host,
+            _ if self.mail.as_ref().is_some_and(|m| m.client == key.client) => &self.mail.as_ref().unwrap().host,
             (_, c) if c == self.files.client => &self.files.host,
             _ => return,
         };

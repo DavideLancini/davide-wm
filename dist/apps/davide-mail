@@ -1,0 +1,3 @@
+#!/bin/sh
+# Opens mail, the mail client, in davide-wm (or its window if it is open).
+exec davide-wm msg mail

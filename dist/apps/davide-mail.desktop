@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Posta
+GenericName=Mail client
+Comment=mail, the mail client of the davide-wm session
+Exec=davide-mail
+Terminal=false
+Categories=Office;Email;
+StartupWMClass=davide-mail
