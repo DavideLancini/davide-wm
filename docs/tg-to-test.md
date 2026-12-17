@@ -97,3 +97,17 @@ the real clients accept them is what this checks. If something fails, note at wh
 - [ ] Quit tg (Ctrl+Q), start it again: the secret chat and its messages are still there, and you can go on writing.
 - [ ] Right button on the secret chat → "Chiudi la chat segreta": it disappears here, and the phone says it was closed.
 - Known limits: files and pictures arrive as a note, no replies/editing, no self-destruct timer, no key fingerprint to compare, and messages sent while tg is not running are not delivered (leave tg running; closing its window keeps it running).
+
+## Search and stickers (2026-12-17)
+
+- [ ] The list column has no title: the search field is at the top, always visible.
+- [ ] With no chat open, typing letters fills the search and filters the list; Enter opens the first match, ↑↓ move the choice.
+- [ ] With a chat open, typing goes to the composer; clicking the search or Ctrl+K (Ctrl+F too) focuses it; the list filters as you type.
+- [ ] Esc in the search empties it and gives the composer the keys back; Enter opens the chosen chat and empties it.
+- [ ] Ctrl+Shift+F still searches inside the chat (second field under the header).
+- [ ] An animated sticker received shows a still picture instead of a label.
+- [ ] The sticker button (left of the smile) or Ctrl+, opens a panel: Recenti, Preferiti and your sets on the left, stickers on the right; the wheel scrolls the grid (and the list over it).
+- [ ] Pictures appear as the rows come into view; reopening the panel does not download them again.
+- [ ] Clicking a sticker sends it (the phone shows it, animated if it is); with a reply pending, it answers that message.
+- [ ] Esc or a click outside closes the panel; Recenti shows the sticker just sent next time.
+- [ ] In a secret chat, sending a sticker says it is not possible yet.

@@ -866,6 +866,29 @@ impl Client<Tg> {
             }
             return self.tg_damage(s, i);
         }
+        if ready && self.app.chats.stickers.is_some() {
+            let (l, ch) = (self.tg_layout(i), self.cell().1);
+            let hit = self.app.chats.stickers.as_ref().and_then(|p| draw::sticker_hit(p, l.composer, ch, x, y));
+            let c = &mut self.app.chats;
+            let cmds = match hit {
+                Some(draw::StickerHit::Pack(k)) => c.pick_pack(k),
+                Some(draw::StickerHit::Item(k)) => c.send_sticker(k),
+                // A click elsewhere closes the panel and then does what it would have done.
+                None => {
+                    c.stickers = None;
+                    if draw::contains(l.sticker, x, y) {
+                        return self.tg_damage(s, i);
+                    }
+                    Vec::new()
+                }
+            };
+            if hit.is_some() {
+                for cmd in cmds {
+                    self.tg_send(cmd);
+                }
+                return self.tg_damage(s, i);
+            }
+        }
         if ready && self.app.chats.emojis.is_some() {
             let l = self.tg_layout(i);
             let hit = self.app.chats.emojis.as_ref().and_then(|p| draw::emoji_hit(p, l.composer, x, y));
@@ -888,6 +911,12 @@ impl Client<Tg> {
                     }
                 }
             }
+        }
+        if ready && self.app.chats.open.is_some() && self.app.chats.recording.is_none() && draw::contains(self.tg_layout(i).sticker, x, y) {
+            for cmd in self.app.chats.toggle_stickers() {
+                self.tg_send(cmd);
+            }
+            return self.tg_damage(s, i);
         }
         if ready && self.app.chats.open.is_some() && self.app.chats.recording.is_none() && draw::contains(self.tg_layout(i).smile, x, y) {
             self.app.chats.toggle_emojis();
@@ -1067,6 +1096,16 @@ impl Client<Tg> {
 
     pub(crate) fn tg_motion(&mut self, s: &mut State, i: usize) {
         let (x, y) = self.mouse.pos;
+        if let Some(p) = &self.app.chats.stickers {
+            let (composer, ch) = (self.tg_layout(i).composer, self.cell().1);
+            if let Some(draw::StickerHit::Item(k)) = draw::sticker_hit(p, composer, ch, x, y) {
+                if p.hover != k {
+                    self.app.chats.stickers.as_mut().unwrap().hover = k;
+                    self.tg_damage(s, i);
+                }
+            }
+            return;
+        }
         if self.app.chats.emojis.is_some() {
             let composer = self.tg_layout(i).composer;
             let hit = self.app.chats.emojis.as_ref().and_then(|p| draw::emoji_hit(p, composer, x, y));
@@ -1109,9 +1148,26 @@ impl Client<Tg> {
     pub(crate) fn tg_wheel(&mut self, s: &mut State, i: usize, steps: i32) {
         let (x, y) = self.mouse.pos;
         if matches!(self.app.step, Step::Ready(_)) {
-            let l = self.tg_layout(i);
+            let (l, ch) = (self.tg_layout(i), self.cell().1);
             let c = &mut self.app.chats;
             c.menu = None;
+            if c.stickers.is_some() {
+                let ((px, py, pw, ph), _, shown) = draw::sticker_rect(l.composer, ch);
+                if draw::contains((px, py, pw, ph), x, y) {
+                    let cmds = if x < (px + draw::PACKS_W + PAD) as f64 {
+                        let max = c.packs().len().saturating_sub(shown);
+                        let p = c.stickers.as_mut().unwrap();
+                        p.list_top = (p.list_top as isize + steps as isize * 2).clamp(0, max as isize) as usize;
+                        Vec::new()
+                    } else {
+                        c.scroll_stickers(steps as isize)
+                    };
+                    for cmd in cmds {
+                        self.tg_send(cmd);
+                    }
+                    return self.tg_damage(s, i);
+                }
+            }
             if draw::contains(l.list, x, y) {
                 let max = c.visible().len().saturating_sub(1);
                 c.list_top = (c.list_top as isize + steps as isize * 3).clamp(0, max as isize) as usize;
@@ -1340,6 +1396,7 @@ mod tests {
             ("tg-emoji", Step::Ready("Davide Lancini".into()), None, ""),
             ("tg-stars", Step::Ready("Davide Lancini".into()), None, ""),
             ("tg-search", Step::Ready("Davide Lancini".into()), None, "a"),
+            ("tg-stickers", Step::Ready("Davide Lancini".into()), None, ""),
         ];
         for (name, step, error, text) in shots {
             a.app.test_step(step, error);
@@ -1349,7 +1406,7 @@ mod tests {
             if name == "tg-none" {
                 a.app.test_close();
             }
-            if name == "tg-group" || name == "tg-rec" || name == "tg-drop" || name == "tg-react" || name == "tg-emoji" || name == "tg-stars" || name == "tg-search" {
+            if name == "tg-group" || name == "tg-rec" || name == "tg-drop" || name == "tg-react" || name == "tg-emoji" || name == "tg-stars" || name == "tg-search" || name == "tg-stickers" {
                 a.app.test_close();
                 a.app.test_group();
             }
@@ -1367,6 +1424,19 @@ mod tests {
                 a.app.chats.dropping = false;
                 a.app.chats.note = None;
                 a.app.chats.focus_filter();
+            }
+            if name == "tg-stickers" {
+                let c = &mut a.app.chats;
+                (c.stars_open, c.dropping, c.note, c.focus, c.filter) = (false, false, None, Focus::Composer, Editor::new());
+                c.apply(Event::StickerSets(vec![(::tg::Pack::Set { id: 1, access_hash: 1 }, "Gatti buffi".into()), (::tg::Pack::Set { id: 2, access_hash: 2 }, "Pepe the Frog".into())]));
+                c.toggle_stickers();
+                let stickers: Vec<::tg::Sticker> = (0..11).map(|id| ::tg::Sticker { id, emoji: ["😀", "👍", "🔥"][id as usize % 3].into() }).collect();
+                c.apply(Event::Stickers { pack: ::tg::Pack::Recent, stickers });
+                for id in 0..8 {
+                    let (w, h) = (96u32, 96u32);
+                    let rgba = (0..w * h).flat_map(|p| { let (x, y) = ((p % w) as i32 - 48, (p / w) as i32 - 48); if x * x + y * y < 2000 { [(id * 30) as u8, 180, 90, 255] } else { [0, 0, 0, 0] } }).collect();
+                    c.sticker_pics.insert(id, files::png::Image::new(w, h, rgba));
+                }
             }
             if name == "tg-stars" {
                 a.app.chats.dropping = false;

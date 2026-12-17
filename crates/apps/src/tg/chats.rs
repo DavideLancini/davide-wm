@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use std::time::{Duration, Instant};
 
-use ::tg::{Chat, ChatId, Cmd, Doing, Event, Folder, Kind, Msg};
+use ::tg::{Chat, ChatId, Cmd, Doing, Event, Folder, Kind, Msg, Pack, Sticker};
 use files::png::Image;
 
 use crate::audio::{PlayEvent, RecordEvent};
@@ -119,6 +119,20 @@ pub const EMOJI_COLS: usize = 10;
 pub struct EmojiPanel {
     pub tab: usize,
     pub hover: usize,
+}
+
+/// Stickers in a row of the sticker panel, and rows on screen.
+pub const STICKER_COLS: usize = 4;
+pub const STICKER_ROWS: usize = 4;
+
+/// The composer's sticker panel: the pack shown (an index of `packs`), the
+/// sticker under the pointer, how far the grid and the list of packs are
+/// scrolled.
+pub struct StickerPanel {
+    pub pack: usize,
+    pub hover: usize,
+    pub scroll: usize,
+    pub list_top: usize,
 }
 
 /// How long someone stays "typing" without another sign of it.
@@ -318,6 +332,16 @@ pub struct Chats {
     pub picker: Option<Picker>,
     /// The emoji panel over the composer, while open.
     pub emojis: Option<EmojiPanel>,
+    pub stickers: Option<StickerPanel>,
+    /// The installed sticker sets, once the back end has said.
+    pub sticker_sets: Option<Vec<(Pack, String)>>,
+    sticker_sets_asked: bool,
+    /// What the packs asked for hold.
+    pub sticker_items: HashMap<Pack, Vec<Sticker>>,
+    sticker_asked: std::collections::HashSet<Pack>,
+    /// The stickers' pictures, as downloaded, and those asked for.
+    pub sticker_pics: HashMap<i64, Image>,
+    sticker_wanted: std::collections::HashSet<i64>,
     /// The Stars balance and history, once fetched.
     pub stars: Option<(i64, Vec<::tg::StarTx>)>,
     /// The Stars page is shown in place of the chat.
@@ -369,6 +393,13 @@ impl Chats {
             reactions_asked: false,
             picker: None,
             emojis: None,
+            stickers: None,
+            sticker_sets: None,
+            sticker_sets_asked: false,
+            sticker_items: HashMap::new(),
+            sticker_asked: Default::default(),
+            sticker_pics: HashMap::new(),
+            sticker_wanted: Default::default(),
             stars: None,
             stars_open: false,
             stars_asked: false,
@@ -454,6 +485,7 @@ impl Chats {
     /// Closes the open chat; the list's highlight goes to it.
     fn close_chat(&mut self) {
         let Some(o) = self.open.take() else { return };
+        self.stickers = None;
         self.picked = self.visible().iter().position(|i| self.list[*i].id == o).unwrap_or(0);
         (self.selected, self.scroll, self.reply, self.editing, self.found, self.confirm, self.menu) = (None, 0, None, None, None, None, None);
         if !self.composer.text().is_empty() {
@@ -482,6 +514,7 @@ impl Chats {
         self.stars_open = false;
         if self.open != Some(id) {
             self.open = Some(id);
+            self.stickers = None;
             (self.selected, self.scroll, self.reply, self.editing, self.found, self.confirm) = (None, 0, None, None, None, None);
             if let std::collections::hash_map::Entry::Vacant(e) = self.history.entry(id) {
                 e.insert(History { loading: true, ..History::default() });
@@ -623,6 +656,19 @@ impl Chats {
             Event::Unread { chat, count } => {
                 if let Some(c) = self.chat_mut(chat) {
                     c.unread = count;
+                }
+            }
+            Event::StickerSets(sets) => {
+                self.sticker_sets = Some(sets);
+                cmds.extend(self.want_stickers());
+            }
+            Event::Stickers { pack, stickers } => {
+                self.sticker_items.insert(pack, stickers);
+                cmds.extend(self.want_stickers());
+            }
+            Event::StickerWebp { id, data } => {
+                if let Some(img) = crate::webp::decode(&data, 128) {
+                    self.sticker_pics.insert(id, img);
                 }
             }
             Event::Webp { chat, id, data } => {
@@ -990,11 +1036,88 @@ impl Chats {
 
     /// Opens or closes the emoji panel.
     pub fn toggle_emojis(&mut self) {
+        self.stickers = None;
         self.emojis = match self.emojis {
             Some(_) => None,
             None if self.open.is_some() => Some(EmojiPanel { tab: 0, hover: 0 }),
             None => None,
         };
+    }
+
+    /// The packs the sticker panel offers: the recent and favourite
+    /// stickers, then the installed sets.
+    pub fn packs(&self) -> Vec<(Pack, String)> {
+        let mut packs = vec![(Pack::Recent, "Recenti".to_string()), (Pack::Faved, "Preferiti".to_string())];
+        packs.extend(self.sticker_sets.iter().flatten().cloned());
+        packs
+    }
+
+    /// The stickers of the pack the panel shows.
+    pub fn sticker_view(&self) -> &[Sticker] {
+        let Some(p) = &self.stickers else { return &[] };
+        let pack = self.packs().get(p.pack).map(|x| x.0);
+        pack.and_then(|k| self.sticker_items.get(&k)).map_or(&[], Vec::as_slice)
+    }
+
+    /// Opens or closes the sticker panel; opening asks for what it shows.
+    pub fn toggle_stickers(&mut self) -> Vec<Cmd> {
+        if self.stickers.take().is_some() || self.open.is_none() {
+            return Vec::new();
+        }
+        self.emojis = None;
+        // The file references of what is shown stay fresh: ask again each time.
+        self.sticker_asked.clear();
+        self.stickers = Some(StickerPanel { pack: 0, hover: 0, scroll: 0, list_top: 0 });
+        let mut cmds = Vec::new();
+        if !std::mem::replace(&mut self.sticker_sets_asked, true) {
+            cmds.push(Cmd::StickerSets);
+        }
+        cmds.extend(self.want_stickers());
+        cmds
+    }
+
+    /// Asks for the shown pack, once, and for the pictures on screen, once each.
+    pub fn want_stickers(&mut self) -> Vec<Cmd> {
+        let Some(p) = &self.stickers else { return Vec::new() };
+        let Some(pack) = self.packs().get(p.pack).map(|x| x.0) else { return Vec::new() };
+        let mut cmds = Vec::new();
+        if self.sticker_asked.insert(pack) {
+            cmds.push(Cmd::Stickers(pack));
+        }
+        let from = p.scroll * STICKER_COLS;
+        let ids: Vec<i64> = self.sticker_view().iter().skip(from).take(STICKER_COLS * (STICKER_ROWS + 1)).map(|s| s.id).collect();
+        for id in ids {
+            if !self.sticker_pics.contains_key(&id) && self.sticker_wanted.insert(id) {
+                cmds.push(Cmd::StickerPicture(id));
+            }
+        }
+        cmds
+    }
+
+    pub fn pick_pack(&mut self, k: usize) -> Vec<Cmd> {
+        let n = self.packs().len();
+        if let Some(p) = self.stickers.as_mut().filter(|_| k < n) {
+            (p.pack, p.scroll, p.hover) = (k, 0, 0);
+        }
+        self.want_stickers()
+    }
+
+    pub fn scroll_stickers(&mut self, rows: isize) -> Vec<Cmd> {
+        let total = self.sticker_view().len().div_ceil(STICKER_COLS);
+        if let Some(p) = self.stickers.as_mut() {
+            p.scroll = (p.scroll as isize + rows).clamp(0, total.saturating_sub(STICKER_ROWS) as isize) as usize;
+        }
+        self.want_stickers()
+    }
+
+    /// Sends sticker number `k` of the shown pack, answering the pending reply.
+    pub fn send_sticker(&mut self, k: usize) -> Vec<Cmd> {
+        let (Some(chat), Some(s)) = (self.open, self.sticker_view().get(k).map(|s| s.id)) else { return Vec::new() };
+        self.stickers = None;
+        self.scroll = 0;
+        // The recent ones now include it.
+        self.sticker_asked.remove(&Pack::Recent);
+        vec![Cmd::SendSticker { chat, id: s, reply_to: self.reply.take() }]
     }
 
     /// An emoji of the panel goes into the composer, which keeps the focus.
@@ -1265,11 +1388,15 @@ impl Chats {
             return Reaction::default();
         }
         if ctrl && base == Some(0x2e) {
+            self.stickers = None;
             self.toggle_emojis();
             return Reaction::default();
         }
-        if sym == key::ESCAPE && self.emojis.is_some() {
-            self.emojis = None;
+        if ctrl && base == Some(0x2c) {
+            return Reaction { cmds: self.toggle_stickers(), ..Reaction::default() };
+        }
+        if sym == key::ESCAPE && (self.emojis.is_some() || self.stickers.is_some()) {
+            (self.emojis, self.stickers) = (None, None);
             return Reaction::default();
         }
         if let Some(r) = self.menu_key(sym, enter) {
@@ -1967,6 +2094,34 @@ pub mod tests {
         c.key(0x66, Some(0x66), None, mods::CTRL | mods::SHIFT);
         type_text(&mut c, "x");
         assert_eq!((c.focus, c.find.text(), c.filter.text()), (Focus::Search, "x", ""));
+    }
+
+    #[test]
+    fn sticker_panel_asks_lazily_and_sends() {
+        let mut c = Chats::new();
+        c.apply(Event::Chats(vec![chat(1, "Anna", 0)]));
+        assert!(c.toggle_stickers().is_empty());
+        c.open_chat(c.list[0].id);
+        let a = c.list[0].id;
+        let cmds = c.toggle_stickers();
+        assert!(matches!(&cmds[..], [Cmd::StickerSets, Cmd::Stickers(Pack::Recent)]));
+        // Nothing is asked twice while the panel stays.
+        assert!(c.want_stickers().is_empty());
+        let stickers: Vec<Sticker> = (1..=9).map(|id| Sticker { id, emoji: "😀".into() }).collect();
+        let cmds = c.apply(Event::Stickers { pack: Pack::Recent, stickers });
+        assert_eq!(cmds.len(), 9);
+        c.apply(Event::StickerSets(vec![(Pack::Set { id: 5, access_hash: 6 }, "Gatti".into())]));
+        assert_eq!(c.packs().len(), 3);
+        assert!(matches!(&c.pick_pack(2)[..], [Cmd::Stickers(Pack::Set { id: 5, .. })]));
+        c.pick_pack(0);
+        c.reply = Some(3);
+        let sent = c.send_sticker(4);
+        assert!(matches!(&sent[..], [Cmd::SendSticker { chat, id: 5, reply_to: Some(3) }] if *chat == a));
+        assert!(c.stickers.is_none() && c.reply.is_none());
+        // Reopening asks for the recent ones again, but not for the list.
+        assert!(matches!(&c.toggle_stickers()[..], [Cmd::Stickers(Pack::Recent)]));
+        c.key(key::ESCAPE, Some(key::ESCAPE), None, 0);
+        assert!(c.stickers.is_none());
     }
 
     #[test]
