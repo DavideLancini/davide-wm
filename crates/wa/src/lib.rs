@@ -109,6 +109,8 @@ struct Shared {
     asking: Mutex<Option<Instant>>,
     dir: PathBuf,
     downloads: tokio::sync::Semaphore,
+    /// The person whose presence is followed: the open private chat's, one at a time.
+    followed: Mutex<Option<Jid>>,
 }
 
 /// The most of the cache (`media/`) kept; the oldest folders go first.
@@ -208,7 +210,7 @@ async fn send_file(client: &Client, store: &Mutex<Store>, gov: &Mutex<Governor>,
     let sent = call("send_message", chat, client.send_message(jid, msg.clone())).await?;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
     let text = describe(&msg).unwrap_or_else(|_| "file".into());
-    let m = Msg { id: sent.message_id.to_string(), chat: chat.to_string(), from: String::new(), name: String::new(), text, time: now, mine: true, media: media::extract(&msg) };
+    let m = Msg { id: sent.message_id.to_string(), chat: chat.to_string(), from: String::new(), name: String::new(), text, time: now, mine: true, media: media::extract(&msg), reply: String::new() };
     // Our own copy is where a download would put it: it shows and opens at once.
     let cached = media::info(&m.media).map(|i| media_path(&shared.dir, chat, &m.id, &i)).and_then(|p| {
         use std::os::unix::fs::DirBuilderExt;
@@ -327,7 +329,9 @@ const PAGE: usize = 80;
 /// What the window asks for.
 pub enum Cmd {
     /// A text message the person wrote.
-    Send { chat: String, text: String },
+    Send { chat: String, text: String, reply: Option<String> },
+    /// Something done to a message of a chat.
+    Msg { chat: String, id: String, act: MsgAct },
     /// The chat is open: its latest messages, and its unread count back to
     /// zero here.
     Open(String),
@@ -357,7 +361,8 @@ impl Cmd {
     /// For the log: the kind and the chat, the text's length only.
     fn describe(&self) -> String {
         match self {
-            Cmd::Send { chat, text } => format!("Send {chat} ({} chars)", text.chars().count()),
+            Cmd::Send { chat, text, reply } => format!("Send {chat} ({} chars, a reply {})", text.chars().count(), reply.is_some()),
+            Cmd::Msg { chat, id, act } => format!("Msg {chat} {id} {}", match act { MsgAct::Edit(t) => format!("Edit ({} chars)", t.chars().count()), a => format!("{a:?}") }),
             Cmd::Open(c) => format!("Open {c}"),
             Cmd::Older { chat, have } => format!("Older {chat} ({have} shown)"),
             Cmd::Read(c) => format!("Read {c}"),
@@ -369,6 +374,22 @@ impl Cmd {
             Cmd::LogOut => "LogOut".into(),
         }
     }
+}
+
+/// What can be done to a message.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MsgAct {
+    /// Replace the text of one of ours.
+    Edit(String),
+    /// Delete it for everyone (one of ours).
+    Revoke,
+    /// Delete it for us only.
+    DeleteForMe,
+    /// React with this emoji (empty takes ours back).
+    React(String),
+    /// Send it to another chat.
+    Forward(String),
+    Pin(bool),
 }
 
 /// What can be done to a chat from its entry.
@@ -417,6 +438,16 @@ pub enum Event {
     SendFailed { chat: String, text: String, reason: String },
     /// A message left (it shows in the chat as a message of ours).
     Sent,
+    /// A message was changed (edited, deleted) here.
+    Amended(Msg),
+    /// The reactions of a chat's messages: target, who, emoji.
+    Reactions { chat: String, list: Vec<(String, String, String)> },
+    /// Our messages `ids` reached the other side (2) or were read (3).
+    Ack { chat: String, ids: Vec<String>, level: u8 },
+    /// Someone is typing (or has stopped) in a chat.
+    Typing { chat: String, typing: bool },
+    /// A person is online, or was last seen at the time (seconds, 0: not told).
+    Online { chat: String, online: bool, last_seen: i64 },
     /// A message's file is on the disk.
     Media { chat: String, id: String, path: PathBuf },
     /// It could not be fetched.
@@ -489,6 +520,147 @@ impl WhatsApp {
         while unsafe { libc::read(self.wake.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) } > 0 {}
         self.rx.try_iter().collect()
     }
+}
+
+/// What a message answers, as `Msg::reply` keeps it: the quoted message's
+/// id, its sender and its text.
+pub fn quote_of(m: &proto::Message) -> String {
+    use whatsapp_rust::wacore::proto_helpers::MessageExt;
+    let m = m.get_base_message();
+    let ctx = [m.extended_text_message.context_info.as_option(), m.image_message.context_info.as_option(), m.video_message.context_info.as_option(), m.audio_message.context_info.as_option(), m.document_message.context_info.as_option()].into_iter().flatten().next();
+    let Some(c) = ctx else { return String::new() };
+    let (Some(id), Some(q)) = (c.stanza_id.as_deref(), c.quoted_message.as_option()) else { return String::new() };
+    let text: String = describe(q).unwrap_or_else(|_| "…".into()).replace('\u{1f}', " ").chars().take(160).collect();
+    format!("{id}\u{1f}{}\u{1f}{text}", c.participant.as_deref().unwrap_or(""))
+}
+
+fn now_secs() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+}
+
+/// A text message, quoting another if `reply` says so.
+fn reply_message(client: &Client, text: &str, reply: Option<&str>, quoted: Option<&Msg>) -> proto::Message {
+    let mut msg = proto::Message::default();
+    let Some(rid) = reply else {
+        msg.conversation = Some(text.to_string());
+        return msg;
+    };
+    let mut ctx = proto::ContextInfo::default();
+    ctx.stanza_id = Some(rid.to_string());
+    if let Some(q) = quoted {
+        ctx.participant = Some(if q.mine { client.pn().map(|j| j.to_non_ad_string()).unwrap_or_default() } else { q.from.clone() });
+        let mut inner = proto::Message::default();
+        inner.conversation = Some(q.text.clone());
+        ctx.quoted_message = inner.into();
+    }
+    let mut ext = proto::message::ExtendedTextMessage::default();
+    ext.text = Some(text.to_string());
+    ext.context_info = ctx.into();
+    msg.extended_text_message = ext.into();
+    msg
+}
+
+/// A message of ours just sent: kept, shown, and the chat read.
+fn echo(store: &Mutex<Store>, out: &Out, m: Msg) {
+    let mut s = store.lock().unwrap();
+    let chat = m.chat.clone();
+    let new = s.add(&m, true).unwrap_or_else(|e| {
+        note!("store: add failed for {chat}: {e}");
+        false
+    });
+    flush(&mut s);
+    let _ = s.sync();
+    let chats = s.chats();
+    drop(s);
+    if new {
+        out.send(Event::Message(m));
+        out.send(Event::Chats(chats));
+    }
+    out.send(Event::Sent);
+}
+
+/// What is done to a message: edited, deleted, reacted to, forwarded, pinned.
+async fn message_act(client: &Client, store: &Mutex<Store>, out: &Out, chat: &str, id: &str, act: MsgAct) -> Result<(), String> {
+    use whatsapp_rust::MessageRef;
+    let jid = chat.parse::<Jid>().map_err(|e| format!("indirizzo della chat non valido: {e}"))?;
+    let msg = store.lock().unwrap().find(chat, id).ok_or("messaggio non trovato")?;
+    let sender: Option<Jid> = (!msg.mine).then(|| msg.from.parse::<Jid>().ok()).flatten();
+    let target = MessageRef::new(&jid, whatsapp_rust::MessageId::new(id).map_err(|e| e.to_string())?, sender.as_ref(), msg.mine).map_err(|e| e.to_string())?;
+    match act {
+        MsgAct::Edit(text) => {
+            let mut content = proto::Message::default();
+            content.conversation = Some(text.clone());
+            call("edit_message", chat, client.edit_message(whatsapp_rust::EditRequest::new(target, content))).await?;
+            amend(store, out, chat, id, |m| m.text = text.clone());
+        }
+        MsgAct::Revoke => {
+            call("revoke_message", chat, client.revoke_message(&target)).await?;
+            amend(store, out, chat, id, |m| (m.text, m.media) = ("🚫 Messaggio eliminato".into(), String::new()));
+        }
+        MsgAct::DeleteForMe => {
+            call("delete_message_for_me", chat, client.chat_actions().delete_message_for_me(&target, false, Some(msg.time))).await?;
+            amend(store, out, chat, id, |m| (m.text, m.media) = ("🚫 Messaggio eliminato da te".into(), String::new()));
+        }
+        MsgAct::React(emoji) => {
+            call("send_reaction", chat, client.send_reaction(&target, &emoji)).await?;
+            react(store, out, chat, id, "me", &emoji);
+        }
+        MsgAct::Forward(to) => {
+            let dest = to.parse::<Jid>().map_err(|e| format!("indirizzo della chat non valido: {e}"))?;
+            let content = match media::message(&msg.media) {
+                Some(m) if !msg.media.is_empty() => m,
+                _ => {
+                    let mut m = proto::Message::default();
+                    m.conversation = Some(msg.text.clone());
+                    m
+                }
+            };
+            let sent = call("forward_message", &to, client.forward_message(dest, &content)).await?;
+            let m = Msg { id: sent.message_id.to_string(), chat: to.clone(), from: String::new(), name: String::new(), text: msg.text.clone(), time: now_secs(), mine: true, media: msg.media.clone(), reply: String::new() };
+            echo(store, out, m);
+        }
+        MsgAct::Pin(on) => {
+            if on {
+                call("pin_message", chat, client.pin_message(&target, whatsapp_rust::PinDuration::Days7)).await?;
+            } else {
+                call("unpin_message", chat, client.unpin_message(&target)).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Changes a stored message (a new line of its id; the old one stays in the
+/// file) and tells the window.
+fn amend(store: &Mutex<Store>, out: &Out, chat: &str, id: &str, f: impl FnOnce(&mut Msg)) {
+    let mut s = store.lock().unwrap();
+    match s.amend(chat, id, f) {
+        Ok(Some(m)) => {
+            let _ = s.sync();
+            drop(s);
+            out.send(Event::Amended(m));
+        }
+        Ok(None) => {}
+        Err(e) => note!("store: amend failed for {chat}: {e}"),
+    }
+}
+
+/// A reaction kept, and the chat's told.
+fn react(store: &Mutex<Store>, out: &Out, chat: &str, target: &str, who: &str, emoji: &str) {
+    let mut s = store.lock().unwrap();
+    if let Err(e) = s.react(chat, target, who, emoji) {
+        note!("store: reaction not kept for {chat}: {e}");
+        return;
+    }
+    let list = s.reactions(chat);
+    drop(s);
+    out.send(Event::Reactions { chat: chat.to_string(), list });
+}
+
+/// The message a reaction is to and its emoji ("" takes it back).
+pub fn reaction_of(m: &proto::Message) -> Option<(String, String)> {
+    let r = m.reaction_message.as_option()?;
+    Some((r.key.as_option()?.id.clone()?, r.text.clone().unwrap_or_default()))
 }
 
 /// What a message shows in a list or a bubble: its text, or a word for what
@@ -697,6 +869,12 @@ fn keep_history(store: &mut Store, h: &proto::HistorySync) -> Kept {
                     continue;
                 }
             };
+            for r in &w.reactions {
+                if let (Some(target), Some(text)) = (w.key.id.as_deref(), r.text.as_deref()) {
+                    let who = if r.key.from_me.unwrap_or(false) { "me".to_string() } else { r.key.participant.clone().unwrap_or_else(|| id.clone()) };
+                    let _ = store.react(&id, target, &who, text);
+                }
+            }
             let from_me = w.key.from_me.unwrap_or(false);
             let from = w.participant.clone().or_else(|| w.key.participant.clone()).unwrap_or_else(|| if from_me { String::new() } else { id.clone() });
             let m = Msg {
@@ -708,6 +886,7 @@ fn keep_history(store: &mut Store, h: &proto::HistorySync) -> Kept {
                 time: w.message_timestamp.unwrap_or(0) as i64,
                 mine: from_me,
                 media: media::extract(body),
+                reply: quote_of(body),
             };
             if m.id.is_empty() {
                 k.no_id += 1;
@@ -773,12 +952,20 @@ async fn keep_messages(client: &Client, store: &Mutex<Store>, sink: &Out, batch:
     }
     let mut news = Vec::new();
     let mut failed = None;
+    let mut reacted = std::collections::BTreeSet::new();
     let mut skipped = std::collections::BTreeMap::<&str, usize>::new();
     for m in batch.iter() {
         let info = &m.info;
         let chat = s.canon(&jid_str(&info.source.chat));
         if chat == "status@broadcast" || info.is_status_stanza {
             *skipped.entry("status").or_default() += 1;
+            continue;
+        }
+        if let Some((target, emoji)) = reaction_of(&m.message) {
+            let who = if info.source.is_from_me { "me".to_string() } else { jid_str(&info.source.sender) };
+            if s.react(&chat, &target, &who, &emoji).is_ok() {
+                reacted.insert(chat.clone());
+            }
             continue;
         }
         let text = match describe(&m.message) {
@@ -803,6 +990,7 @@ async fn keep_messages(client: &Client, store: &Mutex<Store>, sink: &Out, batch:
             time: info.timestamp.as_secs(),
             mine: info.source.is_from_me,
             media: media::extract(&m.message),
+            reply: quote_of(&m.message),
         };
         let new = match s.add(&msg, true) {
             Ok(n) => n,
@@ -827,6 +1015,10 @@ async fn keep_messages(client: &Client, store: &Mutex<Store>, sink: &Out, batch:
     drop(s);
     for m in news {
         sink.send(Event::Message(m));
+    }
+    for chat in reacted {
+        let list = store.lock().unwrap().reactions(&chat);
+        sink.send(Event::Reactions { chat, list });
     }
     sink.send(Event::Chats(chats));
     if let Some(e) = failed {
@@ -1072,6 +1264,27 @@ async fn run(dir: PathBuf, mut cmds: UnboundedReceiver<Cmd>, out: Out) {
                     }
                     Wa::DeleteChatUpdate(u) => note!("delete chat update (our copy of the messages is kept), full sync {}", u.from_full_sync),
                     Wa::ClearChatUpdate(u) => note!("clear chat update (our copy of the messages is kept), full sync {}", u.from_full_sync),
+                    Wa::Receipt(r) => {
+                        let level = match r.r#type {
+                            whatsapp_rust::types::presence::ReceiptType::Delivered => 2,
+                            whatsapp_rust::types::presence::ReceiptType::Read | whatsapp_rust::types::presence::ReceiptType::Played => 3,
+                            _ => 0,
+                        };
+                        if level > 0 && !r.source.is_from_me {
+                            let chat = store.lock().unwrap().canon(&jid_str(&r.source.chat));
+                            sink.send(Event::Ack { chat, ids: r.message_ids.iter().map(ToString::to_string).collect(), level });
+                        }
+                    }
+                    Wa::ChatPresence(u) => {
+                        if !u.source.is_from_me {
+                            let chat = store.lock().unwrap().canon(&jid_str(&u.source.chat));
+                            sink.send(Event::Typing { chat, typing: u.state != whatsapp_rust::types::presence::ChatActivity::Idle });
+                        }
+                    }
+                    Wa::Presence(p) => {
+                        let chat = store.lock().unwrap().canon(&jid_str(&p.from));
+                        sink.send(Event::Online { chat, online: p.status == whatsapp_rust::types::presence::PresenceStatus::Available, last_seen: p.last_seen.map_or(0, |t| t.as_secs()) });
+                    }
                     Wa::ContactUpdate(u) => {
                         let a = &u.action;
                         let name = a.full_name.clone().filter(|n| !n.is_empty()).or_else(|| a.first_name.clone()).unwrap_or_default();
@@ -1123,7 +1336,7 @@ async fn run(dir: PathBuf, mut cmds: UnboundedReceiver<Cmd>, out: Out) {
         flush(&mut s);
         out.send(Event::Chats(s.chats()));
     }
-    let shared = Arc::new(Shared { asking: Mutex::new(None), dir: dir.clone(), downloads: tokio::sync::Semaphore::new(2) });
+    let shared = Arc::new(Shared { asking: Mutex::new(None), dir: dir.clone(), downloads: tokio::sync::Semaphore::new(2), followed: Mutex::new(None) });
     let main = bot.run();
     tokio::pin!(main);
     note!("running");
@@ -1188,7 +1401,7 @@ async fn call<T, E: std::fmt::Display + std::fmt::Debug>(what: &str, chat: &str,
 /// One command, away from the loop.
 async fn handle(cmd: Cmd, client: Arc<Client>, store: Arc<Mutex<Store>>, gov: Arc<Mutex<Governor>>, shared: Arc<Shared>, out: Arc<Out>) {
     match cmd {
-        Cmd::Send { chat, text } => {
+        Cmd::Send { chat, text, reply } => {
             let fail = |reason: String| {
                 note!("send to {chat} ({} chars) not sent: {reason}", text.chars().count());
                 out.send(Event::SendFailed { chat: chat.clone(), text: text.clone(), reason });
@@ -1200,39 +1413,51 @@ async fn handle(cmd: Cmd, client: Arc<Client>, store: Arc<Mutex<Store>>, gov: Ar
                 Ok(j) => j,
                 Err(e) => return fail(format!("indirizzo della chat non valido: {e}")),
             };
-            match call("send_text", &chat, client.send_text(jid, text.clone())).await {
+            let quoted = reply.as_deref().and_then(|r| store.lock().unwrap().find(&chat, r));
+            let msg = reply_message(&client, &text, reply.as_deref(), quoted.as_ref());
+            match call("send_message", &chat, client.send_message(jid, msg.clone())).await {
                 Ok(sent) => {
-                    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-                    let m = Msg { id: sent.message_id.to_string(), chat: chat.clone(), from: String::new(), name: String::new(), text: text.clone(), time: now, mine: true, media: String::new() };
-                    let mut s = store.lock().unwrap();
-                    let new = s.add(&m, false).unwrap_or_else(|e| {
-                        note!("store: add failed for {chat}: {e}");
-                        false
-                    });
-                    flush(&mut s);
-                    let chats = s.chats();
-                    drop(s);
-                    if new {
-                        out.send(Event::Message(m));
-                        out.send(Event::Chats(chats));
-                    }
-                    out.send(Event::Sent);
+                    let m = Msg { id: sent.message_id.to_string(), chat: chat.clone(), from: String::new(), name: String::new(), text: text.clone(), time: now_secs(), mine: true, media: String::new(), reply: quote_of(&msg) };
+                    echo(&store, &out, m);
                 }
                 Err(e) => fail(e),
             }
         }
+        Cmd::Msg { chat, id, act } => {
+            if let Err(reason) = allow(&gov, if matches!(act, MsgAct::React(_)) { Kind::Action } else { Kind::Message }, true, &out).await {
+                return out.send(Event::Notice(reason));
+            }
+            if let Err(e) = message_act(&client, &store, &out, &chat, &id, act).await {
+                out.send(Event::Notice(e));
+            }
+        }
         Cmd::Open(chat) => {
-            let mut s = store.lock().unwrap();
-            let msgs = shown(&s, &chat, PAGE);
-            if s.chat(&chat).is_none() {
-                note!("open {chat}: not in the store");
+            let msgs = {
+                let mut s = store.lock().unwrap();
+                let msgs = shown(&s, &chat, PAGE);
+                if s.chat(&chat).is_none() {
+                    note!("open {chat}: not in the store");
+                }
+                if s.chat(&chat).is_some_and(|c| c.unread > 0) {
+                    s.chat_mut(&chat).unread = 0;
+                    flush(&mut s);
+                    out.send(Event::Chats(s.chats()));
+                }
+                msgs
+            };
+            out.send(Event::History { chat: chat.clone(), msgs });
+            let list = store.lock().unwrap().reactions(&chat);
+            out.send(Event::Reactions { chat: chat.clone(), list });
+            // Online and last seen: for the chat in front only, one at a time.
+            if chat.ends_with("@s.whatsapp.net") && allow(&gov, Kind::Lookup, false, &out).await.is_ok() {
+                if let Ok(jid) = chat.parse::<Jid>() {
+                    let before = shared.followed.lock().unwrap().replace(jid.clone());
+                    if let Some(old) = before.filter(|o| *o != jid) {
+                        let _ = call("presence_unsubscribe", "", client.presence().unsubscribe(&old)).await;
+                    }
+                    let _ = call("presence_subscribe", &chat, client.presence().subscribe(jid)).await;
+                }
             }
-            if s.chat(&chat).is_some_and(|c| c.unread > 0) {
-                s.chat_mut(&chat).unread = 0;
-                flush(&mut s);
-                out.send(Event::Chats(s.chats()));
-            }
-            out.send(Event::History { chat, msgs });
         }
         Cmd::Older { chat, have } => {
             let (msgs, total, oldest, listed) = {

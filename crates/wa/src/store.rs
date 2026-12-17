@@ -64,6 +64,9 @@ pub struct Msg {
     pub mine: bool,
     /// What the message carries besides text (see `media`), or empty.
     pub media: String,
+    /// What it answers: `id`, the quoted message's sender and its text, joined
+    /// by U+001F; or empty.
+    pub reply: String,
 }
 
 /// A JID's part before the `@`: the number, for a person.
@@ -106,9 +109,13 @@ pub(crate) fn unescape(s: &str) -> String {
 impl Msg {
     pub(crate) fn line(&self) -> String {
         let mut body = format!("{}\t{}\t{}\t{}\t{}\t{}", escape(&self.id), self.time, self.mine as u8, escape(&self.from), escape(&self.name), escape(&self.text));
-        if !self.media.is_empty() {
+        if !self.media.is_empty() || !self.reply.is_empty() {
             body.push('\t');
             body.push_str(&self.media);
+        }
+        if !self.reply.is_empty() {
+            body.push('\t');
+            body.push_str(&escape(&self.reply));
         }
         format!("{body}\t{:08x}\n", crc32(body.as_bytes()))
     }
@@ -117,7 +124,7 @@ impl Msg {
     /// checksum does not match (older lines have none).
     pub(crate) fn parse(chat: &str, line: &str) -> Option<Msg> {
         let line = match line.rsplit_once('\t') {
-            Some((body, crc)) if crc.len() == 8 && u32::from_str_radix(crc, 16).is_ok() && matches!(line.split('\t').count(), 7 | 8) => {
+            Some((body, crc)) if crc.len() == 8 && u32::from_str_radix(crc, 16).is_ok() && matches!(line.split('\t').count(), 7..=9) => {
                 if u32::from_str_radix(crc, 16).ok()? != crc32(body.as_bytes()) {
                     return None;
                 }
@@ -133,7 +140,8 @@ impl Msg {
         let name = unescape(f.next()?);
         let text = unescape(f.next()?);
         let media = f.next().unwrap_or("").to_string();
-        Some(Msg { id, chat: chat.to_string(), from, name, text, time, mine, media })
+        let reply = f.next().map(unescape).unwrap_or_default();
+        Some(Msg { id, chat: chat.to_string(), from, name, text, time, mine, media, reply })
     }
 }
 
@@ -549,10 +557,47 @@ impl Store {
         Ok(true)
     }
 
+    /// Changes a message: the changed copy is added as a new line (the later
+    /// line of an id wins; the first stays in the file). None if not found.
+    pub fn amend(&mut self, chat: &str, id: &str, f: impl FnOnce(&mut Msg)) -> std::io::Result<Option<Msg>> {
+        let Some(mut m) = self.find(chat, id) else { return Ok(None) };
+        f(&mut m);
+        let path = self.file(chat);
+        let mut file = std::fs::OpenOptions::new().append(true).open(&path)?;
+        file.write_all(m.line().as_bytes())?;
+        self.unsynced.insert(path);
+        Ok(Some(m))
+    }
+
+    /// A reaction to a message: `who` reacts with `emoji` (empty: takes it back).
+    pub fn react(&mut self, chat: &str, target: &str, who: &str, emoji: &str) -> std::io::Result<()> {
+        let dir = self.dir.join("reactions");
+        private_dir(&dir)?;
+        let path = dir.join(chat.replace(['/', '\0'], "_"));
+        let mut f = std::fs::OpenOptions::new().append(true).create(true).mode(0o600).open(path)?;
+        f.write_all(format!("{}\t{}\t{}\n", escape(target), escape(who), escape(emoji)).as_bytes())?;
+        f.sync_data()
+    }
+
+    /// The reactions of a chat: target, who, emoji; the latest of each person.
+    pub fn reactions(&self, chat: &str) -> Vec<(String, String, String)> {
+        let text = std::fs::read_to_string(self.dir.join("reactions").join(chat.replace(['/', '\0'], "_"))).unwrap_or_default();
+        let mut latest: HashMap<(String, String), String> = HashMap::new();
+        for l in text.lines() {
+            let mut f = l.split('\t');
+            if let (Some(t), Some(w), Some(e)) = (f.next(), f.next(), f.next()) {
+                latest.insert((unescape(t), unescape(w)), unescape(e));
+            }
+        }
+        let mut v: Vec<(String, String, String)> = latest.into_iter().filter(|(_, e)| !e.is_empty()).map(|((t, w), e)| (t, w, e)).collect();
+        v.sort();
+        v
+    }
+
     /// One message of a chat by its id.
     pub fn find(&self, chat: &str, id: &str) -> Option<Msg> {
         let text = std::fs::read_to_string(self.file(chat)).ok()?;
-        text.lines().filter_map(|l| Msg::parse(chat, l)).filter(|m| m.id == id).next_back()
+        text.lines().filter_map(|l| Msg::parse(chat, l)).rfind(|m| m.id == id)
     }
 
     /// The last `n` messages of a chat, oldest first.
@@ -628,7 +673,7 @@ mod tests {
     }
 
     fn msg(id: &str, chat: &str, time: i64, text: &str, mine: bool) -> Msg {
-        Msg { id: id.into(), chat: chat.into(), from: "39333@s.whatsapp.net".into(), name: "Anna".into(), text: text.into(), time, mine, media: String::new() }
+        Msg { id: id.into(), chat: chat.into(), from: "39333@s.whatsapp.net".into(), name: "Anna".into(), text: text.into(), time, mine, media: String::new(), reply: String::new() }
     }
 
     #[test]

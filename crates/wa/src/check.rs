@@ -155,7 +155,7 @@ mod tests {
         let mut s = Store::open(&d).unwrap();
         let chat = "39333@s.whatsapp.net";
         for (i, id) in ["a", "b", "b"].iter().enumerate() {
-            let m = Msg { id: id.to_string(), chat: chat.into(), from: chat.into(), name: "A".into(), text: format!("t{i}"), time: 1_700_000_000 + i as i64, mine: false, media: String::new() };
+            let m = Msg { id: id.to_string(), chat: chat.into(), from: chat.into(), name: "A".into(), text: format!("t{i}"), time: 1_700_000_000 + i as i64, mine: false, media: String::new(), reply: String::new() };
             s.add(&m, false).unwrap();
         }
         s.chat_mut("39444@s.whatsapp.net").time = 5;

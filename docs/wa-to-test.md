@@ -31,6 +31,8 @@ Sending was checked on the real account on 2026-12-17 (the log showed verdict No
 
 20. Sending media: the paperclip opens the file chooser (several files: one message each; the written text is the first caption); drop files on the window (it says Rilascia i file per inviarli); Ctrl+V a screenshot or files copied in davide-files; the microphone (empty composer) records, "registro 0:07" in the composer, Invio or the plane sends, Esc drops. On the phone: the photo, the file, the voice note (it plays, with its waveform) must arrive. Our own copy shows at once.
 
+21. Right button on a message: Rispondi (the answer shows the quote; Esc cancels), Modifica on one of ours (within 15 minutes), Inoltra (pick the chat), Reagisci… (the chip shows under the message and on the phone), Elimina per tutti / per me (second click confirms). Ticks on ours; "sta scrivendo…" and "online" in the header; a draft comes back when you reopen the chat.
+
 If something does not work, `~/.local/share/davide-apps/wa/wa.log` says what was asked, what the governor and the library answered and how long it took (no message texts).
 
 Known gaps: media (shown as 📷 Foto, 🎤 Messaggio vocale…), replies, reactions, voice, calls, group members, notifications, the profile pictures.

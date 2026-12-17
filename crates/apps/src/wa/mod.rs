@@ -18,7 +18,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use ::wa::media::{self, Info, Kind};
-use ::wa::{note, Chat, ChatAct, Cmd, Event, Msg as Message};
+use ::wa::{note, Chat, ChatAct, Cmd, Event, Msg as Message, MsgAct};
 use files::png::Image;
 use wire::*;
 
@@ -145,9 +145,21 @@ fn word_at(text: &str, at: usize) -> (usize, usize) {
 }
 
 /// What can be done to a chat from its entry; the labels are tg's.
+/// The emoji of the reactions' menu.
+const REACTIONS: [&str; 6] = ["👍", "❤️", "😂", "😮", "😢", "🙏"];
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Act {
     // A message.
+    Reply,
+    Edit,
+    Forward,
+    React,
+    /// One emoji of the reactions' menu (an index of `REACTIONS`).
+    Emoji(u8),
+    PinMessage,
+    RevokeAll,
+    DeleteMe,
     Open,
     Save,
     Show,
@@ -167,8 +179,16 @@ pub enum Act {
 }
 
 impl Act {
-    pub fn label(self) -> &'static str {
+    pub fn label(&self) -> &'static str {
         match self {
+            Act::Reply => "Rispondi",
+            Act::Edit => "Modifica",
+            Act::Forward => "Inoltra",
+            Act::React => "Reagisci…",
+            Act::Emoji(i) => REACTIONS[*i as usize],
+            Act::PinMessage => "Fissa il messaggio",
+            Act::RevokeAll => "Elimina per tutti",
+            Act::DeleteMe => "Elimina per me",
             Act::Open => "Apri",
             Act::Save => "Salva con nome…",
             Act::Show => "Mostra nella cartella",
@@ -189,6 +209,7 @@ impl Act {
 
     pub fn key(self) -> &'static str {
         match self {
+            Act::Reply | Act::Edit | Act::Forward | Act::React | Act::Emoji(_) | Act::PinMessage | Act::RevokeAll | Act::DeleteMe => "",
             Act::Open | Act::Save | Act::Show | Act::CopyPath | Act::CopyImage | Act::Select => "",
             Act::Copy => "Ctrl+C",
             Act::MarkRead | Act::MarkUnread => "Ctrl+U",
@@ -200,7 +221,7 @@ impl Act {
 
     fn cmd(self, chat: String) -> Cmd {
         let act = match self {
-            Act::Open | Act::Save | Act::Show | Act::CopyPath | Act::Copy | Act::CopyImage | Act::Select => return Cmd::Open(chat),
+            Act::Reply | Act::Edit | Act::Forward | Act::React | Act::Emoji(_) | Act::PinMessage | Act::RevokeAll | Act::DeleteMe | Act::Open | Act::Save | Act::Show | Act::CopyPath | Act::Copy | Act::CopyImage | Act::Select => return Cmd::Open(chat),
             Act::MarkRead => ChatAct::Read(true),
             Act::MarkUnread => ChatAct::Read(false),
             Act::Pin => ChatAct::Pin(true),
@@ -222,6 +243,8 @@ pub struct Menu {
     pub at: (i32, i32),
     pub acts: Vec<Act>,
     pub hover: Option<usize>,
+    /// A deletion waits for a second click: its place in `acts`.
+    pub armed: Option<usize>,
 }
 
 /// What a media message shows: what it is, and the picture to draw (the
@@ -346,6 +369,20 @@ pub struct Wa {
     menu: Option<Menu>,
     /// The media of the messages shown, by message id.
     media: HashMap<String, Shown>,
+    /// How far our messages got (1 sent, 2 delivered, 3 read), by id.
+    acks: HashMap<String, u8>,
+    /// The open chat's reactions: by message, who and emoji.
+    reactions: HashMap<String, Vec<(String, String)>>,
+    /// Who is typing, until when, by chat.
+    typing_in: HashMap<String, Instant>,
+    /// Online or last seen, by chat.
+    online: HashMap<String, (bool, i64)>,
+    /// The message the next one answers.
+    replying: Option<String>,
+    /// The message of ours being edited.
+    editing: Option<String>,
+    /// A message to send to the chat picked: its chat and id.
+    forwarding: Option<(String, String)>,
     /// Files downloaded, by message id.
     files: HashMap<String, std::path::PathBuf>,
     /// Downloads asked for and not done, and what each is for.
@@ -372,7 +409,7 @@ pub struct Wa {
 
 impl Default for Wa {
     fn default() -> Wa {
-        Wa { windows: Vec::new(), backend: None, step: Step::Starting, notice: None, failure: None, drafts: Vec::new(), held: None, ban: None, sending: Vec::new(), chats: Vec::new(), open: None, msgs: Vec::new(), list_top: 0, folder: 0, filter: Editor::new(), picked: 0, focus: Focus::Filter, scroll: 0, asked: None, composer: Editor::new(), active: false, typing: None, menu: None, media: HashMap::new(), files: HashMap::new(), follow: HashMap::new(), fetching: HashSet::new(), playing: None, player: None, recorder: None, recording: None, dropping: false, drop: None, sel: None, selecting: false, chooser: None, note: None, notices: Vec::new(), notified: Vec::new() }
+        Wa { windows: Vec::new(), backend: None, step: Step::Starting, notice: None, failure: None, drafts: Vec::new(), held: None, ban: None, sending: Vec::new(), chats: Vec::new(), open: None, msgs: Vec::new(), list_top: 0, folder: 0, filter: Editor::new(), picked: 0, focus: Focus::Filter, scroll: 0, asked: None, composer: Editor::new(), active: false, typing: None, menu: None, media: HashMap::new(), acks: HashMap::new(), reactions: HashMap::new(), typing_in: HashMap::new(), online: HashMap::new(), replying: None, editing: None, forwarding: None, files: HashMap::new(), follow: HashMap::new(), fetching: HashSet::new(), playing: None, player: None, recorder: None, recording: None, dropping: false, drop: None, sel: None, selecting: false, chooser: None, note: None, notices: Vec::new(), notified: Vec::new() }
     }
 }
 
@@ -440,7 +477,12 @@ impl Wa {
     /// What can be done to message `id`.
     fn message_acts(&self, id: &str) -> Vec<Act> {
         let Some(m) = self.msgs.iter().find(|m| m.id == id) else { return Vec::new() };
-        let mut acts = Vec::new();
+        let mut acts = vec![Act::Reply];
+        if m.mine && !self.media.contains_key(id) && !m.text.starts_with('🚫') {
+            acts.push(Act::Edit);
+        }
+        acts.push(Act::Forward);
+        acts.push(Act::React);
         if let Some(s) = self.media.get(id) {
             acts.extend([Act::Open, Act::Save, Act::Show, Act::CopyPath]);
             if matches!(s.info.kind, Kind::Image | Kind::Sticker) {
@@ -451,6 +493,11 @@ impl Wa {
             acts.push(Act::Copy);
         }
         acts.push(Act::Select);
+        acts.push(Act::PinMessage);
+        if m.mine {
+            acts.push(Act::RevokeAll);
+        }
+        acts.push(Act::DeleteMe);
         acts
     }
 
@@ -492,6 +539,10 @@ impl Wa {
             let pic = (!info.thumb.is_empty()).then(|| media::jpeg_rgba(&info.thumb, 512)).flatten().map(|(w, h, rgba)| Rc::new(Image::new(w, h, rgba)));
             self.media.insert(m.id.clone(), Shown { info, pic });
         }
+    }
+
+    pub fn ctx(&self) -> draw::Ctx<'_> {
+        draw::Ctx { media: &self.media, acks: &self.acks, reactions: &self.reactions }
     }
 
     pub fn take_notices(&mut self) -> Vec<Notice> {
@@ -579,7 +630,7 @@ impl Wa {
 
     /// Something in the indicator changes with time.
     fn timed(&self) -> bool {
-        self.held.is_some() || self.ban.is_some() || self.failure.is_some() || !self.sending.is_empty()
+        self.held.is_some() || self.ban.is_some() || self.failure.is_some() || !self.sending.is_empty() || !self.typing_in.is_empty()
     }
 
     /// Forgets what ran out.
@@ -587,14 +638,18 @@ impl Wa {
         self.held = self.held.take().filter(|h| h.shown > now);
         self.ban = self.ban.filter(|t| *t > now);
         self.failure = self.failure.take().filter(|(_, t)| *t > now);
+        self.typing_in.retain(|_, t| *t > now);
     }
 
     /// Opens a chat: its messages are asked for, the view goes to the end.
     fn open_chat(&mut self, id: &str) -> Vec<Cmd> {
+        self.keep_draft();
         self.open = Some(id.to_string());
         self.msgs.clear();
+        self.reactions.clear();
         self.scroll = 0;
         self.asked = None;
+        (self.replying, self.editing, self.sel) = (None, None, None);
         self.composer = Editor::new();
         if let Some(k) = self.drafts.iter().position(|(c, _)| c == id) {
             let (_, text) = self.drafts.remove(k);
@@ -602,6 +657,16 @@ impl Wa {
         }
         self.focus = Focus::Composer;
         vec![Cmd::Open(id.to_string())]
+    }
+
+    /// What was written in the open chat and not sent stays for when it is opened again.
+    fn keep_draft(&mut self) {
+        let Some(chat) = self.open.clone() else { return };
+        let text = self.composer.text().to_string();
+        self.drafts.retain(|(c, _)| *c != chat);
+        if !text.trim().is_empty() && self.editing.is_none() {
+            self.drafts.push((chat, text));
+        }
     }
 
     fn set_folder(&mut self, k: usize) {
@@ -973,6 +1038,38 @@ impl Client<Wa> {
                         more.push(Cmd::Older { chat, have: t.msgs.len() });
                     }
                 }
+                Event::Amended(m) => {
+                    t.learn(std::slice::from_ref(&m));
+                    t.media.remove(&m.id);
+                    t.learn(std::slice::from_ref(&m));
+                    if let Some(x) = t.msgs.iter_mut().find(|x| x.id == m.id) {
+                        *x = m;
+                    }
+                }
+                Event::Reactions { chat, list } => {
+                    if t.open.as_deref() == Some(chat.as_str()) {
+                        t.reactions.clear();
+                        for (target, who, emoji) in list {
+                            t.reactions.entry(target).or_default().push((who, emoji));
+                        }
+                    }
+                }
+                Event::Ack { ids, level, .. } => {
+                    for id in ids {
+                        let e = t.acks.entry(id).or_insert(1);
+                        *e = (*e).max(level);
+                    }
+                }
+                Event::Typing { chat, typing } => {
+                    if typing {
+                        t.typing_in.insert(chat, Instant::now() + Duration::from_secs(6));
+                    } else {
+                        t.typing_in.remove(&chat);
+                    }
+                }
+                Event::Online { chat, online, last_seen } => {
+                    t.online.insert(chat, (online, last_seen));
+                }
                 Event::Sent => {
                     if !t.sending.is_empty() {
                         t.sending.remove(0);
@@ -1159,10 +1256,20 @@ impl Client<Wa> {
                 key::RETURN | key::KP_ENTER => {
                     let id = t.visible().get(t.picked).map(|c| c.id.clone());
                     if let Some(id) = id {
-                        cmds = t.open_chat(&id);
+                        match t.forwarding.take() {
+                            Some((chat, msg)) => {
+                                cmds.push(Cmd::Msg { chat, id: msg, act: MsgAct::Forward(id) });
+                                t.note = None;
+                                t.focus = Focus::Composer;
+                            }
+                            None => cmds = t.open_chat(&id),
+                        }
                     }
                 }
                 key::ESCAPE => {
+                    if t.forwarding.take().is_some() {
+                        t.note = None;
+                    }
                     t.filter = Editor::new();
                     t.picked = 0;
                     if t.open.is_some() {
@@ -1179,7 +1286,14 @@ impl Client<Wa> {
         } else {
             match sym {
                 key::UP | key::DOWN if alt => cmds = t.move_selection(if sym == key::UP { -1 } else { 1 }),
+                key::ESCAPE if t.replying.is_some() || t.editing.is_some() => {
+                    if t.editing.take().is_some() {
+                        t.composer = Editor::new();
+                    }
+                    t.replying = None;
+                }
                 key::ESCAPE => {
+                    t.keep_draft();
                     t.open = None;
                     t.msgs.clear();
                     t.focus = Focus::Filter;
@@ -1192,7 +1306,10 @@ impl Client<Wa> {
                 key::RETURN | key::KP_ENTER if !shift => {
                     let text = t.composer.text().trim().to_string();
                     if let (Some(chat), false) = (t.open.clone(), text.is_empty()) {
-                        cmds.push(Cmd::Send { chat, text });
+                        match t.editing.take() {
+                            Some(id) => cmds.push(Cmd::Msg { chat, id, act: MsgAct::Edit(text) }),
+                            None => cmds.push(Cmd::Send { chat, text, reply: t.replying.take() }),
+                        }
                         t.composer = Editor::new();
                         t.scroll = 0;
                         t.typing = None;
@@ -1239,7 +1356,7 @@ impl Client<Wa> {
         let t = &self.app;
         let Some(chat) = t.open.clone() else { return };
         let group = t.chats.iter().find(|c| c.id == chat).is_some_and(|c| c.group);
-        let all = draw::rows(&t.msgs, &t.media, group, (l.view.2 / cw).max(1) as usize, (cw, ch)).len();
+        let all = draw::rows(&t.msgs, &t.ctx(), group, (l.view.2 / cw).max(1) as usize, (cw, ch)).len();
         let view = (l.view.3 / ch).max(1) as usize;
         let max = all.saturating_sub(view);
         let t = &mut self.app;
@@ -1294,13 +1411,13 @@ impl Client<Wa> {
                 let chat = self.app.visible().get(k).map(|c| c.id.clone());
                 if let Some(chat) = chat {
                     let acts = self.app.chat_acts(&chat);
-                    self.app.menu = Some(Menu { chat, msg: None, at: (x as i32, y as i32), acts, hover: None });
+                    self.app.menu = Some(Menu { chat, msg: None, at: (x as i32, y as i32), acts, hover: None, armed: None });
                 }
             } else if let (Some(chat), Some(hit)) = (self.app.open.clone(), self.wa_hit(i, x, y)) {
                 let id = self.app.msgs[hit.msg].id.clone();
                 let acts = self.app.message_acts(&id);
                 if !acts.is_empty() {
-                    self.app.menu = Some(Menu { chat, msg: Some(id), at: (x as i32, y as i32), acts, hover: None });
+                    self.app.menu = Some(Menu { chat, msg: Some(id), at: (x as i32, y as i32), acts, hover: None, armed: None });
                 }
             }
             return self.wa_damage(s, i);
@@ -1311,11 +1428,22 @@ impl Client<Wa> {
         if pressed && self.app.menu.is_some() {
             let size = self.app.windows[i].size;
             let cell = self.cell();
-            let m = self.app.menu.take().unwrap();
+            let mut m = self.app.menu.take().unwrap();
             if let Some(k) = draw::menu_item(&m, size, cell, x, y) {
-                match m.msg {
-                    Some(id) => self.wa_message_act(m.acts[k], &id),
-                    None => self.wa_send(m.acts[k].cmd(m.chat)),
+                let act = m.acts[k];
+                match m.msg.clone() {
+                    // A deletion asks twice.
+                    Some(_) if matches!(act, Act::RevokeAll | Act::DeleteMe) && m.armed != Some(k) => {
+                        m.armed = Some(k);
+                        self.app.menu = Some(m);
+                    }
+                    // The reactions are a menu of their own.
+                    Some(id) if act == Act::React => {
+                        let acts = (0..REACTIONS.len() as u8).map(Act::Emoji).collect();
+                        self.app.menu = Some(Menu { chat: m.chat, msg: Some(id), at: m.at, acts, hover: None, armed: None });
+                    }
+                    Some(id) => self.wa_message_act(act, &id),
+                    None => self.wa_send(act.cmd(m.chat)),
                 }
             }
             return self.wa_damage(s, i);
@@ -1347,10 +1475,16 @@ impl Client<Wa> {
                 let k = self.app.list_top + ((y - l.list.1 as f64) / l.entry_h as f64) as usize;
                 let id = self.app.visible().get(k).map(|c| c.id.clone());
                 if let Some(id) = id {
-                    for cmd in self.app.open_chat(&id) {
-                        self.wa_send(cmd);
+                    if let Some((chat, msg)) = self.app.forwarding.take() {
+                        self.app.note = None;
+                        self.app.focus = Focus::Composer;
+                        self.wa_send(Cmd::Msg { chat, id: msg, act: MsgAct::Forward(id) });
+                    } else {
+                        for cmd in self.app.open_chat(&id) {
+                            self.wa_send(cmd);
+                        }
+                        self.wa_resize_editor(i);
                     }
-                    self.wa_resize_editor(i);
                 }
                 return self.wa_damage(s, i);
             }
@@ -1362,7 +1496,13 @@ impl Client<Wa> {
                 } else if send {
                     let text = self.app.composer.text().trim().to_string();
                     let chat = self.app.open.clone().unwrap_or_default();
-                    self.wa_send(Cmd::Send { chat, text });
+                    match self.app.editing.take() {
+                        Some(id) => self.wa_send(Cmd::Msg { chat, id, act: MsgAct::Edit(text) }),
+                        None => {
+                            let reply = self.app.replying.take();
+                            self.wa_send(Cmd::Send { chat, text, reply });
+                        }
+                    }
                     self.app.composer = Editor::new();
                     self.app.scroll = 0;
                     self.wa_resize_editor(i);
@@ -1443,7 +1583,7 @@ impl Client<Wa> {
         let (cw, ch) = self.cell();
         let t = &self.app;
         let chat = t.chats.iter().find(|c| Some(&c.id) == t.open.as_ref())?;
-        let all = draw::rows(&t.msgs, &t.media, chat.group, (l.view.2 / cw).max(1) as usize, (cw, ch));
+        let all = draw::rows(&t.msgs, &t.ctx(), chat.group, (l.view.2 / cw).max(1) as usize, (cw, ch));
         let view = (l.view.3 / ch).max(0) as usize;
         let first = draw::first_row(all.len(), view, t.scroll);
         let end = all.len().min(first + view);
@@ -1569,11 +1709,41 @@ impl Client<Wa> {
                     self.set_text_clipboard(t);
                 }
             }
+            Act::Reply => {
+                self.app.replying = Some(id.to_string());
+                self.app.editing = None;
+                self.app.focus = Focus::Composer;
+            }
+            Act::Edit => {
+                if let Some(t) = self.app.msgs.iter().find(|m| m.id == id).map(|m| m.text.clone()) {
+                    self.app.composer = Editor::new();
+                    self.app.composer.insert_text(&t);
+                    (self.app.editing, self.app.replying, self.app.focus) = (Some(id.to_string()), None, Focus::Composer);
+                }
+            }
+            Act::Forward => {
+                if let Some(chat) = self.app.open.clone() {
+                    self.app.forwarding = Some((chat, id.to_string()));
+                    (self.app.focus, self.app.filter, self.app.picked) = (Focus::Filter, Editor::new(), 0);
+                    self.app.say("inoltra a: scegli la chat, Invio");
+                }
+            }
+            Act::PinMessage => self.wa_msg(id, MsgAct::Pin(true)),
+            Act::RevokeAll => self.wa_msg(id, MsgAct::Revoke),
+            Act::DeleteMe => self.wa_msg(id, MsgAct::DeleteForMe),
+            Act::Emoji(i) => self.wa_msg(id, MsgAct::React(REACTIONS[i as usize].to_string())),
+            Act::React | Act::MarkRead | Act::MarkUnread | Act::Pin | Act::Unpin | Act::Mute | Act::Unmute | Act::Archive | Act::Unarchive => {}
             Act::Select => {
                 let len = self.app.text_of(id).map_or(0, |t| t.len());
                 self.app.sel = Some(Sel { anchor: (id.to_string(), 0), head: (id.to_string(), len) });
             }
-            _ => {}
+        }
+    }
+
+    /// Something done to a message of the open chat.
+    fn wa_msg(&mut self, id: &str, act: MsgAct) {
+        if let Some(chat) = self.app.open.clone() {
+            self.wa_send(Cmd::Msg { chat, id: id.to_string(), act });
         }
     }
 
@@ -1671,7 +1841,7 @@ impl Client<Wa> {
         let (cw, ch) = self.cell();
         let t = &self.app;
         let Some(chat) = t.chats.iter().find(|c| Some(&c.id) == t.open.as_ref()) else { return };
-        let all = draw::rows(&t.msgs, &t.media, chat.group, (l.view.2 / cw).max(1) as usize, (cw, ch));
+        let all = draw::rows(&t.msgs, &t.ctx(), chat.group, (l.view.2 / cw).max(1) as usize, (cw, ch));
         let view = (l.view.3 / ch).max(0) as usize;
         let first = draw::first_row(all.len(), view, t.scroll);
         let mut ids: Vec<String> = all.iter().skip(first).take(view).filter(|r| r.pic.is_some()).map(|r| t.msgs[r.msg].id.clone()).collect();
@@ -1789,7 +1959,7 @@ mod tests {
     }
 
     fn msg(id: &str, chat: &str, from: &str, name: &str, time: i64, text: &str, mine: bool) -> Message {
-        Message { id: id.into(), chat: chat.into(), from: from.into(), name: name.into(), text: text.into(), time, mine, media: String::new() }
+        Message { id: id.into(), chat: chat.into(), from: from.into(), name: name.into(), text: text.into(), time, mine, media: String::new(), reply: String::new() }
     }
 
     #[test]
@@ -1879,7 +2049,7 @@ mod tests {
         for (name, step) in shots {
             a.app.step = step;
             a.app.chats = chats.clone();
-            a.app.menu = (name == "wa-menu").then(|| Menu { chat: "1203@g.us".into(), msg: None, at: (260, 150), acts: a.app.chat_acts("1203@g.us"), hover: Some(1) });
+            a.app.menu = (name == "wa-menu").then(|| Menu { chat: "1203@g.us".into(), msg: None, at: (260, 150), acts: a.app.chat_acts("1203@g.us"), hover: Some(1), armed: None });
             let now = Instant::now();
             a.app.held = (name == "wa-limit").then(|| Held { what: "messaggi".into(), refused: true, ready: now + Duration::from_secs(40), shown: now + Duration::from_secs(40) });
             a.app.failure = (name == "wa-fault").then(|| ("limite messaggi: riprova tra 41 s".to_string(), now + Duration::from_secs(30)));
@@ -1920,6 +2090,9 @@ mod tests {
                 a.app.media.insert("m3".into(), Shown { info: info(Kind::Voice, 31_000, "audio/ogg", "", 23, 0, 0, ""), pic: None });
                 a.app.media.insert("m4".into(), Shown { info: info(Kind::Document, 1_300_000, "application/pdf", "relazione-finale.pdf", 0, 0, 0, ""), pic: None });
                 a.app.media.insert("m5".into(), Shown { info: info(Kind::Gif, 800_000, "video/mp4", "", 3, 320, 240, "una gif"), pic: Some(photo(80, 60, 30)) });
+                ms[5].reply = "m1\u{1f}39333111@s.whatsapp.net\u{1f}Il tramonto di ieri".into();
+                a.app.acks.insert("m6".into(), 3);
+                a.app.reactions.insert("m5".into(), vec![("x".into(), "👍".into()), ("y".into(), "👍".into()), ("me".into(), "❤️".into())]);
                 a.app.msgs = ms;
                 a.app.playing = Some(Playing { id: "m3".into(), total: 23.0, pos: 9.0, paused: false });
                 a.app.sel = Some(Sel { anchor: ("m6".into(), 3), head: ("m6".into(), 14) });

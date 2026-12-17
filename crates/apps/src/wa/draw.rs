@@ -98,6 +98,17 @@ pub struct Row {
     pub pic: Option<(usize, usize, i32, i32)>,
     /// A voice note's row: how many cells of the waveform, where the text's wave starts.
     pub voice: Option<(usize, usize)>,
+    /// Our message was read: its ticks are lit.
+    pub read: bool,
+}
+
+/// What the rows need besides the messages.
+pub struct Ctx<'a> {
+    pub media: &'a std::collections::HashMap<String, Shown>,
+    /// How far our messages got: 1 sent, 2 delivered, 3 read.
+    pub acks: &'a std::collections::HashMap<String, u8>,
+    /// The reactions of the open chat's messages: who, emoji.
+    pub reactions: &'a std::collections::HashMap<String, Vec<(String, String)>>,
 }
 
 /// The size a picture is shown at: its own shape, within a box that fits the view.
@@ -117,7 +128,7 @@ pub fn pic_size(s: &Shown, cols: usize, (cw, ch): (i32, i32)) -> (i32, i32) {
 }
 
 /// The messages as text rows, oldest first, for a view `cols` cells wide.
-pub fn rows(msgs: &[Msg], media: &std::collections::HashMap<String, Shown>, group: bool, cols: usize, cell @ (cw, ch): (i32, i32)) -> Vec<Row> {
+pub fn rows(msgs: &[Msg], ctx: &Ctx, group: bool, cols: usize, cell @ (cw, ch): (i32, i32)) -> Vec<Row> {
     use ::wa::media::Kind;
     let gutter = if group { ((AVATAR_MSG + 8 + cw - 1) / cw) as usize } else { 0 };
     let maxw = cols.saturating_sub(gutter + 3).clamp(8, BUBBLE_COLS);
@@ -129,13 +140,13 @@ pub fn rows(msgs: &[Msg], media: &std::collections::HashMap<String, Shown>, grou
             day = Some((y, mo, d));
             let text = format!("{d} {} {y}", MONTHS[(mo as usize).clamp(1, 12) - 1]);
             let width = cells(&text) + 2;
-            out.push(Row { mine: false, msg: mi, left: cols.saturating_sub(width) / 2, width, text, start: None, name: None, sender: None, first: true, last: true, time: None, day: true, pic: None, voice: None });
+            out.push(Row { mine: false, msg: mi, left: cols.saturating_sub(width) / 2, width, text, start: None, name: None, sender: None, first: true, last: true, time: None, day: true, pic: None, voice: None, read: false });
         }
         let name = (group && !m.mine).then(|| {
             let n = if m.name.is_empty() { super::name_of(&m.from) } else { m.name.clone() };
             (n, person(&m.from))
         });
-        let shown = media.get(&m.id);
+        let shown = ctx.media.get(&m.id);
         let body = super::body(m, shown);
         let lines: Vec<(String, usize)> = wrap(&body, maxw.saturating_sub(2)).iter().map(|l| (body[l.start..l.end].trim_end_matches('\n').to_string(), l.start)).collect();
         // What goes above the text: a picture, or a card of one or two lines.
@@ -165,15 +176,49 @@ pub fn rows(msgs: &[Msg], media: &std::collections::HashMap<String, Shown>, grou
                 }
             }
         }
-        let time = hm(m.time);
+        // What it answers.
+        let quote: Option<String> = (!m.reply.is_empty()).then(|| {
+            let mut f = m.reply.split('\u{1f}');
+            let (qid, who, text) = (f.next().unwrap_or(""), f.next().unwrap_or(""), f.next().unwrap_or(""));
+            let by = match msgs.iter().find(|x| x.id == qid) {
+                Some(x) if x.mine => "Tu".to_string(),
+                Some(x) if !x.name.is_empty() => x.name.clone(),
+                _ => super::name_of(who),
+            };
+            let line = format!("↩ {by}: {}", text.replace('\n', " "));
+            line.chars().take(maxw.saturating_sub(2)).collect()
+        });
+        if let Some(q) = &quote {
+            card_w = card_w.max(cells(q));
+        }
+        let tick = if m.mine {
+            match ctx.acks.get(&m.id).copied().unwrap_or(1) {
+                1 => " ✓",
+                _ => " ✓✓",
+            }
+        } else {
+            ""
+        };
+        let time = format!("{}{tick}", hm(m.time));
+        let read = m.mine && ctx.acks.get(&m.id).copied().unwrap_or(1) >= 3;
+        let chips: Option<String> = ctx.reactions.get(&m.id).filter(|r| !r.is_empty()).map(|r| {
+            let mut counts: Vec<(String, usize)> = Vec::new();
+            for (_, e) in r {
+                match counts.iter_mut().find(|c| c.0 == *e) {
+                    Some(c) => c.1 += 1,
+                    None => counts.push((e.clone(), 1)),
+                }
+            }
+            counts.iter().map(|(e, n)| if *n > 1 { format!("{e} {n}") } else { e.clone() }).collect::<Vec<_>>().join("  ")
+        });
         let widest = lines.iter().map(|l| cells(&l.0)).max().unwrap_or(0);
         let named = name.as_ref().map_or(0, |(n, _)| cells(n));
         let tail = lines.last().map_or(0, |l| cells(&l.0)) + cells(&time) + 1;
-        let inner = widest.max(named).max(tail).max(card_w).max(cells(&time) + 1);
+        let inner = widest.max(named).max(tail).max(card_w).max(cells(&time) + 1).max(chips.as_ref().map_or(0, |c| cells(c)));
         let width = inner + 2;
         let left = if m.mine { cols.saturating_sub(width) } else { gutter };
         let sender = (group && !m.mine).then(|| (if m.name.is_empty() { super::name_of(&m.from) } else { m.name.clone() }, m.from.clone()));
-        let plain = |text: String, start: Option<usize>, first: bool, last: bool| Row { mine: m.mine, msg: mi, text, start, name: None, sender: None, first, last, left, width, time: None, day: false, pic: None, voice: None };
+        let plain = |text: String, start: Option<usize>, first: bool, last: bool| Row { mine: m.mine, msg: mi, text, start, name: None, sender: None, first, last, left, width, time: None, day: false, pic: None, voice: None, read: false };
         let named_row = name.is_some();
         if let Some(nm) = name {
             let mut r = plain(String::new(), None, true, false);
@@ -181,6 +226,10 @@ pub fn rows(msgs: &[Msg], media: &std::collections::HashMap<String, Shown>, grou
             out.push(r);
         }
         let mut first = !named_row;
+        if let Some(q) = quote {
+            out.push(plain(q, None, first, false));
+            first = false;
+        }
         if let Some((n, pw, ph)) = pic {
             for k in 0..n {
                 let mut r = plain(String::new(), None, first, false);
@@ -200,11 +249,17 @@ pub fn rows(msgs: &[Msg], media: &std::collections::HashMap<String, Shown>, grou
         let n = lines.len();
         for (i, (l, start)) in lines.into_iter().enumerate() {
             let last = i + 1 == n;
-            let mut r = plain(l, (!body.is_empty()).then_some(start), first, last);
-            r.sender = if last { sender.clone() } else { None };
+            let mut r = plain(l, (!body.is_empty()).then_some(start), first, last && chips.is_none());
+            r.sender = if last && chips.is_none() { sender.clone() } else { None };
             r.time = last.then(|| time.clone());
+            r.read = read;
             out.push(r);
             first = false;
+        }
+        if let Some(c) = chips {
+            let mut r = plain(c, None, false, true);
+            r.sender = sender.clone();
+            out.push(r);
         }
     }
     out
@@ -302,7 +357,8 @@ fn draw_menu(c: &mut Canvas, g: &mut Glyphs, m: &Menu, size: (i32, i32)) {
         if m.hover == Some(k) {
             c.fill(x, iy, w, item_h, theme::SELECTED);
         }
-        g.draw_text(c, (x + PAD, iy + 4), a.label(), usize::MAX, theme::FG, false);
+        let armed = m.armed == Some(k);
+        g.draw_text(c, (x + PAD, iy + 4), if armed { "Elimina davvero" } else { a.label() }, usize::MAX, if armed { theme::ERROR } else { theme::FG }, false);
         let key = a.key();
         g.draw_text(c, (x + w - PAD - cells(key) as i32 * cw, iy + 4), key, usize::MAX, theme::DIM, false);
     }
@@ -407,9 +463,26 @@ fn draw_body(c: &mut Canvas, g: &mut Glyphs, wa: &Wa, size: (i32, i32), focused:
         Focus::Composer => "",
     };
     let status = open.map_or_else(String::new, |c| if c.group { "gruppo".to_string() } else { super::name_of(&c.id) });
+    let nowi = std::time::Instant::now();
+    let live = open.and_then(|c| {
+        if wa.typing_in.get(&c.id).is_some_and(|t| *t > nowi) {
+            return Some("sta scrivendo…".to_string());
+        }
+        let (online, seen) = wa.online.get(&c.id).copied()?;
+        if online {
+            Some("online".to_string())
+        } else if seen > 0 {
+            Some(format!("visto {}", if short_date(seen, now).contains(':') { format!("alle {}", short_date(seen, now)) } else { short_date(seen, now) }))
+        } else {
+            None
+        }
+    });
+    let reply_line = wa.replying.as_ref().map(|_| "↩ rispondi · Esc annulla".to_string()).or_else(|| wa.editing.as_ref().map(|_| "✎ modifica il messaggio · Invio salva · Esc annulla".to_string()));
     let (line, color) = match &alert {
         Some((colour, text)) => (text.clone(), *colour),
         None if wa.note.is_some() => (wa.note.clone().unwrap_or_default(), theme::DIM),
+        None if reply_line.is_some() => (reply_line.unwrap_or_default(), SKIN.accent),
+        None if live.is_some() && hint.is_empty() => (live.unwrap_or_default(), SKIN.accent),
         None if !hint.is_empty() => (hint.to_string(), theme::DIM),
         None => (status, theme::DIM),
     };
@@ -426,7 +499,7 @@ fn draw_body(c: &mut Canvas, g: &mut Glyphs, wa: &Wa, size: (i32, i32), focused:
     // The messages, from the bottom.
     let (vx, vy, vw, vh) = l.view;
     let cols = (vw / cw).max(1) as usize;
-    let all = rows(&wa.msgs, &wa.media, chat.group, cols, g.cell);
+    let all = rows(&wa.msgs, &wa.ctx(), chat.group, cols, g.cell);
     let spans = wa.sel_spans();
     let view = (vh / ch).max(0) as usize;
     let first = first_row(all.len(), view, wa.scroll);
@@ -486,7 +559,12 @@ fn draw_body(c: &mut Canvas, g: &mut Glyphs, wa: &Wa, size: (i32, i32), focused:
         if let Some(t) = &r.time {
             let dim = if r.mine { SKIN.dim_out } else { theme::DIM };
             let tw = cells(t);
-            g.draw_text(c, (x + bw - (tw as i32 + 1) * cw, y), t, tw, dim, false);
+            let tx = x + bw - (tw as i32 + 1) * cw;
+            g.draw_text(c, (tx, y), t, tw, dim, false);
+            if r.read {
+                // The ticks of a read message are lit.
+                g.draw_text(c, (tx + (tw as i32 - 2) * cw, y), "✓✓", 2, theme::ACCENT, false);
+            }
         }
         if let Some((name, key)) = &r.sender {
             avatar(c, g, name, key, (vx, y + 2, AVATAR_MSG));
