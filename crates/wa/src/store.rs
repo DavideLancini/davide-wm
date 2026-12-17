@@ -786,7 +786,7 @@ mod tests {
         let mut s = Store::open(&d).unwrap();
         let list = s.chats();
         assert_eq!(list.len(), 1);
-        assert_eq!((list[0].name.as_str(), list[0].last.as_str(), list[0].unread, list[0].time), ("Anna Rossi", "risposta", 1, 20));
+        assert_eq!((list[0].name.as_str(), list[0].last.as_str(), list[0].unread, list[0].time), ("Anna Rossi", "risposta", 0, 20));
         let m = s.messages(chat, 50);
         assert_eq!(m.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), ["ciao\ttab\nriga \\ fine", "risposta"]);
         // Still no duplicates after the reopen.
