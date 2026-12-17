@@ -170,6 +170,8 @@ pub enum Cmd {
     Read(String),
     /// "typing…" in this chat.
     Typing(String),
+    /// Pin, silence, archive or mark a chat: the phone's list changes too.
+    Chat { chat: String, act: ChatAct },
     /// Disconnect and forget the pairing.
     LogOut,
 }
@@ -183,9 +185,20 @@ impl Cmd {
             Cmd::Older { chat, have } => format!("Older {chat} ({have} shown)"),
             Cmd::Read(c) => format!("Read {c}"),
             Cmd::Typing(c) => format!("Typing {c}"),
+            Cmd::Chat { chat, act } => format!("Chat {chat} {act:?}"),
             Cmd::LogOut => "LogOut".into(),
         }
     }
+}
+
+/// What can be done to a chat from its entry.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ChatAct {
+    Pin(bool),
+    Mute(bool),
+    Archive(bool),
+    /// Read (true) or marked as unread (false).
+    Read(bool),
 }
 
 /// What the window is told.
@@ -472,15 +485,16 @@ fn keep_history(store: &mut Store, h: &proto::HistorySync) -> Kept {
         if let Some(n) = c.name.clone().or_else(|| c.display_name.clone()).filter(|n| !n.is_empty()) {
             store.set_title(&id, &n);
         }
+        let (pinned, archived, muted) = (c.pinned.unwrap_or(0), c.archived.unwrap_or(false), c.mute_end_time.unwrap_or(0));
         let chat = store.chat_mut(&id);
-        chat.pinned = c.pinned.unwrap_or(0) > 0;
-        chat.archived = c.archived.unwrap_or(false);
-        chat.muted = c.mute_end_time.unwrap_or(0) > 0;
         chat.unread = c.unread_count.unwrap_or(0);
         let ts = c.conversation_timestamp.or(c.last_msg_timestamp).unwrap_or(0) as i64;
         if ts > chat.time {
             chat.time = ts;
         }
+        store.set_pinned(&id, pinned > 0, pinned as i64);
+        store.set_archived(&id, archived);
+        store.set_muted(&id, muted > 0, muted as i64);
         let before = k.kept;
         for hm in &c.messages {
             k.messages += 1;
@@ -533,6 +547,14 @@ fn flush(s: &mut Store) {
     if let Err(e) = s.flush() {
         note!("store: flush failed: {e}");
     }
+}
+
+/// A chat's flags changed: written out, and the window told.
+fn changed(s: &mut Store, sink: &Out) {
+    flush(s);
+    let (pinned, archived, muted) = s.flags();
+    note!("chats now: {pinned} pinned, {archived} archived, {muted} muted");
+    sink.send(Event::Chats(s.chats()));
 }
 
 /// Keeps a batch of incoming messages: in the store and on the disk, then
@@ -836,6 +858,36 @@ async fn run(dir: PathBuf, mut cmds: UnboundedReceiver<Cmd>, out: Out) {
                     Wa::HistorySync(h) => {
                         note!("history sync event: type {}, chunk {:?}, progress {:?} (kept by the capture hook before the receipt)", h.sync_type(), h.chunk_order(), h.progress());
                     }
+                    Wa::PinUpdate(u) => {
+                        let pinned = u.action.pinned.unwrap_or(false);
+                        let mut s = store.lock().unwrap();
+                        s.set_pinned(&u.jid.to_string(), pinned, u.action_timestamp.map_or(0, |t| t.as_secs()));
+                        note!("pin update: pinned {pinned}, full sync {}", u.from_full_sync);
+                        changed(&mut s, &sink);
+                    }
+                    Wa::MuteUpdate(u) => {
+                        let muted = u.action.muted.unwrap_or(false);
+                        let mut s = store.lock().unwrap();
+                        s.set_muted(&u.jid.to_string(), muted, u.action.mute_end_timestamp.unwrap_or(0));
+                        note!("mute update: muted {muted}, full sync {}", u.from_full_sync);
+                        changed(&mut s, &sink);
+                    }
+                    Wa::ArchiveUpdate(u) => {
+                        let archived = u.action.archived.unwrap_or(false);
+                        let mut s = store.lock().unwrap();
+                        s.set_archived(&u.jid.to_string(), archived);
+                        note!("archive update: archived {archived}, full sync {}", u.from_full_sync);
+                        changed(&mut s, &sink);
+                    }
+                    Wa::MarkChatAsReadUpdate(u) => {
+                        let read = u.action.read.unwrap_or(true);
+                        let mut s = store.lock().unwrap();
+                        s.set_read(&u.jid.to_string(), read);
+                        note!("read mark update: read {read}, full sync {}", u.from_full_sync);
+                        changed(&mut s, &sink);
+                    }
+                    Wa::DeleteChatUpdate(u) => note!("delete chat update (our copy of the messages is kept), full sync {}", u.from_full_sync),
+                    Wa::ClearChatUpdate(u) => note!("clear chat update (our copy of the messages is kept), full sync {}", u.from_full_sync),
                     Wa::ContactUpdate(u) => {
                         let a = &u.action;
                         let name = a.full_name.clone().filter(|n| !n.is_empty()).or_else(|| a.first_name.clone()).unwrap_or_default();
@@ -1063,6 +1115,37 @@ async fn handle(cmd: Cmd, client: Arc<Client>, store: Arc<Mutex<Store>>, gov: Ar
             }
             if let Ok(jid) = chat.parse::<Jid>() {
                 let _ = call("send_composing", &chat, client.chatstate().send_composing(&jid)).await;
+            }
+        }
+        Cmd::Chat { chat, act } => {
+            if let Err(reason) = allow(&gov, Kind::Action, true, &out).await {
+                return out.send(Event::Notice(reason));
+            }
+            let Ok(jid) = chat.parse::<Jid>() else { return };
+            let actions = client.chat_actions();
+            let done = match act {
+                ChatAct::Pin(true) => call("pin_chat", &chat, actions.pin_chat(&jid)).await,
+                ChatAct::Pin(false) => call("unpin_chat", &chat, actions.unpin_chat(&jid)).await,
+                ChatAct::Mute(true) => call("mute_chat", &chat, actions.mute_chat(&jid)).await,
+                ChatAct::Mute(false) => call("unmute_chat", &chat, actions.unmute_chat(&jid)).await,
+                ChatAct::Archive(a) => call(if a { "archive_chat" } else { "unarchive_chat" }, &chat, async { if a { actions.archive_chat(&jid, None).await } else { actions.unarchive_chat(&jid, None).await } }).await,
+                ChatAct::Read(r) => call("mark_chat_as_read", &chat, actions.mark_chat_as_read(&jid, r, None)).await,
+            };
+            match done {
+                Ok(()) => {
+                    let mut s = store.lock().unwrap();
+                    match act {
+                        ChatAct::Pin(p) => s.set_pinned(&chat, p, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)),
+                        ChatAct::Mute(m) => s.set_muted(&chat, m, 0),
+                        ChatAct::Archive(a) => s.set_archived(&chat, a),
+                        ChatAct::Read(r) => s.set_read(&chat, r),
+                    }
+                    flush(&mut s);
+                    out.send(Event::Chats(s.chats()));
+                }
+                Err(e) => {
+                    out.send(Event::Notice(format!("azione sulla chat non riuscita: {e}")));
+                }
             }
         }
         Cmd::LogOut => {

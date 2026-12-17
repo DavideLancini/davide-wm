@@ -168,6 +168,10 @@ pub struct Store {
     /// What the phone said at the end of a chat's history: whether more of it
     /// remains there.
     ends: HashMap<String, String>,
+    /// When a chat was pinned (its place among the pinned), seconds.
+    pins: HashMap<String, String>,
+    /// When a chat's silence ends, seconds (`MAX` for ever).
+    mutes: HashMap<String, String>,
     /// Message ids seen, per chat whose file was read.
     seen: HashMap<String, HashSet<String>>,
     dirty: bool,
@@ -232,9 +236,9 @@ impl Store {
                 })
                 .collect()
         };
-        let (names, saved, titles, lids, ends) = (pairs("names"), pairs("saved"), pairs("titles"), pairs("lids"), pairs("ends"));
+        let (names, saved, titles, lids, ends, pins, mutes) = (pairs("names"), pairs("saved"), pairs("titles"), pairs("lids"), pairs("ends"), pairs("pins"), pairs("mutes"));
         let pns = lids.iter().map(|(l, p)| (p.clone(), l.clone())).collect();
-        Ok(Store { dir: dir.to_path_buf(), chats, names, saved, titles, lids, pns, ends, seen: HashMap::new(), dirty: false, unsynced: HashSet::new(), created: false })
+        Ok(Store { dir: dir.to_path_buf(), chats, names, saved, titles, lids, pns, ends, pins, mutes, seen: HashMap::new(), dirty: false, unsynced: HashSet::new(), created: false })
     }
 
     fn file(&self, chat: &str) -> PathBuf {
@@ -424,9 +428,68 @@ impl Store {
 
     /// The chats, the pinned first, then the latest.
     pub fn chats(&self) -> Vec<Chat> {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+        let pin = |id: &str| self.pins.get(id).and_then(|t| t.parse::<i64>().ok()).unwrap_or(0);
         let mut v: Vec<Chat> = self.chats.values().cloned().collect();
-        v.sort_by(|a, b| b.pinned.cmp(&a.pinned).then(b.time.cmp(&a.time)).then(a.id.cmp(&b.id)));
+        for c in &mut v {
+            // A silence that ran out is over.
+            if c.muted {
+                c.muted = self.mutes.get(&c.id).and_then(|t| t.parse::<i64>().ok()).is_none_or(|end| end > now);
+            }
+        }
+        v.sort_by(|a, b| b.pinned.cmp(&a.pinned).then(pin(&b.id).cmp(&pin(&a.id))).then(b.time.cmp(&a.time)).then(a.id.cmp(&b.id)));
         v
+    }
+
+    /// Seconds, whether it was told in milliseconds or seconds.
+    fn secs(t: i64) -> i64 {
+        if t > 100_000_000_000 {
+            t / 1000
+        } else {
+            t
+        }
+    }
+
+    /// The chat is pinned (since `at`, any unit; 0 or less when not told) or not.
+    pub fn set_pinned(&mut self, jid: &str, pinned: bool, at: i64) {
+        let id = self.canon(jid);
+        self.chat_mut(&id).pinned = pinned;
+        if pinned {
+            self.pins.insert(id, Store::secs(at).to_string());
+        } else {
+            self.pins.remove(&id);
+        }
+        self.dirty = true;
+    }
+
+    /// The chat is silenced until `end` (any unit; 0 or less: for ever), or not.
+    pub fn set_muted(&mut self, jid: &str, muted: bool, end: i64) {
+        let id = self.canon(jid);
+        self.chat_mut(&id).muted = muted;
+        if muted {
+            self.mutes.insert(id, if end <= 0 { i64::MAX } else { Store::secs(end) }.to_string());
+        } else {
+            self.mutes.remove(&id);
+        }
+        self.dirty = true;
+    }
+
+    pub fn set_archived(&mut self, jid: &str, archived: bool) {
+        let id = self.canon(jid);
+        self.chat_mut(&id).archived = archived;
+    }
+
+    /// Read here or on the phone: the count goes; or marked as unread.
+    pub fn set_read(&mut self, jid: &str, read: bool) {
+        let id = self.canon(jid);
+        let c = self.chat_mut(&id);
+        c.unread = if read { 0 } else { c.unread.max(1) };
+    }
+
+    /// Chats pinned, archived, silenced, for the log.
+    pub fn flags(&self) -> (usize, usize, usize) {
+        let all = self.chats();
+        (all.iter().filter(|c| c.pinned).count(), all.iter().filter(|c| c.archived).count(), all.iter().filter(|c| c.muted).count())
     }
 
     fn seen(&mut self, chat: &str) -> &mut HashSet<String> {
@@ -504,7 +567,9 @@ impl Store {
         write_private(&self.dir.join("saved"), &pairs(&self.saved))?;
         write_private(&self.dir.join("titles"), &pairs(&self.titles))?;
         write_private(&self.dir.join("lids"), &pairs(&self.lids))?;
-        write_private(&self.dir.join("ends"), &pairs(&self.ends))
+        write_private(&self.dir.join("ends"), &pairs(&self.ends))?;
+        write_private(&self.dir.join("pins"), &pairs(&self.pins))?;
+        write_private(&self.dir.join("mutes"), &pairs(&self.mutes))
     }
 }
 
@@ -575,6 +640,31 @@ mod tests {
         assert_eq!(s.name_of(lid), "Anna Rossi");
         s.flush().unwrap();
         assert_eq!(Store::open(&d).unwrap().canon(lid), pn);
+    }
+
+    #[test]
+    fn pinned_chats_lead_in_the_order_they_were_pinned_and_a_silence_ends() {
+        let d = dir("pins");
+        let mut s = Store::open(&d).unwrap();
+        let (a, b, c) = ("1@s.whatsapp.net", "2@s.whatsapp.net", "3@s.whatsapp.net");
+        for (id, t) in [(a, 30), (b, 20), (c, 10)] {
+            s.chat_mut(id).time = t;
+        }
+        s.set_pinned(c, true, 1_700_000_000);
+        s.set_pinned(b, true, 1_700_000_500_000);
+        let order: Vec<String> = s.chats().into_iter().map(|c| c.id).collect();
+        assert_eq!(order, [b, c, a]);
+        s.set_muted(a, true, 1_000);
+        assert!(!s.chats().iter().find(|x| x.id == a).unwrap().muted, "a silence in the past is over");
+        s.set_muted(a, true, 0);
+        assert!(s.chats().iter().find(|x| x.id == a).unwrap().muted);
+        s.set_archived(c, true);
+        s.set_read(c, false);
+        assert_eq!(s.flags(), (2, 1, 1));
+        s.flush().unwrap();
+        let t = Store::open(&d).unwrap();
+        assert_eq!(t.chats().into_iter().map(|c| c.id).collect::<Vec<_>>(), [b, c, a]);
+        assert_eq!(t.chat(c).unwrap().unread, 1);
     }
 
     #[test]

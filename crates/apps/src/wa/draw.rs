@@ -4,7 +4,7 @@
 
 use ::wa::{Chat, Msg};
 
-use super::{Focus, Level, Step, Wa};
+use super::{Focus, Level, Menu, Step, Wa};
 use crate::canvas::{corner, Canvas, Color};
 use crate::chatui::*;
 use crate::glyphs::Glyphs;
@@ -205,7 +205,49 @@ fn draw_qr(c: &mut Canvas, code: &str, (x, y, w, h): Rect) {
     }
 }
 
+/// The menu's box, kept inside the window, and the height of its items.
+pub fn menu_rect(m: &Menu, (w, h): (i32, i32), (cw, ch): (i32, i32)) -> (Rect, i32) {
+    let item_h = ch + 8;
+    let cols = m.acts.iter().map(|a| cells(a.label()) + 3 + cells(a.key())).max().unwrap_or(0) as i32;
+    let (mw, mh) = (cols * cw + 2 * PAD, m.acts.len() as i32 * item_h + 8);
+    let x = m.at.0.min(w - mw).max(0);
+    let y = if m.at.1 + mh > h { (m.at.1 - mh).max(0) } else { m.at.1 };
+    ((x, y, mw, mh), item_h)
+}
+
+/// The menu's item at (px, py).
+pub fn menu_item(m: &Menu, size: (i32, i32), cell: (i32, i32), px: f64, py: f64) -> Option<usize> {
+    let (r, item_h) = menu_rect(m, size, cell);
+    if !contains((r.0, r.1 + 4, r.2, r.3 - 8), px, py) {
+        return None;
+    }
+    Some(((py as i32 - r.1 - 4) / item_h) as usize).filter(|i| *i < m.acts.len())
+}
+
+fn draw_menu(c: &mut Canvas, g: &mut Glyphs, m: &Menu, size: (i32, i32)) {
+    let cw = g.cell.0;
+    let ((x, y, w, h), item_h) = menu_rect(m, size, g.cell);
+    c.fill(x - 1, y - 1, w + 2, h + 2, theme::LINE);
+    c.fill(x, y, w, h, theme::PANEL);
+    for (k, a) in m.acts.iter().enumerate() {
+        let iy = y + 4 + k as i32 * item_h;
+        if m.hover == Some(k) {
+            c.fill(x, iy, w, item_h, theme::SELECTED);
+        }
+        g.draw_text(c, (x + PAD, iy + 4), a.label(), usize::MAX, theme::FG, false);
+        let key = a.key();
+        g.draw_text(c, (x + w - PAD - cells(key) as i32 * cw, iy + 4), key, usize::MAX, theme::DIM, false);
+    }
+}
+
 pub fn draw(c: &mut Canvas, g: &mut Glyphs, wa: &Wa, size: (i32, i32), focused: bool, now: i64) {
+    draw_body(c, g, wa, size, focused, now);
+    if let Some(m) = &wa.menu {
+        draw_menu(c, g, m, size);
+    }
+}
+
+fn draw_body(c: &mut Canvas, g: &mut Glyphs, wa: &Wa, size: (i32, i32), focused: bool, now: i64) {
     let (w, h) = size;
     let (cw, ch) = g.cell;
     c.fill(0, 0, w, h, theme::BG);

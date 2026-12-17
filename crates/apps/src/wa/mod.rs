@@ -15,7 +15,7 @@ pub fn check_report() -> String {
 
 use std::time::{Duration, Instant};
 
-use ::wa::{note, Chat, Cmd, Event, Msg as Message};
+use ::wa::{note, Chat, ChatAct, Cmd, Event, Msg as Message};
 use wire::*;
 
 use crate::canvas::Canvas;
@@ -93,6 +93,65 @@ pub struct Open {
     pub window: bool,
 }
 
+/// What can be done to a chat from its entry; the labels are tg's.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Act {
+    MarkRead,
+    MarkUnread,
+    Pin,
+    Unpin,
+    Mute,
+    Unmute,
+    Archive,
+    Unarchive,
+}
+
+impl Act {
+    pub fn label(self) -> &'static str {
+        match self {
+            Act::MarkRead => "Segna come letta",
+            Act::MarkUnread => "Segna come non letta",
+            Act::Pin => "Fissa in alto",
+            Act::Unpin => "Non fissare più",
+            Act::Mute => "Silenzia",
+            Act::Unmute => "Attiva le notifiche",
+            Act::Archive => "Archivia",
+            Act::Unarchive => "Estrai dall'archivio",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Act::MarkRead | Act::MarkUnread => "Ctrl+U",
+            Act::Pin | Act::Unpin => "Ctrl+P",
+            Act::Mute | Act::Unmute => "Ctrl+M",
+            Act::Archive | Act::Unarchive => "Ctrl+E",
+        }
+    }
+
+    fn cmd(self, chat: String) -> Cmd {
+        let act = match self {
+            Act::MarkRead => ChatAct::Read(true),
+            Act::MarkUnread => ChatAct::Read(false),
+            Act::Pin => ChatAct::Pin(true),
+            Act::Unpin => ChatAct::Pin(false),
+            Act::Mute => ChatAct::Mute(true),
+            Act::Unmute => ChatAct::Mute(false),
+            Act::Archive => ChatAct::Archive(true),
+            Act::Unarchive => ChatAct::Archive(false),
+        };
+        Cmd::Chat { chat, act }
+    }
+}
+
+/// The right button's menu, over a chat's entry.
+pub struct Menu {
+    pub chat: String,
+    pub at: (i32, i32),
+    pub acts: Vec<Act>,
+    pub hover: Option<usize>,
+}
+
 /// What wa asks the bus to show.
 pub enum Notice {
     Show { key: u64, title: String, body: String },
@@ -145,6 +204,7 @@ pub struct Wa {
     /// The window has the keyboard.
     active: bool,
     typing: Option<Instant>,
+    menu: Option<Menu>,
     notices: Vec<Notice>,
     /// The chats with a notification, by key (their place here).
     notified: Vec<String>,
@@ -152,7 +212,7 @@ pub struct Wa {
 
 impl Default for Wa {
     fn default() -> Wa {
-        Wa { windows: Vec::new(), backend: None, step: Step::Starting, notice: None, failure: None, drafts: Vec::new(), held: None, ban: None, sending: Vec::new(), chats: Vec::new(), open: None, msgs: Vec::new(), list_top: 0, folder: 0, filter: Editor::new(), picked: 0, focus: Focus::Filter, scroll: 0, asked: None, composer: Editor::new(), active: false, typing: None, notices: Vec::new(), notified: Vec::new() }
+        Wa { windows: Vec::new(), backend: None, step: Step::Starting, notice: None, failure: None, drafts: Vec::new(), held: None, ban: None, sending: Vec::new(), chats: Vec::new(), open: None, msgs: Vec::new(), list_top: 0, folder: 0, filter: Editor::new(), picked: 0, focus: Focus::Filter, scroll: 0, asked: None, composer: Editor::new(), active: false, typing: None, menu: None, notices: Vec::new(), notified: Vec::new() }
     }
 }
 
@@ -162,6 +222,22 @@ pub(crate) fn name_of(jid: &str) -> String {
 }
 
 impl Wa {
+    /// What can be done to `chat` now.
+    fn chat_acts(&self, chat: &str) -> Vec<Act> {
+        let Some(c) = self.chats.iter().find(|c| c.id == chat) else { return Vec::new() };
+        vec![
+            if c.unread > 0 { Act::MarkRead } else { Act::MarkUnread },
+            if c.pinned { Act::Unpin } else { Act::Pin },
+            if c.muted { Act::Unmute } else { Act::Mute },
+            if c.archived { Act::Unarchive } else { Act::Archive },
+        ]
+    }
+
+    /// The chat the shortcuts act on: the open one, else the highlighted.
+    fn target_chat(&self) -> Option<String> {
+        self.open.clone().or_else(|| self.visible().get(self.picked).map(|c| c.id.clone()))
+    }
+
     pub fn take_notices(&mut self) -> Vec<Notice> {
         std::mem::take(&mut self.notices)
     }
@@ -678,7 +754,22 @@ impl Client<Wa> {
         let mut cmds = Vec::new();
         let mut older = false;
         // Ctrl+Tab: the next folder (Ctrl+Shift+Tab: the one before).
-        if ctrl && base == Some(0x6b) {
+        if t.menu.is_some() && sym == key::ESCAPE {
+            t.menu = None;
+        } else if ctrl && matches!(base, Some(0x70 | 0x6d | 0x65 | 0x75)) {
+            if let Some(chat) = t.target_chat() {
+                let acts = t.chat_acts(&chat);
+                let pick = match base {
+                    Some(0x70) => acts.get(1),
+                    Some(0x6d) => acts.get(2),
+                    Some(0x65) => acts.get(3),
+                    _ => acts.first(),
+                };
+                if let Some(act) = pick {
+                    cmds.push(act.cmd(chat));
+                }
+            }
+        } else if ctrl && base == Some(0x6b) {
             t.focus = Focus::Filter;
         } else if ctrl && matches!(sym, key::TAB | key::ISO_LEFT_TAB) {
             let n = t.tabs().len();
@@ -804,13 +895,35 @@ impl Client<Wa> {
     }
 
     pub(crate) fn wa_button(&mut self, s: &mut State, i: usize, button: u32, pressed: bool) {
+        let (x, y) = self.mouse.pos;
+        if button == 0x111 && pressed && matches!(self.app.step, Step::Ready | Step::Offline) {
+            self.app.menu = None;
+            let l = self.wa_layout(i);
+            if crate::chatui::contains(l.list, x, y) {
+                let k = self.app.list_top + ((y - l.list.1 as f64) / l.entry_h as f64) as usize;
+                let chat = self.app.visible().get(k).map(|c| c.id.clone());
+                if let Some(chat) = chat {
+                    let acts = self.app.chat_acts(&chat);
+                    self.app.menu = Some(Menu { chat, at: (x as i32, y as i32), acts, hover: None });
+                }
+            }
+            return self.wa_damage(s, i);
+        }
         if button != 0x110 {
             return;
+        }
+        if pressed && self.app.menu.is_some() {
+            let size = self.app.windows[i].size;
+            let cell = self.cell();
+            let m = self.app.menu.take().unwrap();
+            if let Some(k) = draw::menu_item(&m, size, cell, x, y) {
+                self.wa_send(m.acts[k].cmd(m.chat));
+            }
+            return self.wa_damage(s, i);
         }
         if !pressed {
             return self.wa_editor().release();
         }
-        let (x, y) = self.mouse.pos;
         let l = self.wa_layout(i);
         let browsing = matches!(self.app.step, Step::Ready | Step::Offline);
         if browsing {
@@ -865,6 +978,14 @@ impl Client<Wa> {
     }
 
     pub(crate) fn wa_motion(&mut self, s: &mut State, i: usize) {
+        if let Some(m) = &self.app.menu {
+            let (x, y) = self.mouse.pos;
+            let hover = draw::menu_item(m, self.app.windows[i].size, self.cell(), x, y);
+            if hover != m.hover {
+                self.app.menu.as_mut().unwrap().hover = hover;
+                self.wa_damage(s, i);
+            }
+        }
         if self.mouse.buttons & 1 != 0 {
             let (x, y) = self.mouse.pos;
             let l = self.wa_layout(i);
@@ -976,9 +1097,9 @@ mod tests {
         a.wa_configure(&mut s, 0, 1);
         let now = 1_764_590_400;
         let chats = vec![
-            chat("39333111@s.whatsapp.net", "Anna Rossi", now - 60, "ci vediamo alle otto", 2),
+            Chat { pinned: true, ..chat("39333111@s.whatsapp.net", "Anna Rossi", now - 60, "ci vediamo alle otto", 2) },
             chat("1203@g.us", "Famiglia", now - 3600, "Marco: domenica pranzo da me?", 0),
-            chat("39333222@s.whatsapp.net", "Bruno", now - 86400 * 3, "📷 Foto", 0),
+            Chat { muted: true, ..chat("39333222@s.whatsapp.net", "Bruno", now - 86400 * 3, "📷 Foto", 0) },
         ];
         let group = "1203@g.us";
         let msgs = vec![
@@ -987,12 +1108,13 @@ mod tests {
             msg("3", group, "39333000@s.whatsapp.net", "", now - 3650, "Io ci sono 👍", true),
             msg("4", group, "39333111@s.whatsapp.net", "Anna", now - 3600, "Anch'io", false),
         ];
-        let shots = [("wa-qr", Step::Qr("2@abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ,kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk,yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy,1".into())), ("wa-chats", Step::Ready), ("wa-group", Step::Ready), ("wa-limit", Step::Ready), ("wa-fault", Step::Ready)];
+        let shots = [("wa-qr", Step::Qr("2@abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ,kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk,yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy,1".into())), ("wa-chats", Step::Ready), ("wa-group", Step::Ready), ("wa-limit", Step::Ready), ("wa-fault", Step::Ready), ("wa-menu", Step::Ready)];
         let mut gpu = render::Renderer::new("/dev/dri/renderD128").ok();
         let mut shapes = ui::Shapes::new();
         for (name, step) in shots {
             a.app.step = step;
             a.app.chats = chats.clone();
+            a.app.menu = (name == "wa-menu").then(|| Menu { chat: "1203@g.us".into(), at: (260, 150), acts: a.app.chat_acts("1203@g.us"), hover: Some(1) });
             let now = Instant::now();
             a.app.held = (name == "wa-limit").then(|| Held { what: "messaggi".into(), refused: true, ready: now + Duration::from_secs(40), shown: now + Duration::from_secs(40) });
             a.app.failure = (name == "wa-fault").then(|| ("limite messaggi: riprova tra 41 s".to_string(), now + Duration::from_secs(30)));

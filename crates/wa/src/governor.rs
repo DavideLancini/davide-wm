@@ -25,6 +25,9 @@ pub enum Kind {
     Lookup,
     /// A file transfer.
     Media,
+    /// A change to a chat's flags (pin, silence, archive), which the phone
+    /// follows.
+    Action,
 }
 
 /// At most `max` calls in `per`, and `gap` between two.
@@ -45,6 +48,7 @@ impl Kind {
             Kind::Presence => "presenza",
             Kind::Lookup => "ricerche",
             Kind::Media => "file",
+            Kind::Action => "azioni",
         }
     }
 
@@ -58,6 +62,7 @@ impl Kind {
             Kind::Presence => (4, 60, 5000),
             Kind::Lookup => (12, 60, 2500),
             Kind::Media => (6, 60, 2000),
+            Kind::Action => (20, 60, 1000),
         };
         Budget { max, per: Duration::from_secs(per), gap: Duration::from_millis(gap) }
     }
