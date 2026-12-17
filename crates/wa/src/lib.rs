@@ -140,6 +140,103 @@ fn prune_media(dir: &std::path::Path) {
     }
 }
 
+/// What a file is sent as, by its name's ending.
+fn send_kind(ext: &str) -> (whatsapp_rust::download::MediaType, &'static str, &'static str) {
+    use whatsapp_rust::download::MediaType;
+    match ext {
+        "jpg" | "jpeg" => (MediaType::Image, "image", "image/jpeg"),
+        "png" => (MediaType::Image, "image", "image/png"),
+        "webp" => (MediaType::Image, "image", "image/webp"),
+        "mp4" | "m4v" => (MediaType::Video, "video", "video/mp4"),
+        "mov" => (MediaType::Video, "video", "video/quicktime"),
+        "webm" => (MediaType::Video, "video", "video/webm"),
+        "ogg" | "opus" => (MediaType::Audio, "audio", "audio/ogg; codecs=opus"),
+        "mp3" => (MediaType::Audio, "audio", "audio/mpeg"),
+        "m4a" | "aac" => (MediaType::Audio, "audio", "audio/mp4"),
+        "pdf" => (MediaType::Document, "document", "application/pdf"),
+        _ => (MediaType::Document, "document", "application/octet-stream"),
+    }
+}
+
+/// Uploads a file and sends it: a photo, a video, a voice note, a file.
+#[allow(clippy::too_many_arguments)]
+async fn send_file(client: &Client, store: &Mutex<Store>, gov: &Mutex<Governor>, shared: &Shared, out: &Out, chat: &str, path: &std::path::Path, caption: &str, voice: Option<(u32, Vec<u8>)>) -> Result<(), String> {
+    use whatsapp_rust::media::{AudioOptions, DocumentOptions, ImageOptions, VideoOptions};
+    allow(gov, Kind::Message, true, out).await?;
+    allow(gov, Kind::Media, true, out).await?;
+    let meta = std::fs::metadata(path).map_err(|e| format!("file non leggibile: {e}"))?;
+    if meta.len() > FILE_LIMIT {
+        return Err(format!("il file è troppo grande ({} MB)", meta.len() >> 20));
+    }
+    let data = std::fs::read(path).map_err(|e| format!("file non leggibile: {e}"))?;
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let (media_type, kind, mime) = send_kind(&ext);
+    let jid = chat.parse::<Jid>().map_err(|e| format!("indirizzo della chat non valido: {e}"))?;
+    let up = call("upload", chat, client.upload(data, media_type, whatsapp_rust::upload::UploadOptions::default())).await?;
+    let cap = (!caption.is_empty()).then(|| caption.to_string());
+    let msg = match kind {
+        "image" => {
+            let mut o = ImageOptions::default().with_mimetype(mime);
+            if let Some(c) = &cap {
+                o = o.with_caption(c.clone());
+            }
+            whatsapp_rust::media::image_message(up, o)
+        }
+        "video" => {
+            let mut o = VideoOptions::default().with_mimetype(mime);
+            if let Some(c) = &cap {
+                o = o.with_caption(c.clone());
+            }
+            whatsapp_rust::media::video_message(up, o)
+        }
+        "audio" => {
+            let mut o = AudioOptions::default().with_mimetype(mime);
+            if let Some((secs, wave)) = voice {
+                o = o.with_ptt(true).with_duration_seconds(secs).with_waveform(wave);
+            }
+            whatsapp_rust::media::audio_message(up, o)
+        }
+        _ => {
+            let mut o = DocumentOptions::default().with_mimetype(mime).with_file_name(name);
+            if let Some(c) = &cap {
+                o = o.with_caption(c.clone());
+            }
+            whatsapp_rust::media::document_message(up, o)
+        }
+    };
+    let sent = call("send_message", chat, client.send_message(jid, msg.clone())).await?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    let text = describe(&msg).unwrap_or_else(|_| "file".into());
+    let m = Msg { id: sent.message_id.to_string(), chat: chat.to_string(), from: String::new(), name: String::new(), text, time: now, mine: true, media: media::extract(&msg) };
+    // Our own copy is where a download would put it: it shows and opens at once.
+    let cached = media::info(&m.media).map(|i| media_path(&shared.dir, chat, &m.id, &i)).and_then(|p| {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(p.parent()?).ok()?;
+        std::fs::copy(path, &p).ok()?;
+        Some(p)
+    });
+    let id = m.id.clone();
+    let mut s = store.lock().unwrap();
+    let new = s.add(&m, true).unwrap_or_else(|e| {
+        note!("store: add failed for {chat}: {e}");
+        false
+    });
+    flush(&mut s);
+    let _ = s.sync();
+    let chats = s.chats();
+    drop(s);
+    if new {
+        out.send(Event::Message(m));
+        out.send(Event::Chats(chats));
+    }
+    if let Some(path) = cached {
+        out.send(Event::Media { chat: chat.to_string(), id, path });
+    }
+    out.send(Event::Sent);
+    Ok(())
+}
+
 /// The file of a message, downloaded and decrypted if it is not on the disk.
 async fn fetch_media(client: &Client, store: &Mutex<Store>, gov: &Mutex<Governor>, shared: &Shared, out: &Out, chat: &str, id: &str) -> Result<PathBuf, String> {
     use std::io::Write;
@@ -242,6 +339,9 @@ pub enum Cmd {
     Read(String),
     /// "typing…" in this chat.
     Typing(String),
+    /// A file to send: with a caption, or as a voice note (its length and
+    /// the levels of its waveform, 0 to 100).
+    SendFile { chat: String, path: PathBuf, caption: String, voice: Option<(u32, Vec<u8>)> },
     /// The file of a message is wanted (it is downloaded if it is not here).
     Fetch { chat: String, id: String },
     /// Pin, silence, archive or mark a chat: the phone's list changes too.
@@ -263,6 +363,7 @@ impl Cmd {
             Cmd::Read(c) => format!("Read {c}"),
             Cmd::Typing(c) => format!("Typing {c}"),
             Cmd::Fetch { chat, id } => format!("Fetch {chat} {id}"),
+            Cmd::SendFile { chat, path, caption, voice } => format!("SendFile {chat} (a .{} file, {} chars of caption, voice {})", path.extension().map_or(String::new(), |e| e.to_string_lossy().into_owned()), caption.chars().count(), voice.is_some()),
             Cmd::Chat { chat, act } => format!("Chat {chat} {act:?}"),
             Cmd::Resync => "Resync".into(),
             Cmd::LogOut => "LogOut".into(),
@@ -1167,6 +1268,12 @@ async fn handle(cmd: Cmd, client: Arc<Client>, store: Arc<Mutex<Store>>, gov: Ar
                 out.send(Event::Notice(format!("cronologia: {e}")));
             }
         }
+        Cmd::SendFile { chat, path, caption, voice } => {
+            if let Err(reason) = send_file(&client, &store, &gov, &shared, &out, &chat, &path, &caption, voice).await {
+                note!("send of a file to {chat} not sent: {reason}");
+                out.send(Event::SendFailed { chat, text: caption, reason });
+            }
+        }
         Cmd::Fetch { chat, id } => match fetch_media(&client, &store, &gov, &shared, &out, &chat, &id).await {
             Ok(path) => out.send(Event::Media { chat, id, path }),
             Err(e) => out.send(Event::MediaFailed { chat, id, reason: e }),
@@ -1391,6 +1498,18 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(dir);
         assert!(qr, "no QR code after the logout");
+    }
+
+    #[test]
+    fn files_are_sent_as_what_they_are_and_cached_by_message() {
+        use whatsapp_rust::download::MediaType;
+        assert!(matches!(send_kind("jpg"), (MediaType::Image, "image", "image/jpeg")));
+        assert!(matches!(send_kind("mp4"), (MediaType::Video, "video", _)));
+        assert!(matches!(send_kind("ogg"), (MediaType::Audio, "audio", _)));
+        assert!(matches!(send_kind("zip"), (MediaType::Document, "document", _)));
+        let info = media::Info { kind: media::Kind::Document, size: 1, mime: String::new(), name: "relazione finale.pdf".into(), seconds: 0, width: 0, height: 0, thumb: Vec::new(), waveform: Vec::new(), animated: false, caption: String::new() };
+        let p = media_path(std::path::Path::new("/d"), "39333@s.whatsapp.net", "3EB0AB", &info);
+        assert_eq!(p, std::path::Path::new("/d/media/39333_s.whatsapp.net_3EB0AB/relazione finale.pdf"));
     }
 
     #[test]

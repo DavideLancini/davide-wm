@@ -22,7 +22,7 @@ use ::wa::{note, Chat, ChatAct, Cmd, Event, Msg as Message};
 use files::png::Image;
 use wire::*;
 
-use crate::audio::{PlayEvent, Player};
+use crate::audio::{PlayEvent, Player, RecordEvent, Recorder};
 use crate::canvas::Canvas;
 use crate::client::{Client, PasteKind, Program, State};
 use crate::glyphs::Glyphs;
@@ -353,6 +353,12 @@ pub struct Wa {
     fetching: HashSet<String>,
     playing: Option<Playing>,
     player: Option<Player>,
+    recorder: Option<Recorder>,
+    /// A voice note being recorded: its chat, seconds so far, the level now.
+    recording: Option<(String, f64, f32)>,
+    /// Files are being dragged over the window.
+    dropping: bool,
+    drop: Option<u32>,
     sel: Option<Sel>,
     /// The button is down on text: moving extends the selection.
     selecting: bool,
@@ -366,7 +372,7 @@ pub struct Wa {
 
 impl Default for Wa {
     fn default() -> Wa {
-        Wa { windows: Vec::new(), backend: None, step: Step::Starting, notice: None, failure: None, drafts: Vec::new(), held: None, ban: None, sending: Vec::new(), chats: Vec::new(), open: None, msgs: Vec::new(), list_top: 0, folder: 0, filter: Editor::new(), picked: 0, focus: Focus::Filter, scroll: 0, asked: None, composer: Editor::new(), active: false, typing: None, menu: None, media: HashMap::new(), files: HashMap::new(), follow: HashMap::new(), fetching: HashSet::new(), playing: None, player: None, sel: None, selecting: false, chooser: None, note: None, notices: Vec::new(), notified: Vec::new() }
+        Wa { windows: Vec::new(), backend: None, step: Step::Starting, notice: None, failure: None, drafts: Vec::new(), held: None, ban: None, sending: Vec::new(), chats: Vec::new(), open: None, msgs: Vec::new(), list_top: 0, folder: 0, filter: Editor::new(), picked: 0, focus: Focus::Filter, scroll: 0, asked: None, composer: Editor::new(), active: false, typing: None, menu: None, media: HashMap::new(), files: HashMap::new(), follow: HashMap::new(), fetching: HashSet::new(), playing: None, player: None, recorder: None, recording: None, dropping: false, drop: None, sel: None, selecting: false, chooser: None, note: None, notices: Vec::new(), notified: Vec::new() }
     }
 }
 
@@ -709,20 +715,70 @@ impl Program for Wa {
     }
 
     fn fds(&self) -> Vec<std::os::fd::RawFd> {
-        self.backend.as_ref().map(::wa::WhatsApp::fd).into_iter().chain(self.player.as_ref().map(Player::fd)).collect()
+        self.backend.as_ref().map(::wa::WhatsApp::fd).into_iter().chain(self.player.as_ref().map(Player::fd)).chain(self.recorder.as_ref().map(Recorder::fd)).collect()
     }
 
     fn fd_ready(c: &mut Client<Wa>, s: &mut State, fd: std::os::fd::RawFd) {
-        if c.app.player.as_ref().is_some_and(|p| p.fd() == fd) {
+        if c.app.player.as_ref().is_some_and(|p| p.fd() == fd) || c.app.recorder.as_ref().is_some_and(|r| r.fd() == fd) {
             return c.wa_sound(s);
         }
         c.wa_ready(s);
     }
 
     fn pasted(c: &mut Client<Wa>, s: &mut State, surface: u32, kind: PasteKind, data: &[u8]) {
-        if let (PasteKind::Text, Some(i)) = (kind, c.app.index(surface)) {
-            c.wa_editor().insert_text(&String::from_utf8_lossy(data));
-            c.wa_damage(s, i);
+        match kind {
+            PasteKind::Text => {
+                if let Some(i) = c.app.index(surface) {
+                    c.wa_editor().insert_text(&String::from_utf8_lossy(data));
+                    c.wa_damage(s, i);
+                }
+            }
+            PasteKind::Drop { offer, .. } => {
+                c.send(Msg::new(offer, wl_data_offer::req::FINISH));
+                c.send(Msg::new(offer, wl_data_offer::req::DESTROY));
+                c.offers.remove(&offer);
+                c.flush();
+                c.wa_files(s, "text/uri-list", data);
+            }
+            PasteKind::Files(mime) => c.wa_files(s, &mime, data),
+        }
+    }
+
+    fn drag_enter(c: &mut Client<Wa>, s: &mut State, serial: u32, _surface: u32, _pos: (f64, f64), offer: u32) {
+        let mimes = c.offers.get(&offer).cloned().unwrap_or_default();
+        let files = matches!(c.app.step, Step::Ready | Step::Offline) && c.app.open.is_some() && mimes.iter().any(|m| m == "text/uri-list");
+        c.send(Msg::new(offer, wl_data_offer::req::ACCEPT).uint(serial).opt_str(files.then_some("text/uri-list")));
+        if files {
+            c.send(Msg::new(offer, wl_data_offer::req::SET_ACTIONS).uint(1).uint(1));
+        }
+        c.flush();
+        c.app.drop = files.then_some(offer);
+        c.app.dropping = files;
+        if !c.app.windows.is_empty() {
+            c.wa_damage(s, 0);
+        }
+    }
+
+    fn drag_leave(c: &mut Client<Wa>, s: &mut State) {
+        if let Some(offer) = c.app.drop.take() {
+            c.offers.remove(&offer);
+            c.send(Msg::new(offer, wl_data_offer::req::DESTROY));
+            c.flush();
+        }
+        c.app.dropping = false;
+        if !c.app.windows.is_empty() {
+            c.wa_damage(s, 0);
+        }
+    }
+
+    fn drag_drop(c: &mut Client<Wa>, s: &mut State) {
+        c.app.dropping = false;
+        if let (Some(offer), Some(w)) = (c.app.drop.take(), c.app.windows.first()) {
+            let surface = w.surface;
+            c.receive(offer, "text/uri-list", surface, PasteKind::Drop { dest: std::path::PathBuf::new(), action: 1, offer });
+        }
+        if !c.app.windows.is_empty() {
+            c.wa_damage(s, 0);
         }
     }
 }
@@ -1056,6 +1112,14 @@ impl Client<Wa> {
             }
             return;
         }
+        if self.app.recording.is_some() {
+            match sym {
+                key::RETURN | key::KP_ENTER => self.wa_record(true),
+                key::ESCAPE => self.app.recorder.iter().for_each(Recorder::cancel),
+                _ => {}
+            }
+            return self.wa_damage(s, i);
+        }
         let rows = (self.wa_layout(i).view.3 / self.cell().1).max(1) as usize;
         let t = &mut self.app;
         let mut cmds = Vec::new();
@@ -1204,7 +1268,18 @@ impl Client<Wa> {
         let Some(offer) = self.clipboard else { return };
         let mimes = self.offers.get(&offer).cloned().unwrap_or_default();
         let Some(surface) = self.app.windows.first().map(|w| w.surface) else { return };
-        if let Some(mime) = TEXT_TYPES.into_iter().find(|m| mimes.iter().any(|x| x == m)) {
+        let has = |m: &str| mimes.iter().any(|x| x == m);
+        let chat = matches!(self.app.step, Step::Ready | Step::Offline) && self.app.open.is_some() && self.app.focus == Focus::Composer;
+        // Files copied in a file manager, or a picture with no text with it, go to the chat.
+        if chat && has("x-special/gnome-copied-files") {
+            return self.receive(offer, "x-special/gnome-copied-files", surface, PasteKind::Files("text/uri-list".into()));
+        }
+        if chat && !TEXT_TYPES.into_iter().any(has) {
+            if let Some(mime) = ["image/png", "image/jpeg"].into_iter().find(|m| has(m)) {
+                return self.receive(offer, mime, surface, PasteKind::Files(mime.into()));
+            }
+        }
+        if let Some(mime) = TEXT_TYPES.into_iter().find(|m| has(m)) {
             self.receive(offer, mime, surface, PasteKind::Text);
         }
     }
@@ -1280,17 +1355,21 @@ impl Client<Wa> {
                 return self.wa_damage(s, i);
             }
             if self.app.open.is_some() && (crate::chatui::contains(l.attach, x, y) || crate::chatui::contains(l.action, x, y)) {
-                let send = !self.app.composer.text().trim().is_empty() && crate::chatui::contains(l.action, x, y);
-                if send {
+                let on_action = crate::chatui::contains(l.action, x, y);
+                let send = !self.app.composer.text().trim().is_empty() && on_action;
+                if self.app.recording.is_some() && on_action {
+                    self.wa_record(true);
+                } else if send {
                     let text = self.app.composer.text().trim().to_string();
                     let chat = self.app.open.clone().unwrap_or_default();
                     self.wa_send(Cmd::Send { chat, text });
                     self.app.composer = Editor::new();
                     self.app.scroll = 0;
                     self.wa_resize_editor(i);
+                } else if on_action {
+                    self.wa_record(false);
                 } else {
-                    self.app.failure = Some(("file e vocali: non ancora".into(), Instant::now() + Duration::from_secs(5)));
-                    self.arm();
+                    self.app.chooser = Some(Want::Send);
                 }
                 return self.wa_damage(s, i);
             }
@@ -1531,6 +1610,29 @@ impl Client<Wa> {
 
     /// The player's news.
     pub(crate) fn wa_sound(&mut self, s: &mut State) {
+        let recorded = self.app.recorder.as_ref().map(Recorder::take).unwrap_or_default();
+        for e in recorded {
+            match e {
+                RecordEvent::Level { secs, level } => {
+                    if let Some(r) = self.app.recording.as_mut() {
+                        (r.1, r.2) = (secs, level);
+                    }
+                }
+                RecordEvent::Done { path, seconds, waveform } => {
+                    let chat = self.app.recording.take().map(|r| r.0);
+                    self.app.recorder = None;
+                    if let Some(chat) = chat {
+                        let wave: Vec<u8> = waveform.iter().map(|v| (*v as u32 * 100 / 31).min(100) as u8).collect();
+                        self.wa_send(Cmd::SendFile { chat, path, caption: String::new(), voice: Some((seconds, wave)) });
+                    }
+                }
+                RecordEvent::Cancelled => (self.app.recording, self.app.recorder) = (None, None),
+                RecordEvent::Failed(e) => {
+                    (self.app.recording, self.app.recorder) = (None, None);
+                    self.app.failure = Some((format!("registrazione: {e}"), Instant::now() + FAILURE_SHOWN));
+                }
+            }
+        }
         let events = self.app.player.as_ref().map(Player::take).unwrap_or_default();
         for e in events {
             match e {
@@ -1593,12 +1695,58 @@ impl Client<Wa> {
         }
     }
 
-    /// Files chosen, dropped or pasted: sent to the open chat.
+    /// Files chosen, dropped or pasted: sent to the open chat, one message
+    /// each; what was written is the first one's caption.
     pub(crate) fn wa_attached(&mut self, s: &mut State, files: Vec<std::path::PathBuf>) {
-        note!("window: {} files to send", files.len());
-        self.app.failure = Some(("invio di file: non ancora".into(), Instant::now() + Duration::from_secs(5)));
+        let Some(chat) = self.app.open.clone() else { return };
+        for (k, path) in files.into_iter().filter(|p| p.is_file()).take(10).enumerate() {
+            let caption = if k == 0 { std::mem::replace(&mut self.app.composer, Editor::new()).text().trim().to_string() } else { String::new() };
+            self.wa_send(Cmd::SendFile { chat: chat.clone(), path, caption, voice: None });
+        }
         if let Some(i) = (!self.app.windows.is_empty()).then_some(0) {
+            self.wa_resize_editor(i);
             self.wa_damage(s, i);
+        }
+    }
+
+    /// A paste or drop of `mime` data: a list of files, or a picture.
+    fn wa_files(&mut self, s: &mut State, mime: &str, data: &[u8]) {
+        let files = match mime {
+            "image/png" | "image/jpeg" => {
+                let ext = if mime == "image/png" { "png" } else { "jpg" };
+                let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                let path = ::wa::dir().join("paste").join(format!("immagine-{stamp}.{ext}"));
+                match path.parent().map(std::fs::create_dir_all).transpose().and_then(|_| std::fs::write(&path, data)) {
+                    Ok(()) => vec![path],
+                    Err(e) => return self.app.failure = Some((format!("immagine: {e}"), Instant::now() + FAILURE_SHOWN)),
+                }
+            }
+            _ => {
+                let text = String::from_utf8_lossy(data);
+                let uris: Vec<String> = text.lines().map(str::trim).filter(|l| l.starts_with("file://")).map(str::to_string).collect();
+                crate::bus::paths(&uris)
+            }
+        };
+        self.wa_attached(s, files);
+    }
+
+    /// The microphone button: starts a voice note, or (`finish`) sends it.
+    fn wa_record(&mut self, finish: bool) {
+        if finish {
+            self.app.recorder.iter().for_each(Recorder::finish);
+            return;
+        }
+        let Some(chat) = self.app.open.clone() else { return };
+        if !self.app.composer.text().trim().is_empty() || self.app.recorder.is_some() {
+            return;
+        }
+        match Recorder::start(&::wa::dir().join("voice")) {
+            Ok(r) => {
+                self.app.recorder = Some(r);
+                self.app.recording = Some((chat, 0.0, 0.0));
+                note!("window: recording a voice note");
+            }
+            Err(e) => self.app.failure = Some((format!("registrazione: {e}"), Instant::now() + FAILURE_SHOWN)),
         }
     }
 
@@ -1725,7 +1873,7 @@ mod tests {
             msg("3", group, "39333000@s.whatsapp.net", "", now - 3650, "Io ci sono 👍", true),
             msg("4", group, "39333111@s.whatsapp.net", "Anna", now - 3600, "Anch'io", false),
         ];
-        let shots = [("wa-qr", Step::Qr("2@abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ,kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk,yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy,1".into())), ("wa-chats", Step::Ready), ("wa-group", Step::Ready), ("wa-limit", Step::Ready), ("wa-fault", Step::Ready), ("wa-menu", Step::Ready), ("wa-media", Step::Ready)];
+        let shots = [("wa-qr", Step::Qr("2@abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ,kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk,yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy,1".into())), ("wa-chats", Step::Ready), ("wa-group", Step::Ready), ("wa-limit", Step::Ready), ("wa-fault", Step::Ready), ("wa-menu", Step::Ready), ("wa-media", Step::Ready), ("wa-rec", Step::Ready)];
         let mut gpu = render::Renderer::new("/dev/dri/renderD128").ok();
         let mut shapes = ui::Shapes::new();
         for (name, step) in shots {
@@ -1735,6 +1883,13 @@ mod tests {
             let now = Instant::now();
             a.app.held = (name == "wa-limit").then(|| Held { what: "messaggi".into(), refused: true, ready: now + Duration::from_secs(40), shown: now + Duration::from_secs(40) });
             a.app.failure = (name == "wa-fault").then(|| ("limite messaggi: riprova tra 41 s".to_string(), now + Duration::from_secs(30)));
+            a.app.recording = (name == "wa-rec").then(|| (group.to_string(), 7.0, 0.5));
+            a.app.dropping = name == "wa-rec";
+            if name == "wa-rec" {
+                a.app.open = Some(group.into());
+                a.app.msgs = msgs.clone();
+                a.app.focus = Focus::Composer;
+            }
             if name == "wa-media" {
                 let t0 = 1_764_590_400i64;
                 a.app.open = Some(group.into());
@@ -1770,7 +1925,7 @@ mod tests {
                 a.app.sel = Some(Sel { anchor: ("m6".into(), 3), head: ("m6".into(), 14) });
                 a.app.note = Some("scarico il file…".into());
             }
-            if name.starts_with("wa-") && !["wa-qr", "wa-chats", "wa-media"].contains(&name) {
+            if name.starts_with("wa-") && !["wa-qr", "wa-chats", "wa-media", "wa-rec"].contains(&name) {
                 a.app.open = Some(group.into());
                 a.app.msgs = msgs.clone();
                 a.app.focus = Focus::Composer;

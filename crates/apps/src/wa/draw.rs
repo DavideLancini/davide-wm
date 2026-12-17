@@ -518,11 +518,18 @@ fn draw_body(c: &mut Canvas, g: &mut Glyphs, wa: &Wa, size: (i32, i32), focused:
         }
     }
 
+    if wa.dropping {
+        c.fill(vx, vy, vw, vh, [0.0, 0.0, 0.0, 0.7]);
+        let t = "Rilascia i file per inviarli";
+        g.draw_text(c, (vx + (vw - cells(t) as i32 * cw) / 2, vy + vh / 2), t, cells(t), theme::FG, true);
+    }
+
     // The composer, with its buttons.
     let composer_focus = focused && wa.focus == Focus::Composer;
-    wa.composer.draw_round_in(c, g, l.composer, composer_focus, "Scrivi un messaggio… (Invio invia, Maiusc+Invio a capo)", SKIN.accent);
+    let recording = wa.recording.as_ref().map(|r| format!("● registro {} · Invio invia · Esc annulla", super::clock(r.1)));
+    wa.composer.draw_round_in(c, g, l.composer, composer_focus, recording.as_deref().unwrap_or("Scrivi un messaggio… (Invio invia, Maiusc+Invio a capo)"), SKIN.accent);
     let (x, y, d, _) = l.action;
-    let send = !wa.composer.text().trim().is_empty();
+    let send = !wa.composer.text().trim().is_empty() || recording.is_some();
     c.disc(x, y, d, None, SKIN.accent);
     glyph(c, g, if send { SEND } else { MIC }, (x, y, d), d / 2, theme::BG);
     let (ax, ay, ad, _) = l.attach;
