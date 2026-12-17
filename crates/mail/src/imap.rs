@@ -785,6 +785,46 @@ mod tests {
         c.noop().unwrap();
     }
 
+
+    /// A server that sends canned bytes after each command line it reads.
+    fn scripted(replies: Vec<&'static [u8]>) -> Server {
+        use std::io::BufRead;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut r = std::io::BufReader::new(s.try_clone().unwrap());
+            s.write_all(b"* OK [CAPABILITY IMAP4rev1] hi\r\n").unwrap();
+            for reply in replies {
+                let mut line = String::new();
+                r.read_line(&mut line).unwrap();
+                let tag = line.split(' ').next().unwrap().to_string();
+                s.write_all(&reply.iter().flat_map(|&b| if b == b'#' { tag.bytes().collect::<Vec<_>>() } else { vec![b] }).collect::<Vec<u8>>()).unwrap();
+            }
+        });
+        Server { host: "127.0.0.1".into(), port, security: crate::config::Security::None }
+    }
+
+    #[test]
+    fn real_servers_phrasings_are_read() {
+        let server = scripted(vec![
+            b"* CAPABILITY IMAP4rev1 IDLE\r\n# OK done\r\n",
+            b"* LIST (\\HasNoChildren) NIL INBOX\r\n* LIST (\\Noselect \\HasChildren) \"/\" \"[Gmail]\"\r\n* LIST (\\HasNoChildren \\Sent) \"/\" {17}\r\n[Gmail]/Sent Mail\r\n# OK Success\r\n",
+            b"* 3 EXISTS\r\n* 0 RECENT\r\n* OK [UNSEEN 2] first unseen\r\n* FLAGS (\\Answered \\Flagged \\Seen)\r\n* OK [PERMANENTFLAGS (\\Answered \\* )] ok\r\n* OK [UIDVALIDITY 7] v\r\n* OK [UIDNEXT 40] n\r\n# OK [READ-WRITE] selected\r\n",
+            b"* 2 FETCH (UID 38 FLAGS (\\Seen $Forwarded))\r\n* 3 EXISTS\r\n* 3 FETCH (UID 39 FLAGS () BODY[] {11}\r\n)\r\n(x) \"y\" )\r\n# OK Fetch completed (0.001 + 0.000 secs).\r\n",
+        ]);
+        let mut c = Imap::connect(&server).unwrap();
+        let l = c.list().unwrap();
+        assert_eq!(l.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), vec!["INBOX", "[Gmail]", "[Gmail]/Sent Mail"]);
+        assert_eq!(l[2].attrs, vec!["\\HasNoChildren", "\\Sent"]);
+        let s = c.select("INBOX").unwrap();
+        assert_eq!((s.exists, s.uidvalidity, s.uidnext), (3, 7, 40));
+        let f = c.uid_fetch("38:*", "UID FLAGS BODY.PEEK[]").unwrap();
+        assert_eq!(f.iter().map(|f| f.uid).collect::<Vec<_>>(), vec![38, 39]);
+        assert_eq!(f[0].flags.clone().unwrap(), vec!["\\Seen", "$Forwarded"]);
+        assert_eq!(f[1].parts[0].1, b")\r\n(x) \"y\" ", "a literal is taken by its length, whatever it holds");
+    }
+
     #[test]
     fn status_codes() {
         assert_eq!(code("[UIDVALIDITY 3857529045] UIDs valid", "UIDVALIDITY"), Some(3857529045));
