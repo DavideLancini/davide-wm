@@ -72,6 +72,18 @@ pub trait Program: Sized + 'static {
     /// Window `i` got or lost the keyboard.
     fn active(c: &mut Client<Self>, i: usize, active: bool) {}
 
+    /// What window `i` needs to come back as it is after a live upgrade of
+    /// the compositor; `None`: it does not come back.
+    fn snapshot(&self, window: usize) -> Option<String> {
+        None
+    }
+    /// Opens a window as `snapshot` described it.
+    fn restore(c: &mut Client<Self>, state: &str) {}
+    /// Work an upgrade must not cut off (it waits until it is done).
+    fn working(&self) -> bool {
+        false
+    }
+
     /// Jobs for the worker.
     fn jobs(c: &mut Client<Self>) -> Vec<Job<Self::Done>> {
         Vec::new()
@@ -172,6 +184,8 @@ pub struct Client<A: Program> {
     pub app: A,
     /// Windows asked for before the globals were bound.
     pub(crate) queued: Vec<A::Request>,
+    /// Windows to bring back (`Program::restore`) before the globals were bound.
+    restores: Vec<String>,
     pub(crate) mouse: Mouse,
     pub(crate) pastes: Vec<Paste>,
     /// Key repeat: key code, next time; rate (per second) and delay (ms).
@@ -214,6 +228,7 @@ impl<A: Program> Client<A> {
             clipboard: None,
             app,
             queued: Vec::new(),
+            restores: Vec::new(),
             mouse: Mouse::default(),
             pastes: Vec::new(),
             repeat: None,
@@ -472,6 +487,9 @@ impl<A: Program> Client<A> {
             for r in std::mem::take(&mut self.queued) {
                 A::request(self, r);
             }
+            for state in std::mem::take(&mut self.restores) {
+                A::restore(self, &state);
+            }
         }
     }
 
@@ -482,6 +500,16 @@ impl<A: Program> Client<A> {
             return;
         }
         A::request(self, r);
+        self.flush();
+    }
+
+    /// A window as `Program::snapshot` described it, once the globals are bound.
+    pub fn reopen(&mut self, state: String) {
+        if !self.ready() {
+            self.restores.push(state);
+            return;
+        }
+        A::restore(self, &state);
         self.flush();
     }
 

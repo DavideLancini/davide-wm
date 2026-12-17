@@ -13,6 +13,7 @@ use std::io;
 use std::os::fd::{OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use apps::client::{Client, Host, Program, Service};
 use apps::files::service::{show, Chooser, Manager};
@@ -27,8 +28,27 @@ use render::Renderer;
 
 use crate::server::{ClientId, SKey, State};
 
+/// The apps that run inside.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Files,
+    Tg,
+    Wa,
+    Contacts,
+    Mail,
+}
+
+impl Kind {
+    pub fn from_u8(n: u8) -> Option<Kind> {
+        [Kind::Files, Kind::Tg, Kind::Wa, Kind::Contacts, Kind::Mail].into_iter().find(|k| *k as u8 == n)
+    }
+}
+
 /// What the compositor asks of an app, whatever it is.
 trait Embedded {
+    fn snapshot(&self, surface: u32) -> Option<String>;
+    fn restore(&mut self, state: String);
+    fn working(&self) -> bool;
     fn fds(&self) -> Vec<RawFd>;
     fn ready(&mut self, fd: Option<RawFd>) -> io::Result<()>;
     fn pump(&mut self) -> bool;
@@ -37,6 +57,18 @@ trait Embedded {
 }
 
 impl<A: Program> Embedded for Host<A> {
+    fn snapshot(&self, surface: u32) -> Option<String> {
+        self.client.app.index(surface).and_then(|i| self.client.app.snapshot(i))
+    }
+
+    fn restore(&mut self, state: String) {
+        self.client.reopen(state);
+    }
+
+    fn working(&self) -> bool {
+        self.client.app.working()
+    }
+
     fn fds(&self) -> Vec<RawFd> {
         Host::fds(self)
     }
@@ -117,8 +149,7 @@ impl Apps {
         Ok(apps)
     }
 
-    /// Starts tg if it is not running, and asks it for its window.
-    pub fn open_tg(&mut self, s: &mut State) -> io::Result<()> {
+    fn tg(&mut self, s: &mut State) -> io::Result<&mut Slot<Tg>> {
         if self.tg.is_none() {
             let (ours, client) = connect(s)?;
             let mut services: Vec<Box<dyn Service<Tg>>> = Vec::new();
@@ -130,15 +161,10 @@ impl Apps {
             let host = Host::new(Client::with_stream(ours, Tg::default())?, services, true)?;
             self.tg = Some(Slot { host, client });
         }
-        if let Some(t) = &mut self.tg {
-            t.host.client.request(Open);
-        }
-        Ok(())
+        Ok(self.tg.as_mut().expect("tg"))
     }
 
-    /// Starts wa if it is not running (its connection stays up with no
-    /// window), and asks it for its window if `window`.
-    pub fn open_wa(&mut self, s: &mut State, window: bool) -> io::Result<()> {
+    fn wa(&mut self, s: &mut State) -> io::Result<&mut Slot<Wa>> {
         if self.wa.is_none() {
             let (ours, client) = connect(s)?;
             let mut services: Vec<Box<dyn Service<Wa>>> = Vec::new();
@@ -150,36 +176,113 @@ impl Apps {
             let host = Host::new(Client::with_stream(ours, Wa::default())?, services, true)?;
             self.wa = Some(Slot { host, client });
         }
-        if let Some(w) = &mut self.wa {
-            w.host.client.request(OpenWa { window });
-        }
-        Ok(())
+        Ok(self.wa.as_mut().expect("wa"))
     }
 
-    /// Starts contacts if it is not running, and asks it for its window.
-    pub fn open_contacts(&mut self, s: &mut State) -> io::Result<()> {
+    fn contacts(&mut self, s: &mut State) -> io::Result<&mut Slot<Contacts>> {
         if self.contacts.is_none() {
             let (ours, client) = connect(s)?;
             let host = Host::new(Client::with_stream(ours, Contacts::default())?, Vec::new(), true)?;
             self.contacts = Some(Slot { host, client });
         }
-        if let Some(c) = &mut self.contacts {
-            c.host.client.request(OpenContacts);
-        }
-        Ok(())
+        Ok(self.contacts.as_mut().expect("contacts"))
     }
 
-    /// Starts mail if it is not running, and asks it for its window.
-    pub fn open_mail(&mut self, s: &mut State, import: bool) -> io::Result<()> {
+    fn mail(&mut self, s: &mut State) -> io::Result<&mut Slot<Mail>> {
         if self.mail.is_none() {
             let (ours, client) = connect(s)?;
             let host = Host::new(Client::with_stream(ours, Mail::default())?, Vec::new(), true)?;
             self.mail = Some(Slot { host, client });
         }
-        if let Some(m) = &mut self.mail {
-            m.host.client.request(OpenMail { import });
-        }
+        Ok(self.mail.as_mut().expect("mail"))
+    }
+
+    /// Starts tg if it is not running, and asks it for its window.
+    pub fn open_tg(&mut self, s: &mut State) -> io::Result<()> {
+        self.tg(s)?.host.client.request(Open);
         Ok(())
+    }
+
+    /// Starts wa if it is not running (its connection stays up with no
+    /// window), and asks it for its window if `window`.
+    pub fn open_wa(&mut self, s: &mut State, window: bool) -> io::Result<()> {
+        self.wa(s)?.host.client.request(OpenWa { window });
+        Ok(())
+    }
+
+    /// Starts contacts if it is not running, and asks it for its window.
+    pub fn open_contacts(&mut self, s: &mut State) -> io::Result<()> {
+        self.contacts(s)?.host.client.request(OpenContacts);
+        Ok(())
+    }
+
+    /// Starts mail if it is not running, and asks it for its window.
+    pub fn open_mail(&mut self, s: &mut State, import: bool) -> io::Result<()> {
+        self.mail(s)?.host.client.request(OpenMail { import });
+        Ok(())
+    }
+
+    /// The windows that were open at a live upgrade, opened again as they
+    /// were; their places wait in the layout. Their connection's id goes in
+    /// the place, to match the toplevel that comes.
+    pub fn reopen(&mut self, s: &mut State) {
+        for i in 0..s.restoring.len() {
+            if s.restoring[i].client.is_some() {
+                continue;
+            }
+            let (kind, state) = (s.restoring[i].kind, s.restoring[i].state.clone());
+            let opened = match kind {
+                Kind::Files => Ok((self.files.client, &mut self.files.host as &mut dyn Embedded)),
+                Kind::Tg => self.tg(s).map(|t| (t.client, &mut t.host as &mut dyn Embedded)),
+                Kind::Wa => self.wa(s).map(|w| (w.client, &mut w.host as &mut dyn Embedded)),
+                Kind::Contacts => self.contacts(s).map(|c| (c.client, &mut c.host as &mut dyn Embedded)),
+                Kind::Mail => self.mail(s).map(|m| (m.client, &mut m.host as &mut dyn Embedded)),
+            };
+            match opened {
+                Ok((client, host)) => {
+                    host.restore(state);
+                    s.restoring[i].client = Some(client);
+                }
+                Err(e) => {
+                    log!("{kind:?}: cannot open its window again: {e}");
+                    s.restoring[i].since = Instant::now() - Duration::from_secs(3600);
+                }
+            }
+        }
+    }
+
+    /// The toplevels of the apps that have a state to come back with: the
+    /// window's key, the app, the state; in the order they were opened.
+    pub fn windows(&self, s: &State) -> Vec<(SKey, Kind, String)> {
+        let mut out = Vec::new();
+        for (kind, client, host) in self.each() {
+            let mut keys: Vec<SKey> = s.surfaces.keys().filter(|k| k.client == client && s.window_ws.contains_key(k)).copied().collect();
+            keys.sort_by_key(|k| k.id);
+            out.extend(keys.into_iter().filter_map(|k| host.snapshot(k.id).map(|state| (k, kind, state))));
+        }
+        out
+    }
+
+    /// Work an upgrade must wait for (a file operation, a message on its way).
+    pub fn working(&self) -> bool {
+        self.each().iter().any(|(_, _, h)| h.working())
+    }
+
+    fn each(&self) -> Vec<(Kind, ClientId, &dyn Embedded)> {
+        let mut v: Vec<(Kind, ClientId, &dyn Embedded)> = vec![(Kind::Files, self.files.client, &self.files.host)];
+        if let Some(t) = &self.tg {
+            v.push((Kind::Tg, t.client, &t.host));
+        }
+        if let Some(w) = &self.wa {
+            v.push((Kind::Wa, w.client, &w.host));
+        }
+        if let Some(c) = &self.contacts {
+            v.push((Kind::Contacts, c.client, &c.host));
+        }
+        if let Some(m) = &self.mail {
+            v.push((Kind::Mail, m.client, &m.host));
+        }
+        v
     }
 
     /// Windows on these folders (a file shows in its folder, selected).
@@ -290,6 +393,7 @@ impl Apps {
                 redraw = true;
             }
         }
+        s.expire_places();
         if redraw {
             s.needs_redraw = true;
         }
@@ -338,6 +442,7 @@ mod tests {
     fn settle(s: &mut State, rounds: usize) {
         for _ in 0..rounds {
             let mut apps = s.apps.take().expect("apps");
+            apps.reopen(s);
             apps.pump(s);
             for id in apps.clients() {
                 s.dispatch_client(id);
@@ -411,6 +516,78 @@ mod tests {
         let row = |px: &[u8], y: i32| px[((y * w + 600) * 4) as usize..][..3].to_vec();
         assert_ne!(row(&before, 115), row(&after, 115), "the first row lost its highlight");
         assert_ne!(row(&before, 155), row(&after, 155), "the second row got it");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Three file manager windows stacked in a workspace are saved with the
+    /// state and, in a new compositor with new apps, open again each in its
+    /// own place, in the same order, with the focus where it was; no window
+    /// is ever shown anywhere else on the way.
+    #[test]
+    fn the_windows_come_back_in_their_places_after_an_upgrade() {
+        let Ok(mut r) = Renderer::new("/dev/dri/renderD128") else { return eprintln!("apps: no render node, skipped") };
+        let dir = std::env::temp_dir().join(format!("davide-wm-apps-up-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let names = ["one", "two", "three"];
+        for n in names {
+            std::fs::create_dir_all(dir.join(n)).unwrap();
+        }
+        let new_state = |r: &Renderer| State::new(Keyboard::new("us").expect("keyboard"), Output { name: "test".into(), width: 1000, height: 700 }, r.dmabuf_formats());
+        let mut s = new_state(&r);
+        s.bar.visible = false;
+        let mut apps = Apps::start_with(&mut s, false).expect("apps");
+        for n in names {
+            apps.show(vec![dir.join(n)]);
+            s.apps = Some(apps);
+            for _ in 0..300 {
+                settle(&mut s, 1);
+                if s.layout.len() == names.iter().position(|m| *m == n).unwrap() + 1 && s.surfaces.values().all(|sf| matches!(sf.content, Content::App)) {
+                    break;
+                }
+            }
+            apps = s.apps.take().unwrap();
+        }
+        s.apps = Some(apps);
+        settle(&mut s, 20);
+        let placed = |s: &State| -> Vec<(String, wm::Rect)> {
+            let apps = s.apps.as_ref().unwrap();
+            let states = apps.windows(s);
+            s.layout.iter().filter_map(|(k, r)| states.iter().find(|(w, ..)| w == k).map(|(_, _, st)| (st.lines().next().unwrap().to_string(), *r))).collect()
+        };
+        let before = placed(&s);
+        assert_eq!(before.len(), 3, "three windows: {before:?}");
+        let rects: Vec<wm::Rect> = before.iter().map(|(_, r)| *r).collect();
+        let focused = s.focus.and_then(|f| s.apps.as_ref().unwrap().windows(&s).into_iter().find(|(k, ..)| *k == f)).map(|(_, _, st)| st);
+        assert!(focused.is_some(), "an app window has the focus");
+
+        let mut e = ::state::Enc::default();
+        s.save(&mut e, &mut r);
+        // Its fds now belong to the blob; the apps go with the old process.
+        std::mem::forget(s);
+        crate::server::persist::FORMAT.store(16, std::sync::atomic::Ordering::Relaxed);
+        let mut s = State::restore(&mut ::state::Dec::new(&e.buf), Keyboard::new("us").expect("keyboard"), r.dmabuf_formats(), &mut r).expect("restore");
+        s.bar.visible = false;
+        assert_eq!(s.restoring.len(), 3);
+        assert_eq!(s.layout.iter().map(|(_, r)| *r).collect::<Vec<_>>(), rects, "the places are kept while the apps start");
+        assert!(s.surfaces.is_empty(), "the old windows are gone");
+
+        s.apps = Some(Apps::start_with(&mut s, false).expect("apps"));
+        let mut mapped = false;
+        for _ in 0..600 {
+            settle(&mut s, 1);
+            for (k, r) in &s.layout {
+                assert!(k.client == crate::server::workspaces::SLOT_CLIENT || rects.contains(r), "a window shown at {r:?}");
+            }
+            if s.restoring.is_empty() && s.layout.len() == 3 && s.surfaces.values().all(|sf| matches!(sf.content, Content::App)) {
+                mapped = true;
+                break;
+            }
+        }
+        assert!(mapped, "the windows opened again: {:?} {}", s.layout, s.restoring.len());
+        settle(&mut s, 20);
+        assert_eq!(placed(&s), before, "same folders, same places, same order");
+        let now = s.focus.and_then(|f| s.apps.as_ref().unwrap().windows(&s).into_iter().find(|(k, ..)| *k == f)).map(|(_, _, st)| st);
+        assert_eq!(now, focused, "the focus is on the same window");
         std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -384,7 +384,11 @@ pub fn commit(s: &mut State, key: SKey) {
             } else if has_buffer && !x.mapped {
                 x.mapped = true;
                 send_surface_enter(s, key);
-                if s.window_ws.get(&key) == Some(&workspaces::focused_ws(s)) {
+                if let Some(focus) = workspaces::place_mapped(s, key) {
+                    if focus {
+                        seat::set_focus(s, Some(key));
+                    }
+                } else if s.window_ws.get(&key) == Some(&workspaces::focused_ws(s)) {
                     seat::set_focus(s, Some(key));
                 } else {
                     workspaces::mark_urgent(s, key);

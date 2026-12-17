@@ -19,6 +19,15 @@ fn has_regions() -> bool {
     FORMAT.load(std::sync::atomic::Ordering::Relaxed) >= 8
 }
 
+impl Persist for crate::apps::Kind {
+    fn save(&self, e: &mut Enc) {
+        (*self as u8).save(e);
+    }
+    fn load(d: &mut Dec) -> Result<Self> {
+        crate::apps::Kind::from_u8(u8::load(d)?).ok_or_else(|| state::Error("bad app kind".into()))
+    }
+}
+
 impl Persist for Pending {
     fn save(&self, e: &mut Enc) {
         (self.buffer, self.frames.clone(), self.geometry).save(e);
@@ -399,7 +408,8 @@ impl State {
             needs_redraw: _,
             uploads_pending: _,
             terms,
-            apps: _,
+            apps,
+            restoring,
             shapes: _,
             cast_windows: _,
             damage: _,
@@ -446,6 +456,11 @@ impl State {
         serial.save(e);
         (start.elapsed().as_millis() as u64).save(e);
         terms.save(e);
+        // The app windows to open again, and the connections that go with the old apps.
+        let clients: Vec<ClientId> = apps.as_ref().map(|a| a.clients()).unwrap_or_default();
+        let mut wins: Vec<workspaces::AppWindow> = apps.as_ref().map(|a| a.windows(self)).unwrap_or_default().into_iter().map(|(k, kind, state)| (k, kind, state, *focus == Some(k))).collect();
+        wins.extend(restoring.iter().filter(|r| r.new.is_none()).map(|r| (r.slot, r.kind, r.state.clone(), r.focus)));
+        (clients, wins).save(e);
     }
 
     pub fn restore(d: &mut Dec, keyboard: Keyboard, dmabuf_formats: Vec<(u32, u64)>, r: &mut Renderer) -> Result<State> {
@@ -489,6 +504,14 @@ impl State {
         s.start = Instant::now().checked_sub(Duration::from_millis(elapsed)).unwrap_or_else(Instant::now);
         if FORMAT.load(std::sync::atomic::Ordering::Relaxed) >= 11 {
             s.terms = Persist::load(d)?;
+        }
+        if FORMAT.load(std::sync::atomic::Ordering::Relaxed) >= 16 {
+            let (clients, wins): (Vec<ClientId>, Vec<workspaces::AppWindow>) = Persist::load(d)?;
+            // Their apps are gone with the old process: the windows come back in their places.
+            s.keep_places(wins);
+            for id in clients {
+                s.remove_client(id);
+            }
         }
         s.relayout();
         // Keys held during the upgrade are forgotten: clear the client's modifiers.

@@ -182,6 +182,8 @@ struct App {
     tap: Option<u32>,
     running: bool,
     upgrade: bool,
+    /// An upgrade was asked while the apps had work that must not be cut off.
+    upgrade_waiting: bool,
     /// Exports the environment to systemd (`--session`).
     session: bool,
     display: display::Display,
@@ -425,7 +427,7 @@ impl App {
                     d.switch_vt(vt);
                 }
             }
-            Action::Upgrade => self.upgrade = true,
+            Action::Upgrade => self.request_upgrade(),
             Action::ClipboardHistory => self.open_clipboard(),
             Action::Notifications => self.open_notifications(),
             Action::Screenshot => self.shot_request = Some((0, true)),
@@ -1285,7 +1287,7 @@ impl App {
                     return format!("error: no window with app id {app_id}\n");
                 }
             }
-            ipc::Command::Upgrade => self.upgrade = true,
+            ipc::Command::Upgrade => self.request_upgrade(),
             ipc::Command::Pointer(x, y) => self.backend_event(Event::PointerMotion(x, y)),
             ipc::Command::Key(codes) => {
                 for c in &codes {
@@ -2029,6 +2031,7 @@ fn new_app(backend: Backend, state: State, socket: Socket, ipc: ipc::Ipc, main_m
         tap: None,
         running: true,
         upgrade: false,
+        upgrade_waiting: false,
         session,
         display,
         bar_display: None,
@@ -2271,6 +2274,17 @@ impl App {
         }
     }
 
+    /// A live upgrade, once the apps have no work an exec would cut off (file
+    /// operations, messages on their way); asked twice, it does not wait.
+    fn request_upgrade(&mut self) {
+        if self.upgrade_waiting || !self.state.apps.as_ref().is_some_and(|a| a.working()) {
+            self.upgrade = true;
+        } else {
+            log!("live upgrade: waiting for the apps' work to end (ask again to upgrade now)");
+            self.upgrade_waiting = true;
+        }
+    }
+
     /// Drops the apps and their windows; they start again later.
     fn drop_apps(&mut self) {
         if let Some(a) = self.state.apps.take() {
@@ -2341,7 +2355,14 @@ impl App {
                 log!("contacts: {e}");
             }
         }
+        if self.state.restoring.iter().any(|r| r.client.is_none()) {
+            self.with_apps(|a, s| a.reopen(s));
+        }
         self.with_apps(|a, s| a.pump(s));
+        if self.upgrade_waiting && !self.state.apps.as_ref().is_some_and(|a| a.working()) {
+            log!("the apps are idle: upgrading");
+            self.upgrade = true;
+        }
         if self.state.apps.is_none() {
             // Closed with the apps: epoll forgot them.
             self.apps_watched.clear();
@@ -2652,7 +2673,7 @@ fn fresh(nested: bool, session: bool) -> io::Result<Ctx> {
 
 /// Bumped when the blob layout changes incompatibly; an older blob is then
 /// handed back to the previous binary.
-const BLOB_FORMAT: u32 = 15;
+const BLOB_FORMAT: u32 = 16;
 
 /// Per instance: a nested test instance must not replace the copy kept by
 /// the session on the TTY. The pid survives the execs of an upgrade.
@@ -2749,7 +2770,7 @@ fn decode(blob: &[u8]) -> io::Result<Ctx> {
     state.dmabuf_device = renderer.device();
     // Version 14 brought the keyring along.
     let secrets: Option<secrets::Secrets> = if format >= 14 { Persist::load(&mut d).map_err(err)? } else { None };
-    // Version 15 the portal's bus.
+    // Version 15 the portal's bus (16: the app windows, inside the state).
     let portal = if format >= 15 { Persist::load(&mut d).map_err(err)? } else { portal::Portal::off() };
     let mut app = new_app(backend, state, socket, ipc, main_mod, session, display::Display::new(inhibitor)?, notifier);
     app.xwayland = xwayland;
@@ -2835,7 +2856,7 @@ fn resume(fd: i32) -> io::Result<Ctx> {
 fn run_loop(ctx: &mut Ctx) -> io::Result<()> {
     let Ctx { app, renderer, ep, worker, .. } = ctx;
     while app.running && !app.upgrade {
-        let timeout = if app.casts.catch_up { (1000 / config::CAST_FPS) as i32 } else { -1 };
+        let timeout = if app.casts.catch_up { (1000 / config::CAST_FPS) as i32 } else if app.state.restoring.is_empty() && !app.upgrade_waiting { -1 } else { 1000 };
         let ready = ep.wait(timeout)?;
         if app.casts.catch_up {
             app.state.needs_redraw = true;

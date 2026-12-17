@@ -531,6 +531,8 @@ pub struct State {
     pub terms: Option<crate::terminal::Terms>,
     /// The apps that run inside (the file manager, ...).
     pub apps: Option<crate::apps::Apps>,
+    /// App windows of before a live upgrade: their places wait for the apps to open them again.
+    pub restoring: Vec<workspaces::Reopen>,
     /// What they keep on the GPU between frames.
     pub shapes: std::cell::RefCell<ui::Shapes>,
     /// Windows being cast: they keep drawing even when not on screen.
@@ -616,6 +618,7 @@ impl State {
             uploads_pending: false,
             terms: None,
             apps: None,
+            restoring: Vec::new(),
             shapes: Default::default(),
             cast_windows: Vec::new(),
             damage: Vec::new(),
@@ -1182,6 +1185,7 @@ impl State {
         let mut clients: Vec<bar::Client> = self
             .window_ws
             .iter()
+            .filter(|(k, _)| k.client != workspaces::SLOT_CLIENT)
             .map(|(k, w)| {
                 let title = self.title(*k).to_string();
                 let focus_age = if self.focus == Some(*k) { 0 } else { 1 };

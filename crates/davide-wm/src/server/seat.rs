@@ -128,7 +128,7 @@ fn keyboard_enter(s: &mut State, key: SKey, only: Option<u32>) {
 
 /// Moves keyboard focus to a toplevel (or nowhere).
 pub fn set_focus(s: &mut State, key: Option<SKey>) {
-    if s.focus == key {
+    if s.focus == key || key.is_some_and(|k| k.client == workspaces::SLOT_CLIENT) {
         return;
     }
     if (s.lock.is_some() || s.prompt.is_some()) && key.is_some() {
