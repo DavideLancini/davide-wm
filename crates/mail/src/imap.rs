@@ -665,7 +665,7 @@ pub fn utf7_decode(s: &str) -> String {
             out.push('&');
         } else {
             let bytes = b64_decode(tail[..end].replace(',', "/").as_bytes());
-            let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+            let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes(*c)).collect();
             out.push_str(&String::from_utf16_lossy(&units));
         }
         rest = &tail[end + 1..];
