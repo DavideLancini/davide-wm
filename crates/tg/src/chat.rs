@@ -349,6 +349,8 @@ fn kind(p: &Peer) -> Kind {
 
 /// Longer side of the pictures downloaded to show, in pixels.
 pub const PICTURE: i32 = 600;
+/// Wanted side of the still of an animated sticker.
+pub const STICKER: i32 = 192;
 
 pub fn peer_name(p: &Peer) -> String {
     match p {
@@ -433,6 +435,7 @@ fn sizes(m: &Media) -> Vec<PhotoSize> {
     match m {
         Media::Photo(p) => p.thumbs(),
         Media::Document(d) => d.thumbs(),
+        Media::Sticker(s) => s.document.thumbs(),
         _ => Vec::new(),
     }
 }
@@ -447,7 +450,12 @@ fn dims(s: &PhotoSize) -> Option<(i32, i32)> {
 /// The size of the media's picture to show: the smallest at least
 /// `want` pixels on its longer side, else the largest.
 pub fn thumb(m: &Media, want: i32) -> Option<PhotoSize> {
-    let mut sized: Vec<(i32, PhotoSize)> = sizes(m).into_iter().filter_map(|s| dims(&s).map(|(w, h)| (w.max(h), s))).collect();
+    thumb_of(sizes(m), want)
+}
+
+/// The same, among `sizes`.
+pub fn thumb_of(sizes: Vec<PhotoSize>, want: i32) -> Option<PhotoSize> {
+    let mut sized: Vec<(i32, PhotoSize)> = sizes.into_iter().filter_map(|s| dims(&s).map(|(w, h)| (w.max(h), s))).collect();
     sized.sort_by_key(|(side, _)| *side);
     let at = sized.iter().position(|(side, _)| *side >= want).unwrap_or(sized.len().checked_sub(1)?);
     Some(sized.swap_remove(at).1)
@@ -550,10 +558,11 @@ fn video(m: &Media) -> Option<(u32, bool)> {
     Some((d.duration().unwrap_or(0.0).ceil() as u32, gif))
 }
 
-/// The size of a static sticker (a WebP), which has no thumbnail to speak of.
+/// The size of a sticker's picture: a static one is a WebP of its own; an
+/// animated one (TGS, WebM) shows its thumbnail, a still of it.
 fn sticker_size(m: &Media) -> Option<(i32, i32)> {
     match m {
-        Media::Sticker(s) if s.document.mime_type() == Some("image/webp") => Some(s.document.resolution().unwrap_or((512, 512))),
+        Media::Sticker(s) if s.document.mime_type() == Some("image/webp") || thumb(m, STICKER).is_some() => Some(s.document.resolution().unwrap_or((512, 512))),
         _ => None,
     }
 }

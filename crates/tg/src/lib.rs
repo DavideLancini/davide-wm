@@ -12,6 +12,7 @@ mod chat;
 pub mod secret;
 mod secret_link;
 mod session;
+mod stickers;
 
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
@@ -30,6 +31,7 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 pub use secret_link::{secret_chat_id, secret_of};
 pub use chat::{Anchor, Audio, Chat, ChatId, Doing, Folder, Kind, Msg, Reaction, Span, StarTx, Status, Style};
 use session::FileSession;
+pub use stickers::{Pack, Sticker};
 
 /// Wait before trying again to reach Telegram.
 const RETRY: Duration = Duration::from_secs(5);
@@ -99,6 +101,14 @@ pub enum Cmd {
     SendFiles { chat: ChatId, files: Vec<PathBuf>, caption: String, reply_to: Option<i32> },
     /// A recorded voice message (an Ogg Opus file), sent.
     SendVoice { chat: ChatId, path: PathBuf, seconds: u32, waveform: Vec<u8>, reply_to: Option<i32> },
+    /// The sticker sets the account has installed.
+    StickerSets,
+    /// What a pack of stickers holds.
+    Stickers(Pack),
+    /// The picture of a sticker the panel shows (by document id).
+    StickerPicture(i64),
+    /// A sticker (by document id, from a pack fetched this session) sent.
+    SendSticker { chat: ChatId, id: i64, reply_to: Option<i32> },
 }
 
 /// A decoded picture: RGBA, row-major.
@@ -142,6 +152,12 @@ pub enum Event {
     Picture { chat: ChatId, id: i32, picture: Picture },
     /// A static sticker's WebP file, for the window to decode.
     Webp { chat: ChatId, id: i32, data: Vec<u8> },
+    /// The installed sticker sets: where to find each, and its title.
+    StickerSets(Vec<(Pack, String)>),
+    /// What a pack holds.
+    Stickers { pack: Pack, stickers: Vec<Sticker> },
+    /// A sticker's WebP picture, for the panel.
+    StickerWebp { id: i64, data: Vec<u8> },
     /// What the back end is doing for the user, or nothing (empty).
     Note(String),
     /// Someone is typing, recording or sending in a chat (`who` is a person; in a private chat, the chat).
@@ -322,7 +338,7 @@ async fn run(dir: PathBuf, mut cmds: UnboundedReceiver<Cmd>, out: Out) {
         let SenderPool { runner, handle, updates } = SenderPool::with_configuration(Arc::clone(&session), id, params);
         let client = Client::new(handle);
         let pool = tokio::spawn(runner.run());
-        let link = Link { client: client.clone(), session: Arc::clone(&session), out: out.clone(), me: Default::default(), photos: Default::default(), fetching: Arc::new(tokio::sync::Semaphore::new(4)), secrets: Arc::new(std::sync::Mutex::new(secret::load_chats(&dir).into_iter().map(|c| (c.id, c)).collect())), dir: dir.clone() };
+        let link = Link { client: client.clone(), session: Arc::clone(&session), out: out.clone(), me: Default::default(), photos: Default::default(), fetching: Arc::new(tokio::sync::Semaphore::new(4)), secrets: Arc::new(std::sync::Mutex::new(secret::load_chats(&dir).into_iter().map(|c| (c.id, c)).collect())), dir: dir.clone(), stickers: Default::default() };
         let end = account(&link, &hash, &mut cmds, updates).await;
         drop((link, client));
         let _ = pool.await;
@@ -369,6 +385,7 @@ fn secret_command(cmd: &Cmd) -> Option<ChatId> {
         | Cmd::Save { chat, .. }
         | Cmd::SendFiles { chat, .. }
         | Cmd::SendVoice { chat, .. }
+        | Cmd::SendSticker { chat, .. }
         | Cmd::React { chat, .. }
         | Cmd::PinMessage { chat, .. }
         | Cmd::Pinned(chat)
@@ -460,6 +477,8 @@ struct Link {
     dir: PathBuf,
     /// The secret chats, by their own ids.
     secrets: Arc<std::sync::Mutex<std::collections::HashMap<i32, secret::Chat>>>,
+    /// The stickers of the packs fetched, by document id: what sending one needs.
+    stickers: Arc<std::sync::Mutex<std::collections::HashMap<i64, tl::types::Document>>>,
 }
 
 /// Logs in if needed, then serves the window's commands and Telegram's
@@ -731,6 +750,13 @@ impl Link {
                 let _ = std::fs::remove_file(&path);
                 self.out.send(Event::Message(chat::msg(&m)));
             }
+            Cmd::StickerSets => self.sticker_sets().await?,
+            Cmd::Stickers(pack) => self.stickers(pack).await?,
+            Cmd::StickerPicture(id) => {
+                let link = self.clone();
+                tokio::spawn(async move { link.sticker_picture(id).await });
+            }
+            Cmd::SendSticker { chat, id, reply_to } => self.send_sticker(chat, id, reply_to).await?,
             Cmd::Download { chat, id } => {
                 let link = self.clone();
                 tokio::spawn(async move {
@@ -773,10 +799,14 @@ impl Link {
             Err(_) => {
                 let Ok(media) = self.media(chat, id).await else { return };
                 if let grammers_client::media::Media::Sticker(s) = &media {
-                    if s.document.mime_type() != Some("image/webp") {
-                        return;
-                    }
-                    let Ok(data) = self.fetch(&s.document).await else { return };
+                    // An animated one shows its thumbnail, a WebP too.
+                    let data = if s.document.mime_type() == Some("image/webp") {
+                        self.fetch(&s.document).await
+                    } else {
+                        let Some(size) = chat::thumb(&media, chat::STICKER) else { return };
+                        self.fetch(&size).await
+                    };
+                    let Ok(data) = data else { return };
                     let _ = save(&webp, &data);
                     return self.out.send(Event::Webp { chat, id, data });
                 }
