@@ -98,7 +98,18 @@ fn run(dir: PathBuf, cmds: Receiver<Cmd>, again: Sender<Cmd>, out: Out) {
     let mut emit = |e: Event| out.send(e);
     b.start(&mut emit);
     while let Ok(cmd) = cmds.recv() {
+        let quit = matches!(cmd, Cmd::Quit);
         b.handle(cmd, &mut emit);
+        if quit {
+            break;
+        }
     }
     note!("stop");
+}
+
+impl Drop for Mail {
+    /// The thread ends after the commands already sent (a message being sent is sent).
+    fn drop(&mut self) {
+        let _ = self.tx.send(Cmd::Quit);
+    }
 }

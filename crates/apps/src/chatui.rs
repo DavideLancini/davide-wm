@@ -57,6 +57,9 @@ pub const WHATSAPP: Skin = Skin { accent: rgb(0x25d366), selected: rgb(0x1f4a3c)
 /// The address book's violet, on the same dark ground.
 pub const CONTACTS: Skin = Skin { accent: rgb(0xb388ff), selected: rgb(0x3a2f5c), bubble_out: rgb(0x4a3a7a), bubble_selected: rgb(0x5b49a0), dim_out: rgb(0xcbb8f5) };
 
+/// The mail client's amber, on the same dark ground.
+pub const MAIL: Skin = Skin { accent: rgb(0xffb454), selected: rgb(0x4a3a1f), bubble_out: rgb(0x5c4520), bubble_selected: rgb(0x7a5c28), dim_out: rgb(0xe0c79a) };
+
 /// The list's search field: at the top of the list column, always there (the
 /// list has no title above it), in both apps.
 pub fn search_rect(list_x: i32, list_w: i32, ch: i32) -> Rect {

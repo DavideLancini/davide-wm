@@ -77,6 +77,8 @@ pub enum Cmd {
     Live(bool),
     /// The address book changed.
     Addresses,
+    /// The window is gone for good: let go of everything.
+    Quit,
     #[doc(hidden)]
     Login { account: String, result: Result<String, String> },
     #[doc(hidden)]
@@ -911,6 +913,7 @@ impl Backend {
             Cmd::SignOut { .. } => "sign-out",
             Cmd::Live(_) => "live",
             Cmd::Addresses => "addresses",
+            Cmd::Quit => "quit",
             Cmd::Login { .. } => "login",
             Cmd::Idled { .. } => "idled",
         };
@@ -936,6 +939,7 @@ impl Backend {
                 }
             }
             (Cmd::Addresses, _) => self.addresses(out),
+            (Cmd::Quit, _) => self.handle(Cmd::Live(false), out),
             (Cmd::Open { folder, .. }, Some(i)) => self.open_folder(i, &folder, false, out),
             (Cmd::Refresh { folder, .. }, Some(i)) => self.open_folder(i, &folder, true, out),
             (Cmd::Show { folder, uid, .. }, Some(i)) => self.show(i, &folder, uid, out),
