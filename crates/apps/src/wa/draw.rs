@@ -613,4 +613,13 @@ fn draw_body(c: &mut Canvas, g: &mut Glyphs, wa: &Wa, size: (i32, i32), focused:
     let (ax, ay, ad, _) = l.attach;
     c.disc(ax, ay, ad, None, theme::FIELD);
     glyph(c, g, CLIP, (ax, ay, ad), ad / 2, theme::DIM);
+    let (smile, sticker) = super::panels::buttons(l.composer);
+    glyph(c, g, SMILE, (smile.0, smile.1, smile.2), 20, if wa.emojis.is_some() { SKIN.accent } else { theme::DIM });
+    glyph(c, g, '\u{f249}', (sticker.0, sticker.1, sticker.2), 20, if wa.stickers.is_some() { SKIN.accent } else { theme::DIM });
+    if let Some(p) = &wa.emojis {
+        super::panels::draw_emojis(c, g, p, l.composer);
+    }
+    if let Some(p) = &wa.stickers {
+        super::panels::draw_stickers(c, g, p, &wa.sticker_pics, l.composer);
+    }
 }

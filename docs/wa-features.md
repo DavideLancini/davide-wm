@@ -19,7 +19,7 @@ open chat.
 | Photo opened full size | same download, then JPEG/PNG/WebP decode (`jpeg`, `files::png`, `webp`) | done |
 | Video: poster frame, length, play | `VideoMessage` (thumbnail, `seconds`), download; played by the user's video player as in tg (`xdg-open`) | done |
 | GIF | WhatsApp sends a looping MP4 `VideoMessage` with `gif_playback`; shown as a poster labelled GIF, opened as a video | done |
-| Stickers (received) | `StickerMessage` (WebP, animated flag), download; `webp.rs` decodes static ones | todo (5) |
+| Stickers (received) | `StickerMessage` (WebP, animated flag), download; `webp.rs` decodes static ones | done |
 | Voice messages: play, seek, waveform | `AudioMessage{ptt}` (OGG/Opus, `waveform` bytes), download; `audio.rs` `Player` as tg | done |
 | Audio files, documents | `AudioMessage`, `DocumentMessage` (name, size, mime), download; save through the portal file chooser as tg | done |
 | Location, contact cards | `LocationMessage`, `ContactMessage`: text cards (no map tiles) | partly: a word now, cards in (1) |
@@ -44,8 +44,8 @@ open chat.
 | Pin, mute, archive, mark unread a chat | `chat_actions()`: `pin_chat`, `mute_chat`, `archive_chat`, `mark_chat_as_read(jid, false)`; they change the phone too | done |
 | Search in the chat list | local | done |
 | Folders (Tutte, Non lette, Gruppi, Archiviate) | local | done |
-| Emoji panel, colour emoji | local (`emoji.rs` as tg) | todo (5) |
-| Choose and send stickers | `StickerMessage` upload, `features/stickers.rs` for packs | todo (5) |
+| Emoji panel, colour emoji | local (`emoji.rs` as tg) | done |
+| Choose and send stickers | `StickerMessage` upload (`MediaType::Sticker`); WhatsApp has no sticker store for a linked device: the panel offers the stickers received and WebP files put in `stickers/` | done (those only) |
 | Profile pictures | `pictures().lookup`: one request per picture, a "lookup" the account is judged by | no, by policy (initials on a colour); maybe the open chat's only, later |
 | Secret chats | none: WhatsApp's chats are always end-to-end | no |
 | Stars (Telegram's currency) | none | no |

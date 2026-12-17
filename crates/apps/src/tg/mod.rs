@@ -7,7 +7,7 @@
 
 mod chats;
 pub(crate) mod draw;
-mod emojis;
+pub(crate) mod emojis;
 pub mod service;
 
 use std::time::{Duration, Instant};

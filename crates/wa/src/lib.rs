@@ -142,6 +142,45 @@ fn prune_media(dir: &std::path::Path) {
     }
 }
 
+/// Uploads a WebP file and sends it as a sticker.
+async fn send_sticker(client: &Client, store: &Mutex<Store>, gov: &Mutex<Governor>, shared: &Shared, out: &Out, chat: &str, path: &std::path::Path) -> Result<(), String> {
+    allow(gov, Kind::Message, true, out).await?;
+    allow(gov, Kind::Media, true, out).await?;
+    let data = std::fs::read(path).map_err(|e| format!("file non leggibile: {e}"))?;
+    if data.len() as u64 > (1 << 20) || !data.starts_with(b"RIFF") {
+        return Err("non è uno sticker WebP (fino a 1 MB)".into());
+    }
+    let animated = data.windows(4).any(|w| w == b"ANIM");
+    let jid = chat.parse::<Jid>().map_err(|e| format!("indirizzo della chat non valido: {e}"))?;
+    let up = call("upload", chat, client.upload(data, whatsapp_rust::download::MediaType::Sticker, whatsapp_rust::upload::UploadOptions::default())).await?;
+    let mut st = proto::message::StickerMessage::default();
+    st.url = Some(up.url);
+    st.direct_path = Some(up.direct_path);
+    st.media_key = Some(up.media_key.to_vec());
+    st.file_sha256 = Some(up.file_sha256.to_vec());
+    st.file_enc_sha256 = Some(up.file_enc_sha256.to_vec());
+    st.file_length = Some(up.file_length);
+    st.media_key_timestamp = Some(up.media_key_timestamp);
+    st.mimetype = Some("image/webp".into());
+    st.is_animated = Some(animated);
+    let mut msg = proto::Message::default();
+    msg.sticker_message = st.into();
+    let sent = call("send_message", chat, client.send_message(jid, msg.clone())).await?;
+    let m = Msg { id: sent.message_id.to_string(), chat: chat.to_string(), from: String::new(), name: String::new(), text: "Sticker".into(), time: now_secs(), mine: true, media: media::extract(&msg), reply: String::new() };
+    let cached = media::info(&m.media).map(|i| media_path(&shared.dir, chat, &m.id, &i)).and_then(|p| {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(p.parent()?).ok()?;
+        std::fs::copy(path, &p).ok()?;
+        Some(p)
+    });
+    let id = m.id.clone();
+    echo(store, out, m);
+    if let Some(path) = cached {
+        out.send(Event::Media { chat: chat.to_string(), id, path });
+    }
+    Ok(())
+}
+
 /// What a file is sent as, by its name's ending.
 fn send_kind(ext: &str) -> (whatsapp_rust::download::MediaType, &'static str, &'static str) {
     use whatsapp_rust::download::MediaType;
@@ -330,6 +369,8 @@ const PAGE: usize = 80;
 pub enum Cmd {
     /// A text message the person wrote.
     Send { chat: String, text: String, reply: Option<String> },
+    /// A sticker (a WebP file) to send.
+    SendSticker { chat: String, path: PathBuf },
     /// Something done to a message of a chat.
     Msg { chat: String, id: String, act: MsgAct },
     /// The chat is open: its latest messages, and its unread count back to
@@ -362,6 +403,7 @@ impl Cmd {
     fn describe(&self) -> String {
         match self {
             Cmd::Send { chat, text, reply } => format!("Send {chat} ({} chars, a reply {})", text.chars().count(), reply.is_some()),
+            Cmd::SendSticker { chat, .. } => format!("SendSticker {chat}"),
             Cmd::Msg { chat, id, act } => format!("Msg {chat} {id} {}", match act { MsgAct::Edit(t) => format!("Edit ({} chars)", t.chars().count()), a => format!("{a:?}") }),
             Cmd::Open(c) => format!("Open {c}"),
             Cmd::Older { chat, have } => format!("Older {chat} ({have} shown)"),
@@ -1421,6 +1463,12 @@ async fn handle(cmd: Cmd, client: Arc<Client>, store: Arc<Mutex<Store>>, gov: Ar
                     echo(&store, &out, m);
                 }
                 Err(e) => fail(e),
+            }
+        }
+        Cmd::SendSticker { chat, path } => {
+            if let Err(reason) = send_sticker(&client, &store, &gov, &shared, &out, &chat, &path).await {
+                note!("send of a sticker to {chat} not sent: {reason}");
+                out.send(Event::Notice(format!("sticker non inviato: {reason}")));
             }
         }
         Cmd::Msg { chat, id, act } => {

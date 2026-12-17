@@ -33,6 +33,8 @@ Sending was checked on the real account on 2026-12-17 (the log showed verdict No
 
 21. Right button on a message: Rispondi (the answer shows the quote; Esc cancels), Modifica on one of ours (within 15 minutes), Inoltra (pick the chat), Reagisci… (the chip shows under the message and on the phone), Elimina per tutti / per me (second click confirms). Ticks on ours; "sta scrivendo…" and "online" in the header; a draft comes back when you reopen the chat.
 
+22. The smile (or Ctrl+.) opens the emoji panel: a click inserts the emoji; the sticker button (or Ctrl+,) shows received stickers and the WebP files in `~/.local/share/davide-apps/wa/stickers/`; a click sends one (the phone must show it as a sticker).
+
 If something does not work, `~/.local/share/davide-apps/wa/wa.log` says what was asked, what the governor and the library answered and how long it took (no message texts).
 
 Known gaps: media (shown as 📷 Foto, 🎤 Messaggio vocale…), replies, reactions, voice, calls, group members, notifications, the profile pictures.

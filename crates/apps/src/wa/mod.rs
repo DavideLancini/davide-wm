@@ -4,6 +4,7 @@
 //! person does (open a chat, write, look at the new messages).
 
 mod draw;
+mod panels;
 pub mod service;
 
 pub use ::wa::autostart;
@@ -396,6 +397,10 @@ pub struct Wa {
     /// Files are being dragged over the window.
     dropping: bool,
     drop: Option<u32>,
+    emojis: Option<panels::EmojiPanel>,
+    stickers: Option<panels::StickerPanel>,
+    /// The stickers of the panel, decoded.
+    sticker_pics: HashMap<std::path::PathBuf, Rc<Image>>,
     sel: Option<Sel>,
     /// The button is down on text: moving extends the selection.
     selecting: bool,
@@ -409,7 +414,7 @@ pub struct Wa {
 
 impl Default for Wa {
     fn default() -> Wa {
-        Wa { windows: Vec::new(), backend: None, step: Step::Starting, notice: None, failure: None, drafts: Vec::new(), held: None, ban: None, sending: Vec::new(), chats: Vec::new(), open: None, msgs: Vec::new(), list_top: 0, folder: 0, filter: Editor::new(), picked: 0, focus: Focus::Filter, scroll: 0, asked: None, composer: Editor::new(), active: false, typing: None, menu: None, media: HashMap::new(), acks: HashMap::new(), reactions: HashMap::new(), typing_in: HashMap::new(), online: HashMap::new(), replying: None, editing: None, forwarding: None, files: HashMap::new(), follow: HashMap::new(), fetching: HashSet::new(), playing: None, player: None, recorder: None, recording: None, dropping: false, drop: None, sel: None, selecting: false, chooser: None, note: None, notices: Vec::new(), notified: Vec::new() }
+        Wa { windows: Vec::new(), backend: None, step: Step::Starting, notice: None, failure: None, drafts: Vec::new(), held: None, ban: None, sending: Vec::new(), chats: Vec::new(), open: None, msgs: Vec::new(), list_top: 0, folder: 0, filter: Editor::new(), picked: 0, focus: Focus::Filter, scroll: 0, asked: None, composer: Editor::new(), active: false, typing: None, menu: None, media: HashMap::new(), acks: HashMap::new(), reactions: HashMap::new(), typing_in: HashMap::new(), online: HashMap::new(), replying: None, editing: None, forwarding: None, files: HashMap::new(), follow: HashMap::new(), fetching: HashSet::new(), playing: None, player: None, recorder: None, recording: None, dropping: false, drop: None, emojis: None, stickers: None, sticker_pics: HashMap::new(), sel: None, selecting: false, chooser: None, note: None, notices: Vec::new(), notified: Vec::new() }
     }
 }
 
@@ -961,6 +966,22 @@ impl Client<Wa> {
         }
     }
 
+    /// Opens or closes the sticker panel: it lists the files there are.
+    fn wa_stickers_toggle(&mut self) {
+        if self.app.stickers.take().is_some() {
+            return;
+        }
+        let files = panels::sticker_files(&::wa::dir());
+        for f in &files {
+            if !self.app.sticker_pics.contains_key(f) {
+                if let Some(img) = std::fs::read(f).ok().and_then(|d| crate::webp::decode(&d, 160)) {
+                    self.app.sticker_pics.insert(f.clone(), Rc::new(img));
+                }
+            }
+        }
+        self.app.stickers = Some(panels::StickerPanel { hover: usize::MAX, scroll: 0, files });
+    }
+
     /// What was waited for a file: opens, plays or copies it.
     fn wa_follow_file(&mut self, id: &str, path: &std::path::Path, f: Follow) {
         let shown = crate::client::quote(&path.to_string_lossy());
@@ -1223,7 +1244,16 @@ impl Client<Wa> {
         let mut copy = None;
         let mut older = false;
         // Ctrl+Tab: the next folder (Ctrl+Shift+Tab: the one before).
-        if t.menu.is_some() && sym == key::ESCAPE {
+        if (t.emojis.is_some() || t.stickers.is_some()) && sym == key::ESCAPE {
+            (t.emojis, t.stickers) = (None, None);
+        } else if ctrl && base == Some(0x2e) && t.open.is_some() {
+            t.stickers = None;
+            t.emojis = if t.emojis.is_some() { None } else { Some(panels::EmojiPanel { tab: 0, hover: usize::MAX }) };
+        } else if ctrl && base == Some(0x2c) && t.open.is_some() {
+            t.emojis = None;
+            self.wa_stickers_toggle();
+            return self.wa_damage(s, i);
+        } else if t.menu.is_some() && sym == key::ESCAPE {
             t.menu = None;
         } else if sym == key::ESCAPE && t.sel.is_some() {
             t.sel = None;
@@ -1425,6 +1455,58 @@ impl Client<Wa> {
         if button != 0x110 {
             return;
         }
+        if pressed && (self.app.emojis.is_some() || self.app.stickers.is_some()) {
+            let composer = self.wa_layout(i).composer;
+            let (smile, sticker) = panels::buttons(composer);
+            let inside = |r: crate::chatui::Rect| crate::chatui::contains(r, x, y);
+            if let Some(p) = &mut self.app.emojis {
+                match panels::emoji_hit(p, composer, x, y) {
+                    Some(panels::EmojiHit::Tab(k)) => p.tab = k,
+                    Some(panels::EmojiHit::Item(c, _)) => {
+                        self.app.composer.insert_text(&c.to_string());
+                        self.app.focus = Focus::Composer;
+                    }
+                    None if !inside(smile) && !inside(sticker) => self.app.emojis = None,
+                    None => {}
+                }
+                if self.app.emojis.is_some() && !inside(smile) && !inside(sticker) {
+                    self.wa_resize_editor(i);
+                    return self.wa_damage(s, i);
+                }
+            }
+            if let Some(p) = &self.app.stickers {
+                match panels::sticker_hit(p, composer, x, y) {
+                    Some(k) => {
+                        let file = p.files[k].clone();
+                        if let Some(chat) = self.app.open.clone() {
+                            self.wa_send(Cmd::SendSticker { chat, path: file });
+                        }
+                        self.app.stickers = None;
+                        return self.wa_damage(s, i);
+                    }
+                    None if !inside(smile) && !inside(sticker) && !crate::chatui::contains(panels::sticker_rect(composer), x, y) => self.app.stickers = None,
+                    None => {
+                        if !inside(smile) && !inside(sticker) {
+                            return self.wa_damage(s, i);
+                        }
+                    }
+                }
+            }
+        }
+        if pressed && self.app.open.is_some() && matches!(self.app.step, Step::Ready | Step::Offline) {
+            let composer = self.wa_layout(i).composer;
+            let (smile, sticker) = panels::buttons(composer);
+            if crate::chatui::contains(smile, x, y) {
+                self.app.stickers = None;
+                self.app.emojis = if self.app.emojis.is_some() { None } else { Some(panels::EmojiPanel { tab: 0, hover: usize::MAX }) };
+                return self.wa_damage(s, i);
+            }
+            if crate::chatui::contains(sticker, x, y) {
+                self.app.emojis = None;
+                self.wa_stickers_toggle();
+                return self.wa_damage(s, i);
+            }
+        }
         if pressed && self.app.menu.is_some() {
             let size = self.app.windows[i].size;
             let cell = self.cell();
@@ -1534,6 +1616,27 @@ impl Client<Wa> {
     }
 
     pub(crate) fn wa_motion(&mut self, s: &mut State, i: usize) {
+        if self.app.emojis.is_some() || self.app.stickers.is_some() {
+            let (x, y) = self.mouse.pos;
+            let composer = self.wa_layout(i).composer;
+            if let Some(p) = &mut self.app.emojis {
+                let hover = match panels::emoji_hit(p, composer, x, y) {
+                    Some(panels::EmojiHit::Item(_, k)) => k,
+                    _ => usize::MAX,
+                };
+                if hover != p.hover {
+                    p.hover = hover;
+                    self.wa_damage(s, i);
+                }
+            }
+            if let Some(p) = &mut self.app.stickers {
+                let hover = panels::sticker_hit(p, composer, x, y).unwrap_or(usize::MAX);
+                if hover != p.hover {
+                    p.hover = hover;
+                    self.wa_damage(s, i);
+                }
+            }
+        }
         if self.app.selecting && self.mouse.buttons & 1 != 0 {
             let (x, y) = self.mouse.pos;
             let l = self.wa_layout(i);
@@ -2043,7 +2146,7 @@ mod tests {
             msg("3", group, "39333000@s.whatsapp.net", "", now - 3650, "Io ci sono 👍", true),
             msg("4", group, "39333111@s.whatsapp.net", "Anna", now - 3600, "Anch'io", false),
         ];
-        let shots = [("wa-qr", Step::Qr("2@abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ,kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk,yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy,1".into())), ("wa-chats", Step::Ready), ("wa-group", Step::Ready), ("wa-limit", Step::Ready), ("wa-fault", Step::Ready), ("wa-menu", Step::Ready), ("wa-media", Step::Ready), ("wa-rec", Step::Ready)];
+        let shots = [("wa-qr", Step::Qr("2@abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ,kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk,yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy,1".into())), ("wa-chats", Step::Ready), ("wa-group", Step::Ready), ("wa-limit", Step::Ready), ("wa-fault", Step::Ready), ("wa-menu", Step::Ready), ("wa-media", Step::Ready), ("wa-rec", Step::Ready), ("wa-panels", Step::Ready)];
         let mut gpu = render::Renderer::new("/dev/dri/renderD128").ok();
         let mut shapes = ui::Shapes::new();
         for (name, step) in shots {
@@ -2053,8 +2156,28 @@ mod tests {
             let now = Instant::now();
             a.app.held = (name == "wa-limit").then(|| Held { what: "messaggi".into(), refused: true, ready: now + Duration::from_secs(40), shown: now + Duration::from_secs(40) });
             a.app.failure = (name == "wa-fault").then(|| ("limite messaggi: riprova tra 41 s".to_string(), now + Duration::from_secs(30)));
+            a.app.emojis = None;
+            a.app.stickers = None;
             a.app.recording = (name == "wa-rec").then(|| (group.to_string(), 7.0, 0.5));
             a.app.dropping = name == "wa-rec";
+            if name == "wa-panels" {
+                a.app.open = Some(group.into());
+                a.app.msgs = msgs.clone();
+                a.app.focus = Focus::Composer;
+                a.app.emojis = Some(panels::EmojiPanel { tab: 0, hover: 3 });
+                let files: Vec<std::path::PathBuf> = (0..5).map(|k| format!("s{k}.webp").into()).collect();
+                for (k, f) in files.iter().enumerate() {
+                    let mut rgba = Vec::new();
+                    for y in 0..64u32 {
+                        for x in 0..64u32 {
+                            let inside = (x as i32 - 32).pow(2) + (y as i32 - 32).pow(2) < 900;
+                            rgba.extend_from_slice(&if inside { [200, (k * 50) as u8, 80, 255] } else { [0, 0, 0, 0] });
+                        }
+                    }
+                    a.app.sticker_pics.insert(f.clone(), Rc::new(Image::new(64, 64, rgba)));
+                }
+                a.app.stickers = Some(panels::StickerPanel { hover: 1, scroll: 0, files });
+            }
             if name == "wa-rec" {
                 a.app.open = Some(group.into());
                 a.app.msgs = msgs.clone();
@@ -2098,7 +2221,7 @@ mod tests {
                 a.app.sel = Some(Sel { anchor: ("m6".into(), 3), head: ("m6".into(), 14) });
                 a.app.note = Some("scarico il file…".into());
             }
-            if name.starts_with("wa-") && !["wa-qr", "wa-chats", "wa-media", "wa-rec"].contains(&name) {
+            if name.starts_with("wa-") && !["wa-qr", "wa-chats", "wa-media", "wa-rec", "wa-panels"].contains(&name) {
                 a.app.open = Some(group.into());
                 a.app.msgs = msgs.clone();
                 a.app.focus = Focus::Composer;
