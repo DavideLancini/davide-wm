@@ -9,7 +9,7 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::compose::{self, Draft};
@@ -144,14 +144,15 @@ struct Idler {
     generation: u64,
     folder: String,
     stop: Arc<AtomicBool>,
-    cut: Option<TcpStream>,
+    /// The watcher's connection, once it has one, for `stop` to cut.
+    cut: Arc<Mutex<Option<TcpStream>>>,
 }
 
 impl Idler {
     fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
-        if let Some(c) = &self.cut {
-            crate::net::cut(c);
+        if let Some(c) = self.cut.lock().ok().and_then(|g| g.as_ref().map(TcpStream::try_clone)).and_then(Result::ok) {
+            crate::net::cut(&c);
         }
     }
 }
@@ -280,21 +281,19 @@ impl Backend {
             return Ok(());
         }
         let server = self.accounts[i].cfg.imap.clone();
-        let mut c = Imap::connect(&server).map_err(|e| Fail::Msg(format!("{}: {e}", self.accounts[i].cfg.label)))?;
-        match self.login(i, &mut c) {
-            Err(Fail::Msg(m)) if self.accounts[i].token.is_none() && m.contains("rifiutato") => {
-                // The cached token may have been revoked early: once more with a fresh one.
-                let mut c2 = Imap::connect(&server).map_err(Fail::msg)?;
-                self.login(i, &mut c2)?;
-                self.accounts[i].imap = Some(c2);
-                Ok(())
+        let label = self.accounts[i].cfg.label.clone();
+        let had_token = self.accounts[i].token.is_some();
+        let mut c = Imap::connect(&server).map_err(|e| Fail::Msg(format!("{label}: {e}")))?;
+        if let Err(f) = self.login(i, &mut c) {
+            // A token we kept may have been revoked early: once more with a fresh one.
+            if !(had_token && matches!(f, Fail::Msg(_))) {
+                return Err(f);
             }
-            r => {
-                r?;
-                self.accounts[i].imap = Some(c);
-                Ok(())
-            }
+            c = Imap::connect(&server).map_err(|e| Fail::Msg(format!("{label}: {e}")))?;
+            self.login(i, &mut c)?;
         }
+        self.accounts[i].imap = Some(c);
+        Ok(())
     }
 
     /// Runs `f` on the account's connection, connecting first and once more
@@ -839,11 +838,19 @@ impl Backend {
         let (cmds, flag) = (self.cmds.clone(), stop.clone());
         let (f2, id) = (folder.clone(), cfg.id.clone());
         let known_next = self.accounts[i].store.load(&folder).uidnext;
-        let (cut_tx, cut_rx) = std::sync::mpsc::channel();
+        let cut: Arc<Mutex<Option<TcpStream>>> = Arc::default();
+        let slot = cut.clone();
         let spawned = std::thread::Builder::new().name("idle".into()).spawn(move || {
             let r = (|| -> imap::Result<bool> {
                 let mut c = Imap::connect(&cfg.imap)?;
-                let _ = cut_tx.send(c.cutter().ok());
+                if let Ok(s) = c.cutter() {
+                    if let Ok(mut g) = slot.lock() {
+                        *g = Some(s);
+                    }
+                }
+                if flag.load(Ordering::SeqCst) {
+                    return Ok(false);
+                }
                 match &secret {
                     Secret::Password(p) => c.login(&cfg.user, p)?,
                     Secret::Token(t) => c.login_xoauth2(&cfg.user, t)?,
@@ -882,7 +889,6 @@ impl Backend {
         if spawned.is_err() {
             return;
         }
-        let cut = cut_rx.recv_timeout(Duration::from_secs(25)).ok().flatten();
         self.accounts[i].idler = Some(Idler { generation, folder, stop, cut });
     }
 

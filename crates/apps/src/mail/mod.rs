@@ -752,6 +752,7 @@ impl Client<Mail> {
 
     fn mail_compose(&mut self, kind: Option<Kind>) {
         let Some(id) = self.app.account_id() else { return };
+        self.mail_send(Cmd::Addresses);
         match (kind, self.app.sel) {
             (Some(kind), Some(uid)) => self.mail_send(Cmd::Compose { account: id, folder: self.app.folder.clone(), uid, kind }),
             (Some(_), None) => {}
