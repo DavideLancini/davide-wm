@@ -264,6 +264,9 @@ struct App {
     /// The apps' fds in the epoll set, and their connections to the server.
     apps_watched: HashSet<RawFd>,
     apps_clients: HashSet<ClientId>,
+    /// An app ran since the epoll set was last put in step: its fds may be
+    /// new ones with the numbers of closed ones.
+    apps_touched: bool,
     /// tg and wa are asked for.
     tg_open: bool,
     wa_open: bool,
@@ -2066,6 +2069,7 @@ fn new_app(backend: Backend, state: State, socket: Socket, ipc: ipc::Ipc, main_m
         files_open: Vec::new(),
         apps_watched: HashSet::new(),
         apps_clients: HashSet::new(),
+        apps_touched: false,
         tg_open: false,
         wa_open: false,
         apps_failed: None,
@@ -2292,6 +2296,7 @@ impl App {
             log!("an app panicked while drawing: dropped, to start again");
             self.drop_apps();
         }
+        self.apps_touched |= !self.files_open.is_empty() || self.tg_open || self.wa_open;
         let paths = std::mem::take(&mut self.files_open);
         if self.state.apps.is_none() && !paths.is_empty() {
             // Not running (it failed): the old way.
@@ -2332,6 +2337,15 @@ impl App {
         }
         for fd in wanted.difference(&self.apps_watched) {
             ep.add(*fd, TOKEN_APPS + *fd as u64)?;
+        }
+        if std::mem::take(&mut self.apps_touched) {
+            // A closed fd leaves the epoll set by itself; a new one may have
+            // its number: modify what is there, add what is not.
+            for fd in wanted.intersection(&self.apps_watched) {
+                if ep.modify(*fd, TOKEN_APPS + *fd as u64, false).is_err() {
+                    ep.add(*fd, TOKEN_APPS + *fd as u64)?;
+                }
+            }
         }
         self.apps_watched = wanted;
         if let Some(a) = &mut self.state.apps {
@@ -2976,6 +2990,7 @@ fn run_loop(ctx: &mut Ctx) -> io::Result<()> {
                     }
                 },
                 t if t >= TOKEN_APPS => {
+                    app.apps_touched = true;
                     let fd = (t - TOKEN_APPS) as RawFd;
                     if let Some(Err(e)) = app.with_apps(|a, s| Some(a.ready(s, Some(fd)))) {
                         log!("apps: {e}");

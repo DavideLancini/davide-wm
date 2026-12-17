@@ -417,6 +417,30 @@ mod tests {
         assert!(code.split(',').count() >= 3, "ref,key,key,...: {code}");
     }
 
+    /// A second start in the same directory, after the first was dropped
+    /// (what Enter does after the QR codes ran out), gets a QR code again.
+    #[test]
+    #[ignore]
+    fn a_restart_gets_a_qr_code_again() {
+        let dir = std::env::temp_dir().join(format!("wa-restart-{}", std::process::id()));
+        for round in 0..3 {
+            let wa = WhatsApp::start(dir.clone()).unwrap();
+            let end = Instant::now() + std::time::Duration::from_secs(30);
+            let mut got = false;
+            while !got && Instant::now() < end {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                for e in wa.take() {
+                    eprintln!("round {round}: {e:?}");
+                    got |= matches!(e, Event::Qr(_));
+                }
+            }
+            assert!(got, "round {round}: no QR within 30 s");
+            drop(wa);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn messages_are_described() {
         let mut text = proto::Message::default();
