@@ -561,11 +561,6 @@ impl Chats {
         self.sel_list().iter().any(|(m, _)| m.id == id)
     }
 
-    /// The selection is a range of text (not just a click).
-    pub fn has_sel(&self) -> bool {
-        self.sel.is_some()
-    }
-
     /// The selected text: inside one message, as it is; across several, each
     /// with a line of its sender and time.
     pub fn sel_text(&self) -> Option<String> {

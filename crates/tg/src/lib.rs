@@ -923,7 +923,6 @@ impl Link {
 
     /// The path of message `id`'s photo or file in the cache, downloaded if missing.
     async fn cached(&self, chat: ChatId, id: i32) -> Result<PathBuf, String> {
-        use grammers_client::media::Media;
         let media = self.media(chat, id).await?;
         let name = plain_name(&chat::file_name(&media, id).ok_or("niente da scaricare")?);
         let path = cache().join("files").join(format!("{}_{id}", chat.bot_api_dialog_id_unchecked())).join(name);
