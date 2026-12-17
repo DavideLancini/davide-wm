@@ -492,9 +492,14 @@ impl Editor {
     }
 
     /// The field as a rounded panel, lit by an outline while focused.
-    pub fn draw_round(&self, c: &mut Canvas, g: &mut Glyphs, (x, y, w, h): (i32, i32, i32, i32), focused: bool, placeholder: &str) {
+    pub fn draw_round(&self, c: &mut Canvas, g: &mut Glyphs, rect: (i32, i32, i32, i32), focused: bool, placeholder: &str) {
+        self.draw_round_in(c, g, rect, focused, placeholder, theme::ACCENT);
+    }
+
+    /// `draw_round` with the outline in `accent`.
+    pub fn draw_round_in(&self, c: &mut Canvas, g: &mut Glyphs, (x, y, w, h): (i32, i32, i32, i32), focused: bool, placeholder: &str, accent: crate::canvas::Color) {
         if focused {
-            c.fill_round(x, y, w, h, 10, corner::ALL, theme::ACCENT);
+            c.fill_round(x, y, w, h, 10, corner::ALL, accent);
             c.fill_round(x + 1, y + 1, w - 2, h - 2, 9, corner::ALL, theme::FIELD);
         } else {
             c.fill_round(x, y, w, h, 10, corner::ALL, theme::FIELD);

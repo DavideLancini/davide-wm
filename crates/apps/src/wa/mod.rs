@@ -30,6 +30,8 @@ mod key {
     pub const DOWN: u32 = 0xff54;
     pub const PAGE_UP: u32 = 0xff55;
     pub const PAGE_DOWN: u32 = 0xff56;
+    pub const TAB: u32 = 0xff09;
+    pub const ISO_LEFT_TAB: u32 = 0xfe20;
 }
 
 /// What the window shows.
@@ -58,6 +60,14 @@ pub struct Window {
 /// A window to open.
 pub struct Open;
 
+/// Where the keys go.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Focus {
+    /// The list's filter: with no chat open, what is typed searches.
+    Filter,
+    Composer,
+}
+
 pub struct Wa {
     pub windows: Vec<Window>,
     backend: Option<::wa::WhatsApp>,
@@ -68,6 +78,12 @@ pub struct Wa {
     open: Option<String>,
     msgs: Vec<Message>,
     list_top: usize,
+    /// The folder shown: all, unread, groups, archived.
+    folder: usize,
+    filter: Editor,
+    /// The chat the arrows have chosen in the list.
+    picked: usize,
+    focus: Focus,
     /// Rows of the messages hidden below the view.
     scroll: usize,
     composer: Editor,
@@ -78,7 +94,7 @@ pub struct Wa {
 
 impl Default for Wa {
     fn default() -> Wa {
-        Wa { windows: Vec::new(), backend: None, step: Step::Starting, notice: None, chats: Vec::new(), open: None, msgs: Vec::new(), list_top: 0, scroll: 0, composer: Editor::new(), active: false, typing: None }
+        Wa { windows: Vec::new(), backend: None, step: Step::Starting, notice: None, chats: Vec::new(), open: None, msgs: Vec::new(), list_top: 0, folder: 0, filter: Editor::new(), picked: 0, focus: Focus::Filter, scroll: 0, composer: Editor::new(), active: false, typing: None }
     }
 }
 
@@ -88,8 +104,30 @@ pub(crate) fn name_of(jid: &str) -> String {
 }
 
 impl Wa {
-    fn visible(&self) -> Vec<&Chat> {
-        self.chats.iter().filter(|c| !c.archived).collect()
+    /// The folders' names and how many chats in each have news.
+    pub(crate) fn tabs(&self) -> Vec<(String, u32)> {
+        let news = |f: &dyn Fn(&Chat) -> bool| self.chats.iter().filter(|c| c.unread > 0 && f(c)).count() as u32;
+        vec![
+            ("Tutte".into(), news(&|c| !c.archived)),
+            ("Non lette".into(), news(&|c| !c.archived)),
+            ("Gruppi".into(), news(&|c| !c.archived && c.group)),
+            ("Archiviate".into(), news(&|c| c.archived)),
+        ]
+    }
+
+    /// The chats of the folder, matching the filter.
+    pub(crate) fn visible(&self) -> Vec<&Chat> {
+        let needle = self.filter.text().trim().to_lowercase();
+        self.chats
+            .iter()
+            .filter(|c| match self.folder {
+                1 => !c.archived && c.unread > 0,
+                2 => !c.archived && c.group,
+                3 => c.archived,
+                _ => !c.archived,
+            })
+            .filter(|c| needle.is_empty() || c.name.to_lowercase().contains(&needle))
+            .collect()
     }
 
     /// Opens a chat: its messages are asked for, the view goes to the end.
@@ -98,7 +136,14 @@ impl Wa {
         self.msgs.clear();
         self.scroll = 0;
         self.composer = Editor::new();
+        self.focus = Focus::Composer;
         vec![Cmd::Open(id.to_string())]
+    }
+
+    fn set_folder(&mut self, k: usize) {
+        self.folder = k;
+        self.list_top = 0;
+        self.picked = 0;
     }
 
     fn move_selection(&mut self, delta: isize) -> Vec<Cmd> {
@@ -174,7 +219,7 @@ impl Program for Wa {
     }
 
     fn pointer_left(c: &mut Client<Wa>) {
-        c.app.composer.release();
+        c.wa_editor().release();
     }
 
     fn draw(c: &Client<Wa>, canvas: &mut Canvas, surface: u32, focused: bool) {
@@ -201,7 +246,7 @@ impl Program for Wa {
 
     fn pasted(c: &mut Client<Wa>, s: &mut State, surface: u32, kind: PasteKind, data: &[u8]) {
         if let (PasteKind::Text, Some(i)) = (kind, c.app.index(surface)) {
-            c.app.composer.insert_text(&String::from_utf8_lossy(data));
+            c.wa_editor().insert_text(&String::from_utf8_lossy(data));
             c.wa_damage(s, i);
         }
     }
@@ -247,6 +292,10 @@ impl Client<Wa> {
         let l = self.wa_layout(i);
         let (cols, rows) = Editor::cells_in(cell, l.composer.2, l.composer.3);
         self.app.composer.set_size(cols, rows);
+        if let Some(f) = l.filter {
+            let (cols, rows) = Editor::cells_in(cell, f.2, f.3);
+            self.app.filter.set_size(cols, rows);
+        }
     }
 
     fn wa_damage(&self, s: &mut State, i: usize) {
@@ -259,14 +308,19 @@ impl Client<Wa> {
         }
     }
 
-    /// The list scrolled so the open chat shows.
+    /// The list scrolled so the chosen or open chat shows.
     fn wa_follow(&mut self, i: usize) {
         let l = self.wa_layout(i);
         let shown = (l.list.3 / l.entry_h).max(1) as usize;
         let ids: Vec<String> = self.app.visible().iter().map(|c| c.id.clone()).collect();
         let t = &mut self.app;
+        t.picked = t.picked.min(ids.len().saturating_sub(1));
         t.list_top = t.list_top.min(ids.len().saturating_sub(1));
-        if let Some(at) = t.open.as_ref().and_then(|o| ids.iter().position(|i| i == o)) {
+        let at = match (&t.open, t.focus) {
+            (Some(o), Focus::Composer) => ids.iter().position(|i| i == o),
+            _ => Some(t.picked),
+        };
+        if let Some(at) = at {
             if at < t.list_top {
                 t.list_top = at;
             } else if at >= t.list_top + shown {
@@ -366,7 +420,6 @@ impl Client<Wa> {
             return self.wa_close(s, i);
         }
         if ctrl && base == Some(0x71) {
-            self.wa_send(Cmd::Typing(String::new()));
             return self.wa_close(s, i);
         }
         if ctrl && shift && base == Some(0x6c) {
@@ -388,37 +441,71 @@ impl Client<Wa> {
         let rows = (self.wa_layout(i).view.3 / self.cell().1).max(1) as usize;
         let t = &mut self.app;
         let mut cmds = Vec::new();
-        match sym {
-            key::UP | key::DOWN if alt => cmds = t.move_selection(if sym == key::UP { -1 } else { 1 }),
-            key::ESCAPE => {
-                t.open = None;
-                t.msgs.clear();
-            }
-            key::PAGE_UP => t.scroll += rows.saturating_sub(1),
-            key::PAGE_DOWN => t.scroll = t.scroll.saturating_sub(rows.saturating_sub(1)),
-            key::RETURN | key::KP_ENTER if !shift => {
-                let text = t.composer.text().trim().to_string();
-                if let (Some(chat), false) = (t.open.clone(), text.is_empty()) {
-                    cmds.push(Cmd::Send { chat, text });
-                    t.composer = Editor::new();
-                    t.scroll = 0;
-                    t.typing = None;
+        // Ctrl+Tab: the next folder (Ctrl+Shift+Tab: the one before).
+        if ctrl && matches!(sym, key::TAB | key::ISO_LEFT_TAB) {
+            let n = t.tabs().len();
+            let k = if shift || sym == key::ISO_LEFT_TAB { (t.folder + n - 1) % n } else { (t.folder + 1) % n };
+            t.set_folder(k);
+        } else if t.focus == Focus::Filter {
+            let n = t.visible().len();
+            match sym {
+                key::UP => t.picked = t.picked.saturating_sub(1),
+                key::DOWN => t.picked = (t.picked + 1).min(n.saturating_sub(1)),
+                key::RETURN | key::KP_ENTER => {
+                    let id = t.visible().get(t.picked).map(|c| c.id.clone());
+                    if let Some(id) = id {
+                        cmds = t.open_chat(&id);
+                    }
                 }
-            }
-            _ => {
-                let before = t.composer.text().len();
-                match t.composer.key(sym, text, m) {
+                key::ESCAPE => {
+                    if !t.filter.text().is_empty() {
+                        t.filter = Editor::new();
+                        t.picked = 0;
+                    } else if t.open.is_some() {
+                        t.focus = Focus::Composer;
+                    }
+                }
+                _ => match t.filter.key(sym, text, m) {
                     Effect::Unhandled => return,
-                    Effect::Done => {}
+                    Effect::Done => t.picked = 0,
                     Effect::Copy(text) => self.set_text_clipboard(text),
                     Effect::Paste => self.wa_paste(),
+                },
+            }
+        } else {
+            match sym {
+                key::UP | key::DOWN if alt => cmds = t.move_selection(if sym == key::UP { -1 } else { 1 }),
+                key::ESCAPE => {
+                    t.open = None;
+                    t.msgs.clear();
+                    t.focus = Focus::Filter;
                 }
-                // "typing…", while the person types, now and then.
-                let t = &mut self.app;
-                if t.composer.text().len() > before && t.typing.is_none_or(|at| at.elapsed() > TYPING_EVERY) {
-                    if let Some(chat) = t.open.clone() {
-                        t.typing = Some(Instant::now());
-                        cmds.push(Cmd::Typing(chat));
+                key::PAGE_UP => t.scroll += rows.saturating_sub(1),
+                key::PAGE_DOWN => t.scroll = t.scroll.saturating_sub(rows.saturating_sub(1)),
+                key::RETURN | key::KP_ENTER if !shift => {
+                    let text = t.composer.text().trim().to_string();
+                    if let (Some(chat), false) = (t.open.clone(), text.is_empty()) {
+                        cmds.push(Cmd::Send { chat, text });
+                        t.composer = Editor::new();
+                        t.scroll = 0;
+                        t.typing = None;
+                    }
+                }
+                _ => {
+                    let before = t.composer.text().len();
+                    match t.composer.key(sym, text, m) {
+                        Effect::Unhandled => return,
+                        Effect::Done => {}
+                        Effect::Copy(text) => self.set_text_clipboard(text),
+                        Effect::Paste => self.wa_paste(),
+                    }
+                    // "typing…", while the person types, now and then.
+                    let t = &mut self.app;
+                    if t.composer.text().len() > before && t.typing.is_none_or(|at| at.elapsed() > TYPING_EVERY) {
+                        if let Some(chat) = t.open.clone() {
+                            t.typing = Some(Instant::now());
+                            cmds.push(Cmd::Typing(chat));
+                        }
                     }
                 }
             }
@@ -431,11 +518,19 @@ impl Client<Wa> {
         self.wa_damage(s, i);
     }
 
+    /// The editor the keys type into.
+    fn wa_editor(&mut self) -> &mut Editor {
+        match self.app.focus {
+            Focus::Filter => &mut self.app.filter,
+            Focus::Composer => &mut self.app.composer,
+        }
+    }
+
     /// Asks for the clipboard's text; ours is used at once.
     fn wa_paste(&mut self) {
         if let Some((_, t)) = &self.text_clip {
             let t = t.clone();
-            return self.app.composer.insert_text(&t);
+            return self.wa_editor().insert_text(&t);
         }
         let Some(offer) = self.clipboard else { return };
         let mimes = self.offers.get(&offer).cloned().unwrap_or_default();
@@ -450,30 +545,57 @@ impl Client<Wa> {
             return;
         }
         if !pressed {
-            return self.app.composer.release();
+            return self.wa_editor().release();
         }
         let (x, y) = self.mouse.pos;
         let l = self.wa_layout(i);
-        if draw::contains(l.list, x, y) && matches!(self.app.step, Step::Ready | Step::Offline) {
-            let k = self.app.list_top + ((y - l.list.1 as f64) / l.entry_h as f64) as usize;
-            let id = self.app.visible().get(k).map(|c| c.id.clone());
-            if let Some(id) = id {
-                for cmd in self.app.open_chat(&id) {
-                    self.wa_send(cmd);
-                }
-                self.wa_resize_editor(i);
+        let browsing = matches!(self.app.step, Step::Ready | Step::Offline);
+        if browsing {
+            if let Some(k) = l.rail_items.iter().position(|r| crate::chatui::contains(*r, x, y)) {
+                self.app.set_folder(k);
+                return self.wa_damage(s, i);
             }
-            return self.wa_damage(s, i);
+            if crate::chatui::contains(l.list, x, y) {
+                let k = self.app.list_top + ((y - l.list.1 as f64) / l.entry_h as f64) as usize;
+                let id = self.app.visible().get(k).map(|c| c.id.clone());
+                if let Some(id) = id {
+                    for cmd in self.app.open_chat(&id) {
+                        self.wa_send(cmd);
+                    }
+                    self.wa_resize_editor(i);
+                }
+                return self.wa_damage(s, i);
+            }
+            if self.app.open.is_some() && (crate::chatui::contains(l.attach, x, y) || crate::chatui::contains(l.action, x, y)) {
+                let send = !self.app.composer.text().trim().is_empty() && crate::chatui::contains(l.action, x, y);
+                if send {
+                    let text = self.app.composer.text().trim().to_string();
+                    let chat = self.app.open.clone().unwrap_or_default();
+                    self.wa_send(Cmd::Send { chat, text });
+                    self.app.composer = Editor::new();
+                    self.app.scroll = 0;
+                    self.wa_resize_editor(i);
+                } else {
+                    self.app.notice = Some("file e vocali: non ancora".into());
+                }
+                return self.wa_damage(s, i);
+            }
         }
-        if self.app.open.is_some() && draw::contains(l.composer, x, y) {
-            let now = Instant::now();
-            let double = self.mouse.clicks.0 == 1 && self.mouse.clicks.1.is_some_and(|t| now.duration_since(t) < Duration::from_millis(400));
-            self.mouse.clicks = (if double { 2 } else { 1 }, Some(now));
-            let shift = s.mods() & mods::SHIFT != 0;
-            let cell = self.cell();
-            self.app.composer.press(cell, x - l.composer.0 as f64, y - l.composer.1 as f64, shift, double);
-            self.wa_damage(s, i);
+        let target = match self.app.focus {
+            Focus::Filter => l.filter,
+            Focus::Composer => self.app.open.is_some().then_some(l.composer),
+        };
+        let Some((rx, ry, rw, rh)) = target else { return };
+        if !crate::chatui::contains((rx, ry, rw, rh), x, y) {
+            return;
         }
+        let now = Instant::now();
+        let double = self.mouse.clicks.0 == 1 && self.mouse.clicks.1.is_some_and(|t| now.duration_since(t) < Duration::from_millis(400));
+        self.mouse.clicks = (if double { 2 } else { 1 }, Some(now));
+        let shift = s.mods() & mods::SHIFT != 0;
+        let cell = self.cell();
+        self.wa_editor().press(cell, x - rx as f64, y - ry as f64, shift, double);
+        self.wa_damage(s, i);
     }
 
     pub(crate) fn wa_motion(&mut self, s: &mut State, i: usize) {
@@ -481,7 +603,11 @@ impl Client<Wa> {
             let (x, y) = self.mouse.pos;
             let l = self.wa_layout(i);
             let cell = self.cell();
-            if self.app.composer.drag(cell, x - l.composer.0 as f64, y - l.composer.1 as f64) {
+            let (bx, by) = match self.app.focus {
+                Focus::Filter => l.filter.map_or((0, 0), |f| (f.0, f.1)),
+                Focus::Composer => (l.composer.0, l.composer.1),
+            };
+            if self.wa_editor().drag(cell, x - bx as f64, y - by as f64) {
                 self.wa_damage(s, i);
             }
         }
@@ -490,10 +616,10 @@ impl Client<Wa> {
     pub(crate) fn wa_wheel(&mut self, s: &mut State, i: usize, steps: i32) {
         let (x, y) = self.mouse.pos;
         let l = self.wa_layout(i);
-        if draw::contains(l.list, x, y) {
+        if crate::chatui::contains(l.list, x, y) {
             let max = self.app.visible().len().saturating_sub(1);
             self.app.list_top = (self.app.list_top as isize + steps as isize * 3).clamp(0, max as isize) as usize;
-        } else if draw::contains(l.view, x, y) {
+        } else if crate::chatui::contains(l.view, x, y) {
             let t = &mut self.app;
             t.scroll = (t.scroll as isize - steps as isize * 3).max(0) as usize;
         } else {
@@ -562,6 +688,7 @@ mod tests {
             if name == "wa-group" {
                 a.app.open = Some(group.into());
                 a.app.msgs = msgs.clone();
+                a.app.focus = Focus::Composer;
             }
             a.wa_configure(&mut s, 0, 1);
             let mut px = vec![0u32; 1100 * 760];

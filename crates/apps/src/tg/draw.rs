@@ -12,25 +12,11 @@ use crate::glyphs::Glyphs;
 use crate::textedit::{cells, wrap};
 use crate::theme;
 
-pub type Rect = (i32, i32, i32, i32);
+pub use crate::chatui::*;
 
-/// Padding around the panes' content.
-const PAD: i32 = 8;
-/// Widest the chat list gets, in cells.
-const LIST_COLS: i32 = 34;
-/// Rows of the composer.
-const COMPOSER_ROWS: i32 = 3;
 /// Largest a picture is shown, in pixels.
 const PICTURE_W: i32 = 400;
 const PICTURE_H: i32 = 300;
-/// Widest a bubble's content gets, in cells.
-const BUBBLE_COLS: usize = 60;
-/// The corners of the bubbles and of the selected entry.
-const RADIUS: i32 = 10;
-/// Diameter of a sender's picture beside a group's messages.
-const AVATAR_MSG: i32 = 32;
-/// Diameter of the button beside the composer.
-const BUTTON: i32 = 44;
 /// Cells an audio message's player spans.
 const AUDIO_COLS: usize = 30;
 
@@ -38,15 +24,9 @@ const AUDIO_COLS: usize = 30;
 const PLAY: char = '\u{f04b}';
 const PAUSE: char = '\u{f04c}';
 const SPINNER: char = '\u{f110}';
-const MIC: char = '\u{f130}';
-const SEND: char = '\u{f1d8}';
 const CLOSE: char = '\u{f00d}';
-const CLIP: char = '\u{f0c6}';
-const PIN: char = '\u{f08d}';
-const SMILE: char = '\u{f118}';
 const STAR: char = '\u{f005}';
 const LOCK: char = '\u{f023}';
-const MUTED: char = '\u{f1f6}';
 
 pub struct Layout {
     /// The folders' column.
@@ -85,7 +65,7 @@ pub struct Layout {
 /// Width of the folders' column: the longest name, and room for the badge.
 fn rail_width(c: &Chats, cw: i32) -> i32 {
     let longest = c.tabs().iter().map(|t| cells(&t.0) as i32).max().unwrap_or(5);
-    (longest + 5).clamp(11, 20) * cw
+    (longest + 5).clamp(RAIL_COLS, 20) * cw
 }
 
 pub fn layout(c: &Chats, (w, h): (i32, i32), (cw, ch): (i32, i32)) -> Layout {
@@ -167,10 +147,6 @@ fn draw_menu(c: &mut Canvas, g: &mut Glyphs, chats: &Chats, m: &Menu, size: (i32
         let key = a.key();
         g.draw_text(c, (x + w - PAD - cells(key) as i32 * cw, iy + 4), key, usize::MAX, theme::DIM, false);
     }
-}
-
-pub fn contains((x, y, w, h): Rect, px: f64, py: f64) -> bool {
-    px >= x as f64 && py >= y as f64 && px < (x + w) as f64 && py < (y + h) as f64
 }
 
 /// How a piece of a row looks.
@@ -300,13 +276,6 @@ fn shown_size((w, h): (i32, i32), room: i32, limit: (i32, i32)) -> (i32, i32) {
     (((w * scale) as i32).max(1), ((h * scale) as i32).max(1))
 }
 
-/// Local time of a Unix time: (year, month, day, hour, minute).
-pub fn local(t: i64) -> (i32, u32, u32, u32, u32) {
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    let t = t as libc::time_t;
-    unsafe { libc::localtime_r(&t, &mut tm) };
-    (tm.tm_year + 1900, tm.tm_mon as u32 + 1, tm.tm_mday as u32, tm.tm_hour as u32, tm.tm_min as u32)
-}
 
 const SHORT_MONTHS: [&str; 12] = ["gen", "feb", "mar", "apr", "mag", "giu", "lug", "ago", "set", "ott", "nov", "dic"];
 
@@ -341,25 +310,7 @@ fn about(chat: &Chat, now: i64) -> String {
     }
 }
 
-const MONTHS: [&str; 12] = ["gennaio", "febbraio", "marzo", "aprile", "maggio", "giugno", "luglio", "agosto", "settembre", "ottobre", "novembre", "dicembre"];
 
-fn hm(t: i64) -> String {
-    let (_, _, _, h, m) = local(t);
-    format!("{h:02}:{m:02}")
-}
-
-/// The time of the list's last message: the hour today, else the day.
-fn short_date(t: i64, now: i64) -> String {
-    let (y, mo, d, _, _) = local(t);
-    let (ny, nmo, nd, _, _) = local(now);
-    if (y, mo, d) == (ny, nmo, nd) {
-        hm(t)
-    } else if y == ny {
-        format!("{d}/{mo}")
-    } else {
-        format!("{d}/{mo}/{}", y % 100)
-    }
-}
 
 fn look_at(m: &Msg, p: usize) -> Look {
     let link = if m.out { theme::LINK_OUT } else { theme::ACCENT };
@@ -683,12 +634,6 @@ fn clock(secs: f64) -> String {
     format!("{}:{:02}", t / 60, t % 60)
 }
 
-/// A glyph of about `size` pixels centred in the `d`×`d` box at (x, y).
-fn glyph(c: &mut Canvas, g: &mut Glyphs, ch: char, (x, y, d): (i32, i32, i32), size: i32, color: Color) {
-    if let Some(m) = g.icon(ch, size) {
-        c.mask(x + (d - size) / 2, y + (d - size) / 2, &m, color);
-    }
-}
 
 /// An audio message's player: the button, the waveform with what was
 /// played lit, the time.
