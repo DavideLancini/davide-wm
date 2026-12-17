@@ -219,6 +219,7 @@ pub fn draw(c: &mut Canvas, g: &mut Glyphs, wa: &Wa, size: (i32, i32), focused: 
         }
         Step::Starting => return say(c, g, &["WhatsApp", "Connessione…"]),
         Step::Paired => return say(c, g, &["Dispositivo collegato", "Il telefono sta inviando le chat…"]),
+        Step::Stopped => return say(c, g, &["Connessione chiusa", "Il codice QR è scaduto o WhatsApp ha chiuso la connessione", "Premi Invio per un nuovo codice"]),
         Step::LoggedOut => return say(c, g, &["Dispositivo scollegato", "Chiudi la finestra e riaprila per collegarlo di nuovo"]),
         Step::Banned(s) => {
             let t = format!("{} minuti", s.div_ceil(60));

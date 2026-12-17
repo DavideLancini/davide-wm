@@ -43,6 +43,8 @@ pub enum Step {
     Offline,
     LoggedOut,
     Banned(u64),
+    /// The connection ended (the QR codes ran out): Enter starts again.
+    Stopped,
 }
 
 pub struct Window {
@@ -313,6 +315,7 @@ impl Client<Wa> {
                 }
                 Event::Offline => t.step = Step::Offline,
                 Event::LoggedOut => t.step = Step::LoggedOut,
+                Event::Stopped => t.step = Step::Stopped,
                 Event::Banned { seconds } => t.step = Step::Banned(seconds),
                 Event::Notice(n) => t.notice = Some(n),
                 Event::Chats(list) => {
@@ -369,6 +372,15 @@ impl Client<Wa> {
         if ctrl && shift && base == Some(0x6c) {
             self.wa_send(Cmd::LogOut);
             return;
+        }
+        if self.app.step == Step::Stopped && matches!(sym, key::RETURN | key::KP_ENTER) {
+            // Asked for by the person, once: a new connection.
+            self.app.backend = None;
+            self.app.step = Step::Starting;
+            if let Err(e) = self.start_wa() {
+                self.app.notice = Some(format!("non parte: {e}"));
+            }
+            return self.wa_damage(s, i);
         }
         if !matches!(self.app.step, Step::Ready | Step::Offline) {
             return;

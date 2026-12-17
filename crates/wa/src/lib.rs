@@ -71,6 +71,9 @@ pub enum Event {
     Offline,
     /// The phone unlinked this device, or the session ended.
     LoggedOut,
+    /// The connection ended for good (the QR codes ran out, WhatsApp closed
+    /// it): a new start is the person's to ask for.
+    Stopped,
     /// The chat list, as it is now.
     Chats(Vec<Chat>),
     /// A chat's latest messages, oldest first.
@@ -305,7 +308,7 @@ async fn run(dir: PathBuf, mut cmds: UnboundedReceiver<Cmd>, out: Out) {
     tokio::pin!(main);
     loop {
         tokio::select! {
-            _ = &mut main => return,
+            _ = &mut main => return out.send(Event::Stopped),
             cmd = cmds.recv() => {
                 let Some(cmd) = cmd else { let _ = client.shutdown().await; return };
                 match cmd {
