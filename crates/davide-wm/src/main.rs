@@ -270,6 +270,7 @@ struct App {
     /// tg and wa are asked for.
     tg_open: bool,
     wa_open: bool,
+    contacts_open: bool,
     /// When the apps last failed: they start again a little later.
     apps_failed: Option<Instant>,
 }
@@ -1452,6 +1453,7 @@ impl App {
             }
             ipc::Command::Tg => self.tg_open = true,
             ipc::Command::Wa => self.wa_open = true,
+            ipc::Command::Contacts => self.contacts_open = true,
             ipc::Command::Term(cwd) => self.term_open.push(terminal::Open { cwd, ..Default::default() }),
             ipc::Command::TermRun(cmd) => self.term_open.push(terminal::Open { cwd: None, cmd: Some(cmd), hold: false }),
             ipc::Command::ClipboardImport(path) => {
@@ -2072,6 +2074,7 @@ fn new_app(backend: Backend, state: State, socket: Socket, ipc: ipc::Ipc, main_m
         apps_touched: false,
         tg_open: false,
         wa_open: false,
+        contacts_open: false,
         apps_failed: None,
     }
 }
@@ -2296,7 +2299,7 @@ impl App {
             log!("an app panicked while drawing: dropped, to start again");
             self.drop_apps();
         }
-        self.apps_touched |= !self.files_open.is_empty() || self.tg_open || self.wa_open;
+        self.apps_touched |= !self.files_open.is_empty() || self.tg_open || self.wa_open || self.contacts_open;
         let paths = std::mem::take(&mut self.files_open);
         if self.state.apps.is_none() && !paths.is_empty() {
             // Not running (it failed): the old way.
@@ -2318,6 +2321,13 @@ impl App {
                 log!("wa: the apps are not running");
             } else if let Some(Err(e)) = self.with_apps(|a, s| Some(a.open_wa(s))) {
                 log!("wa: {e}");
+            }
+        }
+        if std::mem::take(&mut self.contacts_open) {
+            if self.state.apps.is_none() {
+                log!("contacts: the apps are not running");
+            } else if let Some(Err(e)) = self.with_apps(|a, s| Some(a.open_contacts(s))) {
+                log!("contacts: {e}");
             }
         }
         self.with_apps(|a, s| a.pump(s));

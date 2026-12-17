@@ -179,7 +179,7 @@ impl Book {
         let mut parent: Vec<usize> = (0..n).collect();
         let mut seen: HashMap<&str, usize> = HashMap::new();
         let mut by_value: HashMap<String, usize> = HashMap::new();
-        let mut union = |parent: &mut Vec<usize>, a: usize, b: usize| {
+        let union = |parent: &mut Vec<usize>, a: usize, b: usize| {
             let (a, b) = (find(parent, a), find(parent, b));
             if a != b {
                 parent[a.max(b)] = a.min(b);

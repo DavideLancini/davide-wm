@@ -54,6 +54,9 @@ pub const TELEGRAM: Skin = Skin { accent: theme::ACCENT, selected: theme::SELECT
 /// WhatsApp's green, on the same dark ground.
 pub const WHATSAPP: Skin = Skin { accent: rgb(0x25d366), selected: rgb(0x1f4a3c), bubble_out: rgb(0x005c4b), bubble_selected: rgb(0x0a7a63), dim_out: rgb(0x9fd3c3) };
 
+/// The address book's violet, on the same dark ground.
+pub const CONTACTS: Skin = Skin { accent: rgb(0xb388ff), selected: rgb(0x3a2f5c), bubble_out: rgb(0x4a3a7a), bubble_selected: rgb(0x5b49a0), dim_out: rgb(0xcbb8f5) };
+
 pub fn contains((x, y, w, h): Rect, px: f64, py: f64) -> bool {
     px >= x as f64 && py >= y as f64 && px < (x + w) as f64 && py < (y + h) as f64
 }

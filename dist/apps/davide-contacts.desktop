@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Contatti
+GenericName=Address book
+Comment=contacts, the address book of the davide-wm session
+Exec=davide-contacts
+Terminal=false
+Categories=Office;ContactManagement;
+StartupWMClass=davide-contacts

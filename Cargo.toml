@@ -16,6 +16,7 @@ fontdue = "0.9"
 # library is needed.
 ureq = { version = "2", default-features = false, features = ["tls", "json"] }
 config = { path = "crates/config" }
+contacts = { path = "crates/contacts" }
 dbus = { path = "crates/dbus" }
 jpeg = { path = "crates/jpeg" }
 launcher = { path = "crates/launcher" }

@@ -1,0 +1,3 @@
+#!/bin/sh
+# Opens contacts, the address book, in davide-wm (or its window if it is open).
+exec davide-wm msg contacts

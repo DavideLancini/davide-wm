@@ -13,6 +13,7 @@ ui.workspace = true
 render.workspace = true
 tg.workspace = true
 wa.workspace = true
+contacts.workspace = true
 qrcode = { version = "0.14", default-features = false }
 libc.workspace = true
 unicode-width.workspace = true

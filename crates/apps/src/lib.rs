@@ -23,6 +23,7 @@ pub mod canvas;
 pub mod chatui;
 pub mod emoji;
 pub mod client;
+pub mod contacts;
 pub mod files;
 pub mod glyphs;
 pub mod keyboard;

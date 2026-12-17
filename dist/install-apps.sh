@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installs the entries of the apps that run inside davide-wm (the file
-# manager, the file chooser behind its portal, tg, wa): the commands
-# davide-files, davide-tg and davide-wa (copies in ~/7Scripts that ask davide-wm over its socket),
+# manager, the file chooser behind its portal, tg, wa, contacts): the commands
+# davide-files, davide-tg, davide-wa and davide-contacts (copies in ~/7Scripts that ask davide-wm over its socket),
 # the desktop entries (the file manager's as the folder handler). Their D-Bus
 # names (FileManager1, the portal's chooser, tg's) are davide-wm's own now:
 # the activation files of the days they were programs of their own go.
@@ -9,7 +9,7 @@ set -eu
 cd "$(dirname "$0")/.."
 bin="$HOME/7Scripts"
 mkdir -p "$bin" "$HOME/.local/share/applications"
-for b in davide-files davide-tg davide-wa; do
+for b in davide-files davide-tg davide-wa davide-contacts; do
     install -m755 "dist/apps/$b" "$bin/$b.new"
     mv -f "$bin/$b.new" "$bin/$b"
 done

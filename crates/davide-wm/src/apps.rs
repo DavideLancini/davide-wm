@@ -19,6 +19,7 @@ use apps::files::service::{show, Chooser, Manager};
 use apps::files::Files;
 use apps::tg::service::TgBus;
 use apps::tg::{Open, Tg};
+use apps::contacts::{Contacts, Open as OpenContacts};
 use apps::wa::{Open as OpenWa, Wa};
 use render::Renderer;
 
@@ -65,6 +66,7 @@ pub struct Apps {
     files: Slot<Files>,
     tg: Option<Slot<Tg>>,
     wa: Option<Slot<Wa>>,
+    contacts: Option<Slot<Contacts>>,
     /// tg and wa after they ended, kept open until the event loop stopped watching it
     /// (its descriptors' numbers must not be reused before).
     buried: Vec<Box<dyn std::any::Any>>,
@@ -103,7 +105,7 @@ impl Apps {
             }
         }
         let host = Host::new(Client::with_stream(ours, Files::default())?, services, true)?;
-        Ok(Apps { files: Slot { host, client }, tg: None, wa: None, buried: Vec::new(), poisoned: Cell::new(false) })
+        Ok(Apps { files: Slot { host, client }, tg: None, wa: None, contacts: None, buried: Vec::new(), poisoned: Cell::new(false) })
     }
 
     /// Starts tg if it is not running, and asks it for its window.
@@ -138,6 +140,19 @@ impl Apps {
         Ok(())
     }
 
+    /// Starts contacts if it is not running, and asks it for its window.
+    pub fn open_contacts(&mut self, s: &mut State) -> io::Result<()> {
+        if self.contacts.is_none() {
+            let (ours, client) = connect(s)?;
+            let host = Host::new(Client::with_stream(ours, Contacts::default())?, Vec::new(), true)?;
+            self.contacts = Some(Slot { host, client });
+        }
+        if let Some(c) = &mut self.contacts {
+            c.host.client.request(OpenContacts);
+        }
+        Ok(())
+    }
+
     /// Windows on these folders (a file shows in its folder, selected).
     pub fn show(&mut self, paths: Vec<PathBuf>) {
         for r in show(paths, false) {
@@ -147,7 +162,7 @@ impl Apps {
 
     /// Their ids as clients of the server.
     pub fn clients(&self) -> Vec<ClientId> {
-        std::iter::once(self.files.client).chain(self.tg.as_ref().map(|t| t.client)).chain(self.wa.as_ref().map(|w| w.client)).collect()
+        std::iter::once(self.files.client).chain(self.tg.as_ref().map(|t| t.client)).chain(self.wa.as_ref().map(|w| w.client)).chain(self.contacts.as_ref().map(|c| c.client)).collect()
     }
 
     fn hosts(&mut self) -> Vec<(ClientId, &mut dyn Embedded)> {
@@ -157,6 +172,9 @@ impl Apps {
         }
         if let Some(w) = &mut self.wa {
             v.push((w.client, &mut w.host));
+        }
+        if let Some(c) = &mut self.contacts {
+            v.push((c.client, &mut c.host));
         }
         v
     }
@@ -170,6 +188,9 @@ impl Apps {
         }
         if let Some(w) = &self.wa {
             fds.extend(w.host.fds());
+        }
+        if let Some(c) = &self.contacts {
+            fds.extend(c.host.fds());
         }
         fds
     }
@@ -216,6 +237,15 @@ impl Apps {
                 redraw = true;
             }
         }
+        if self.contacts.as_mut().is_some_and(|c| c.host.expired()) {
+            if let Some(c) = self.contacts.take() {
+                if let Some(cl) = s.clients.get_mut(&c.client) {
+                    cl.dead = true;
+                }
+                self.buried.push(Box::new(c));
+                redraw = true;
+            }
+        }
         if redraw {
             s.needs_redraw = true;
         }
@@ -230,6 +260,7 @@ impl Apps {
         let host: &dyn Embedded = match (&self.tg, key.client) {
             (Some(t), c) if c == t.client => &t.host,
             _ if self.wa.as_ref().is_some_and(|w| w.client == key.client) => &self.wa.as_ref().unwrap().host,
+            _ if self.contacts.as_ref().is_some_and(|c| c.client == key.client) => &self.contacts.as_ref().unwrap().host,
             (_, c) if c == self.files.client => &self.files.host,
             _ => return,
         };
