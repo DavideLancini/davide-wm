@@ -552,7 +552,7 @@ impl Store {
     /// One message of a chat by its id.
     pub fn find(&self, chat: &str, id: &str) -> Option<Msg> {
         let text = std::fs::read_to_string(self.file(chat)).ok()?;
-        text.lines().filter_map(|l| Msg::parse(chat, l)).filter(|m| m.id == id).last()
+        text.lines().filter_map(|l| Msg::parse(chat, l)).filter(|m| m.id == id).next_back()
     }
 
     /// The last `n` messages of a chat, oldest first.
