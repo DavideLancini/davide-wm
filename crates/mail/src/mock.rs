@@ -2,6 +2,7 @@
 //! the protocols the client uses, kept in memory.
 
 use std::io::{BufRead, BufReader, Read, Write};
+
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -465,7 +466,7 @@ fn smtp_session(stream: TcpStream, sent: Arc<Mutex<Vec<Sent>>>, token: Arc<Mutex
         } else if upper.starts_with("AUTH XOAUTH2") || upper.starts_with("AUTH PLAIN") {
             let ir = line.split_whitespace().nth(2).unwrap_or("").to_string();
             let data = String::from_utf8_lossy(&b64_decode(ir.as_bytes())).into_owned();
-            let good = if upper.starts_with("AUTH XOAUTH2") { data == format!("user=me@example.org\u{1}auth=Bearer {}\u{1}\u{1}", token.lock().unwrap()) } else { data == "\0me@example.org\0secret" };
+            let good = if upper.starts_with("AUTH XOAUTH2") { data == format!("user=me@example.org\u{1}auth=Bearer {}\u{1}\u{1}", token.lock().unwrap()) } else { data == "\0me\0secret" };
             if good {
                 authed = true;
                 say(&mut w, "235 2.7.0 Authentication successful");
@@ -508,3 +509,36 @@ fn smtp_session(stream: TcpStream, sent: Arc<Mutex<Vec<Sent>>>, token: Arc<Mutex
         }
     }
 }
+
+/// A token endpoint on a local port; the form bodies it got.
+pub fn token_server() -> (String, Arc<Mutex<Vec<String>>>) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://127.0.0.1:{}/token", l.local_addr().unwrap().port());
+    let log: Arc<Mutex<Vec<String>>> = Arc::default();
+    let lg = log.clone();
+    std::thread::spawn(move || {
+        for mut s in l.incoming().flatten() {
+            let mut req = Vec::new();
+            let mut buf = [0u8; 2048];
+            let body = loop {
+                let n = s.read(&mut buf).unwrap_or(0);
+                req.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&req).into_owned();
+                if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                    let len: usize = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap_or(0))).unwrap_or(0);
+                    if body.len() >= len || n == 0 {
+                        break body.to_string();
+                    }
+                } else if n == 0 {
+                    break String::new();
+                }
+            };
+            let reply = if body.contains("grant_type=authorization_code") { r#"{"access_token":"at1","refresh_token":"rt1","expires_in":3600}"# } else if body.contains("refresh_token=bad") { "" } else { r#"{"access_token":"at2","expires_in":3599}"# };
+            lg.lock().unwrap().push(body);
+            let (status, reply) = if reply.is_empty() { ("400 Bad Request", r#"{"error":"invalid_grant","error_description":"Token has been expired or revoked."}"#) } else { ("200 OK", reply) };
+            let _ = write!(s, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{reply}", reply.len());
+        }
+    });
+    (url, log)
+}
+

@@ -207,39 +207,8 @@ mod tests {
     use super::*;
     use crate::config::{Auth, Security, Server};
     use std::net::TcpStream;
-    use std::sync::{Arc, Mutex};
 
-    /// A token endpoint on a local port; the form bodies it got.
-    pub fn token_server() -> (String, Arc<Mutex<Vec<String>>>) {
-        let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://127.0.0.1:{}/token", l.local_addr().unwrap().port());
-        let log: Arc<Mutex<Vec<String>>> = Arc::default();
-        let lg = log.clone();
-        std::thread::spawn(move || {
-            for mut s in l.incoming().flatten() {
-                let mut req = Vec::new();
-                let mut buf = [0u8; 2048];
-                let body = loop {
-                    let n = s.read(&mut buf).unwrap_or(0);
-                    req.extend_from_slice(&buf[..n]);
-                    let text = String::from_utf8_lossy(&req).into_owned();
-                    if let Some((head, body)) = text.split_once("\r\n\r\n") {
-                        let len: usize = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap_or(0))).unwrap_or(0);
-                        if body.len() >= len || n == 0 {
-                            break body.to_string();
-                        }
-                    } else if n == 0 {
-                        break String::new();
-                    }
-                };
-                let reply = if body.contains("grant_type=authorization_code") { r#"{"access_token":"at1","refresh_token":"rt1","expires_in":3600}"# } else if body.contains("refresh_token=bad") { "" } else { r#"{"access_token":"at2","expires_in":3599}"# };
-                lg.lock().unwrap().push(body);
-                let (status, reply) = if reply.is_empty() { ("400 Bad Request", r#"{"error":"invalid_grant","error_description":"Token has been expired or revoked."}"#) } else { ("200 OK", reply) };
-                let _ = write!(s, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{reply}", reply.len());
-            }
-        });
-        (url, log)
-    }
+    use crate::mock::token_server;
 
     fn account(provider: Provider) -> Account {
         let s = Server { host: "h".into(), port: 1, security: Security::Tls };

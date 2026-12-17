@@ -323,7 +323,7 @@ fn walk(raw: &[u8], depth: u32) -> Walk {
     let data = decode_body(body, h.get("content-transfer-encoding").unwrap_or(""));
     if kind == "message/rfc822" && !attached {
         let inner = walk(&data, depth + 1);
-        let mut text = format!("--- messaggio inoltrato ---\n");
+        let mut text = String::from("--- messaggio inoltrato ---\n");
         let (ih, _) = parse_headers(&data);
         for k in ["From", "Date", "Subject"] {
             let v = ih.text(k);

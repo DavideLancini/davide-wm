@@ -188,7 +188,7 @@ mod tests {
         let m = SmtpMock::start();
         let tok = Cred::Token { user: "me@example.org".into(), token: "tok".into() };
         send(&m.server, "host", &tok, "me@example.org", &["a@x.it".into(), "b@x.it".into()], b"Subject: hi\n\n.dot\nend\n").unwrap();
-        let pw = Cred::Password { user: "me@example.org".into(), password: "secret".into() };
+        let pw = Cred::Password { user: "me".into(), password: "secret".into() };
         send(&m.server, "host", &pw, "me@example.org", &["c@x.it".into()], b"Subject: again\r\n\r\nx\r\n").unwrap();
         let sent = m.sent.lock().unwrap();
         assert_eq!(sent.len(), 2);
@@ -201,7 +201,7 @@ mod tests {
         let m = SmtpMock::start();
         let e = send(&m.server, "h", &Cred::Token { user: "me@example.org".into(), token: "old".into() }, "me@example.org", &["a@x.it".into()], b"x").unwrap_err();
         assert!(e.contains("sign-in refused"), "{e}");
-        let e = send(&m.server, "h", &Cred::Password { user: "me@example.org".into(), password: "nope".into() }, "me@example.org", &["a@x.it".into()], b"x").unwrap_err();
+        let e = send(&m.server, "h", &Cred::Password { user: "me".into(), password: "nope".into() }, "me@example.org", &["a@x.it".into()], b"x").unwrap_err();
         assert!(e.contains("wrong user or password"), "{e}");
         assert!(m.sent.lock().unwrap().is_empty());
         assert!(m.log.lock().unwrap().iter().all(|l| !l.contains("secret") && !l.contains("old")));
