@@ -36,6 +36,18 @@ pub struct Budget {
 }
 
 impl Kind {
+    /// What the window calls it.
+    pub fn label(self) -> &'static str {
+        match self {
+            Kind::Message => "messaggi",
+            Kind::Typing => "scrittura",
+            Kind::Receipt => "conferme di lettura",
+            Kind::Presence => "presenza",
+            Kind::Lookup => "ricerche",
+            Kind::Media => "file",
+        }
+    }
+
     pub fn budget(self) -> Budget {
         let (max, per, gap) = match self {
             // A fast typist sends a message every few seconds; a burst of
@@ -58,13 +70,16 @@ pub enum Verdict {
     Now,
     /// Not before this long: try again then, or give up.
     After(Duration),
-    /// The budget for the minute is spent: refused.
-    Refused,
+    /// The budget for the minute is spent: refused, until this long.
+    Refused(Duration),
+    /// WhatsApp banned the number: nothing goes out for this long.
+    Banned(Duration),
 }
 
 #[derive(Default)]
 pub struct Governor {
     kinds: Vec<(Kind, VecDeque<Instant>)>,
+    banned: Option<Instant>,
 }
 
 impl Governor {
@@ -72,8 +87,23 @@ impl Governor {
         Governor::default()
     }
 
+    /// WhatsApp banned the number until `until`: every call is refused.
+    pub fn ban(&mut self, until: Instant) {
+        self.banned = Some(until);
+    }
+
+    /// The connection is back without a ban.
+    pub fn unban(&mut self) {
+        self.banned = None;
+    }
+
     /// May a call of `kind` happen at `now`? `Now` counts it.
     pub fn ask(&mut self, kind: Kind, now: Instant) -> Verdict {
+        match self.banned {
+            Some(until) if until > now => return Verdict::Banned(until - now),
+            Some(_) => self.banned = None,
+            None => {}
+        }
         let b = kind.budget();
         let i = match self.kinds.iter().position(|(k, _)| *k == kind) {
             Some(i) => i,
@@ -87,7 +117,8 @@ impl Governor {
             log.pop_front();
         }
         if log.len() >= b.max {
-            return Verdict::Refused;
+            let until = log.front().map_or(b.per, |t| b.per.saturating_sub(now.duration_since(*t)));
+            return Verdict::Refused(until);
         }
         if let Some(last) = log.back() {
             let since = now.duration_since(*last);
@@ -154,5 +185,29 @@ mod tests {
         assert_eq!(g.ask(Kind::Message, t), Verdict::Now);
         assert_eq!(g.ask(Kind::Typing, t), Verdict::Now);
         assert_eq!(g.ask(Kind::Presence, t), Verdict::Now);
+    }
+
+    #[test]
+    fn a_refusal_says_how_long() {
+        let mut g = Governor::new();
+        let t = Instant::now();
+        let b = Kind::Message.budget();
+        for i in 0..b.max {
+            assert_eq!(g.ask(Kind::Message, t + b.gap * i as u32), Verdict::Now);
+        }
+        let at = t + b.gap * b.max as u32;
+        let Verdict::Refused(wait) = g.ask(Kind::Message, at) else { panic!("not refused") };
+        assert_eq!(wait, b.per - (at - t));
+        assert_eq!(g.ask(Kind::Message, t + b.per), Verdict::Now);
+    }
+
+    #[test]
+    fn a_ban_stops_everything_until_it_ends() {
+        let mut g = Governor::new();
+        let t = Instant::now();
+        g.ban(t + Duration::from_secs(600));
+        assert_eq!(g.ask(Kind::Message, t + Duration::from_secs(100)), Verdict::Banned(Duration::from_secs(500)));
+        assert!(matches!(g.ask(Kind::Typing, t), Verdict::Banned(_)));
+        assert_eq!(g.ask(Kind::Message, t + Duration::from_secs(601)), Verdict::Now);
     }
 }

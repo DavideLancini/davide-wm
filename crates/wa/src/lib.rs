@@ -5,17 +5,19 @@
 //! `store`, since the servers keep nothing for a linked device.
 //!
 //! Files, in the directory given to `start` (readable by the owner only):
-//! `whatsapp.db` (the library's: the account's keys, the session), and the
-//! store's (`chats`, `names`, `messages/`).
+//! `whatsapp.db` (the library's: the account's keys, the session), the
+//! store's (`chats`, `names`, `messages/`) and `wa.log` (what was done, never
+//! a message's text).
 
 pub mod governor;
+pub mod log;
 pub mod store;
 
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use whatsapp_rust::prelude::*;
@@ -25,6 +27,10 @@ use whatsapp_rust::waproto::whatsapp as proto;
 use governor::{Governor, Kind, Verdict};
 pub use store::{Chat, Msg};
 use store::Store;
+
+/// A call to the library never waits longer than this: a send that hangs is
+/// a failure to show, not a silence.
+const CALL_LIMIT: Duration = Duration::from_secs(45);
 
 /// The data directory, `$XDG_DATA_HOME/davide-apps/wa`.
 pub fn dir() -> PathBuf {
@@ -52,6 +58,19 @@ pub enum Cmd {
     Typing(String),
     /// Disconnect and forget the pairing.
     LogOut,
+}
+
+impl Cmd {
+    /// For the log: the kind and the chat, the text's length only.
+    fn describe(&self) -> String {
+        match self {
+            Cmd::Send { chat, text } => format!("Send {chat} ({} chars)", text.chars().count()),
+            Cmd::Open(c) => format!("Open {c}"),
+            Cmd::Read(c) => format!("Read {c}"),
+            Cmd::Typing(c) => format!("Typing {c}"),
+            Cmd::LogOut => "LogOut".into(),
+        }
+    }
 }
 
 /// What the window is told.
@@ -82,6 +101,14 @@ pub enum Event {
     Message(Msg),
     /// WhatsApp banned the number for a while: nothing is sent until it ends.
     Banned { seconds: u64 },
+    /// The governor refused (`refused`) or slowed down a call: `what` is
+    /// held back for `wait_ms`.
+    Limit { what: String, wait_ms: u64, refused: bool },
+    /// The message was not sent (the reason says why): its text goes back to
+    /// the composer.
+    SendFailed { chat: String, text: String, reason: String },
+    /// A message left (it shows in the chat as a message of ours).
+    Sent,
     /// Something the person should know: a call refused by the governor, a
     /// failure.
     Notice(String),
@@ -94,6 +121,14 @@ struct Out {
 
 impl Out {
     fn send(&self, e: Event) {
+        match &e {
+            Event::Chats(c) => note!("to window: Chats ({})", c.len()),
+            Event::History { chat, msgs } => note!("to window: History {chat} ({} messages)", msgs.len()),
+            Event::Message(m) => note!("to window: Message {} in {} (mine {}, {} chars)", m.id, m.chat, m.mine, m.text.chars().count()),
+            Event::SendFailed { chat, text, reason } => note!("to window: SendFailed {chat} ({} chars): {reason}", text.chars().count()),
+            Event::Qr(_) => note!("to window: Qr"),
+            e => note!("to window: {e:?}"),
+        }
         let _ = self.tx.send(e);
         unsafe { libc::write(self.wake.as_raw_fd(), b"x".as_ptr().cast(), 1) };
     }
@@ -108,6 +143,10 @@ pub struct WhatsApp {
 impl WhatsApp {
     /// Starts the back end; `dir` keeps the session and the store.
     pub fn start(dir: PathBuf) -> std::io::Result<WhatsApp> {
+        use std::os::unix::fs::DirBuilderExt;
+        let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir);
+        log::init(&dir);
+        note!("start in {}", dir.display());
         let mut fds = [0; 2];
         if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
             return Err(std::io::Error::last_os_error());
@@ -126,6 +165,7 @@ impl WhatsApp {
     }
 
     pub fn send(&self, cmd: Cmd) {
+        note!("from window: {}", cmd.describe());
         let _ = self.tx.send(cmd);
     }
 
@@ -184,7 +224,9 @@ fn jid_str(j: &Jid) -> String {
 }
 
 /// A history sync, kept: the chats with their names and flags, the messages.
-fn keep_history(store: &mut Store, h: &proto::HistorySync) {
+/// Returns how many messages were new.
+fn keep_history(store: &mut Store, h: &proto::HistorySync) -> usize {
+    let mut kept = 0;
     for p in &h.pushnames {
         if let (Some(id), Some(name)) = (&p.id, &p.pushname) {
             store.set_name(id, name);
@@ -219,53 +261,103 @@ fn keep_history(store: &mut Store, h: &proto::HistorySync) {
                 mine: from_me,
             };
             if !m.id.is_empty() {
-                let _ = store.add(&m, false);
+                match store.add(&m, false) {
+                    Ok(new) => kept += new as usize,
+                    Err(e) => note!("store: add failed for {}: {e}", m.chat),
+                }
             }
         }
+    }
+    kept
+}
+
+/// Writes the store out, saying so in the log when it cannot.
+fn flush(s: &mut Store) {
+    if let Err(e) = s.flush() {
+        note!("store: flush failed: {e}");
     }
 }
 
 async fn run(dir: PathBuf, mut cmds: UnboundedReceiver<Cmd>, out: Out) {
-    use std::os::unix::fs::DirBuilderExt;
-    let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir);
     out.send(Event::Connecting);
     let out = Arc::new(out);
     let store = match Store::open(&dir) {
         Ok(s) => Arc::new(Mutex::new(s)),
-        Err(e) => return out.send(Event::Notice(format!("archivio: {e}"))),
+        Err(e) => {
+            note!("store: open failed: {e}");
+            return out.send(Event::Notice(format!("archivio: {e}")));
+        }
     };
     let db = match SqliteStore::open(dir.join("whatsapp.db").to_string_lossy().as_ref()).await {
         Ok(s) => s,
-        Err(e) => return out.send(Event::Notice(format!("sessione: {e}"))),
+        Err(e) => {
+            note!("session: open failed: {e}");
+            return out.send(Event::Notice(format!("sessione: {e}")));
+        }
     };
     out.send(Event::Chats(store.lock().unwrap().chats()));
-    let (sink, kept) = (out.clone(), store.clone());
+    let gov = Arc::new(Mutex::new(Governor::new()));
+    let (sink, kept, limits) = (out.clone(), store.clone(), gov.clone());
     let built = Bot::builder()
         .with_backend(db)
         .on_event(move |ev, _client| {
-            let (sink, store) = (sink.clone(), kept.clone());
+            let (sink, store, gov) = (sink.clone(), kept.clone(), limits.clone());
             async move {
+                note!("library event: {:?}", ev.kind());
                 match &*ev {
                     Wa::PairingQrCode(qr) => sink.send(Event::Qr(qr.code.clone())),
                     Wa::PairSuccess(_) => sink.send(Event::Paired),
-                    Wa::Connected(_) => sink.send(Event::Ready),
-                    Wa::Disconnected(_) => sink.send(Event::Offline),
-                    Wa::LoggedOut(_) => sink.send(Event::LoggedOut),
-                    Wa::TemporaryBan(b) => sink.send(Event::Banned { seconds: b.expire.as_secs() }),
+                    Wa::Connected(_) => {
+                        gov.lock().unwrap().unban();
+                        sink.send(Event::Ready)
+                    }
+                    Wa::Disconnected(d) => {
+                        note!("disconnected: {:?}", d.reason);
+                        sink.send(Event::Offline)
+                    }
+                    Wa::LoggedOut(l) => {
+                        note!("logged out: {l:?}");
+                        sink.send(Event::LoggedOut)
+                    }
+                    Wa::TemporaryBan(b) => {
+                        note!("temporary ban: {:?} for {} s ({:?})", b.code, b.expire.as_secs(), b.message);
+                        gov.lock().unwrap().ban(Instant::now() + b.expire);
+                        sink.send(Event::Banned { seconds: b.expire.as_secs() })
+                    }
+                    Wa::ConnectFailure(f) => {
+                        note!("connect failure: {:?} ({:?})", f.reason, f.message);
+                        sink.send(Event::Notice(format!("connessione rifiutata: {:?}", f.reason)))
+                    }
+                    Wa::StreamError(e) => {
+                        note!("stream error: {}", e.code);
+                        sink.send(Event::Notice(format!("errore di flusso: {}", e.code)))
+                    }
+                    Wa::StreamReplaced(_) => sink.send(Event::Notice("sessione aperta altrove: questa è stata chiusa".into())),
+                    Wa::ClientOutdated(_) => sink.send(Event::Notice("WhatsApp rifiuta questa versione del client".into())),
+                    Wa::ServerAck(a) => {
+                        note!("server ack: {} {:?} from {:?} error {:?}", a.id, a.class, a.from, a.error);
+                        if let Some(code) = &a.error {
+                            sink.send(Event::Notice(format!("il server ha rifiutato un invio (codice {code})")));
+                        }
+                    }
                     Wa::HistorySync(h) => {
                         let Some(h) = h.get() else { return };
                         let mut s = store.lock().unwrap();
-                        keep_history(&mut s, h);
+                        let kept = keep_history(&mut s, h);
+                        note!("history sync: type {:?}, {} conversations, {} messages kept", h.sync_type, h.conversations.len(), kept);
                         s.trim();
-                        let _ = s.flush();
+                        flush(&mut s);
                         sink.send(Event::Chats(s.chats()));
                     }
                     Wa::Messages(batch) => {
                         let mut s = store.lock().unwrap();
                         let mut news = Vec::new();
                         for m in batch.iter() {
-                            let Some(text) = describe(&m.message) else { continue };
                             let info = &m.info;
+                            let Some(text) = describe(&m.message) else {
+                                note!("message {} in {}: nothing to show (from me {})", info.id, info.source.chat, info.source.is_from_me);
+                                continue;
+                            };
                             let sender = jid_str(&info.source.sender);
                             let name = info.push_name.to_string();
                             if !info.source.is_from_me {
@@ -280,11 +372,20 @@ async fn run(dir: PathBuf, mut cmds: UnboundedReceiver<Cmd>, out: Out) {
                                 time: info.timestamp.as_secs(),
                                 mine: info.source.is_from_me,
                             };
-                            if s.add(&msg, true).unwrap_or(false) {
+                            let new = match s.add(&msg, true) {
+                                Ok(n) => n,
+                                Err(e) => {
+                                    note!("store: add failed for {}: {e}", msg.chat);
+                                    false
+                                }
+                            };
+                            note!("message {} in {}: from me {}, {} chars, {}", msg.id, msg.chat, msg.mine, msg.text.chars().count(), if new { "kept" } else { "already known" });
+                            if new {
                                 news.push(msg);
                             }
                         }
-                        let _ = s.flush();
+                        note!("message batch: {} in the batch, {} new", batch.len(), news.len());
+                        flush(&mut s);
                         let chats = s.chats();
                         drop(s);
                         for m in news {
@@ -300,22 +401,55 @@ async fn run(dir: PathBuf, mut cmds: UnboundedReceiver<Cmd>, out: Out) {
         .await;
     let bot = match built {
         Ok(b) => b,
-        Err(e) => return out.send(Event::Notice(format!("avvio: {e}"))),
+        Err(e) => {
+            note!("bot: build failed: {e}");
+            return out.send(Event::Notice(format!("avvio: {e}")));
+        }
     };
     let client = bot.client();
-    let gov = Arc::new(Mutex::new(Governor::new()));
     let main = bot.run();
     tokio::pin!(main);
+    note!("running");
     // The library's own loop runs on this task, polled by `main`: a command
     // waiting for the server inside this loop would stop it from ever
     // answering. Each command is a task of its own.
     loop {
         tokio::select! {
-            _ = &mut main => return out.send(Event::Stopped),
+            _ = &mut main => {
+                note!("the library's loop ended");
+                return out.send(Event::Stopped);
+            }
             cmd = cmds.recv() => {
-                let Some(cmd) = cmd else { let _ = client.shutdown().await; return };
+                let Some(cmd) = cmd else {
+                    note!("window gone: shutting down");
+                    let _ = client.shutdown().await;
+                    return;
+                };
                 tokio::spawn(handle(cmd, client.clone(), store.clone(), gov.clone(), out.clone()));
             }
+        }
+    }
+}
+
+/// A call to the library, in the log: its start, how it ended and how long
+/// it took; ended with an error if it took longer than `CALL_LIMIT`.
+async fn call<T, E: std::fmt::Display + std::fmt::Debug>(what: &str, chat: &str, f: impl std::future::Future<Output = Result<T, E>>) -> Result<T, String> {
+    let t = Instant::now();
+    note!("call {what} {chat}: start");
+    let r = tokio::time::timeout(CALL_LIMIT, f).await;
+    let ms = t.elapsed().as_millis();
+    match r {
+        Ok(Ok(v)) => {
+            note!("call {what} {chat}: ok in {ms} ms");
+            Ok(v)
+        }
+        Ok(Err(e)) => {
+            note!("call {what} {chat}: failed in {ms} ms: {e} ({e:?})");
+            Err(e.to_string())
+        }
+        Err(_) => {
+            note!("call {what} {chat}: no answer after {ms} ms");
+            Err(format!("nessuna risposta dopo {} s", CALL_LIMIT.as_secs()))
         }
     }
 }
@@ -324,24 +458,47 @@ async fn run(dir: PathBuf, mut cmds: UnboundedReceiver<Cmd>, out: Out) {
 async fn handle(cmd: Cmd, client: Arc<Client>, store: Arc<Mutex<Store>>, gov: Arc<Mutex<Governor>>, out: Arc<Out>) {
     match cmd {
         Cmd::Send { chat, text } => {
-            if !allow(&gov, Kind::Message, true, &out).await {
-                return;
+            let fail = |reason: String| {
+                note!("send to {chat} ({} chars) not sent: {reason}", text.chars().count());
+                out.send(Event::SendFailed { chat: chat.clone(), text: text.clone(), reason });
+            };
+            if let Err(reason) = allow(&gov, Kind::Message, true, &out).await {
+                return fail(reason);
             }
-            match chat.parse::<Jid>() {
-                Ok(jid) => {
-                    if let Err(e) = client.send_text(jid, text).await {
-                        out.send(Event::Notice(format!("invio: {e}")));
+            let jid = match chat.parse::<Jid>() {
+                Ok(j) => j,
+                Err(e) => return fail(format!("indirizzo della chat non valido: {e}")),
+            };
+            match call("send_text", &chat, client.send_text(jid, text.clone())).await {
+                Ok(sent) => {
+                    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+                    let m = Msg { id: sent.message_id.to_string(), chat: chat.clone(), from: String::new(), name: String::new(), text: text.clone(), time: now, mine: true };
+                    let mut s = store.lock().unwrap();
+                    let new = s.add(&m, false).unwrap_or_else(|e| {
+                        note!("store: add failed for {chat}: {e}");
+                        false
+                    });
+                    flush(&mut s);
+                    let chats = s.chats();
+                    drop(s);
+                    if new {
+                        out.send(Event::Message(m));
+                        out.send(Event::Chats(chats));
                     }
+                    out.send(Event::Sent);
                 }
-                Err(e) => out.send(Event::Notice(format!("chat {chat}: {e}"))),
+                Err(e) => fail(e),
             }
         }
         Cmd::Open(chat) => {
             let mut s = store.lock().unwrap();
             let msgs = s.messages(&chat, PAGE);
+            if s.chat(&chat).is_none() {
+                note!("open {chat}: not in the store");
+            }
             if s.chat(&chat).is_some_and(|c| c.unread > 0) {
                 s.chat_mut(&chat).unread = 0;
-                let _ = s.flush();
+                flush(&mut s);
                 out.send(Event::Chats(s.chats()));
             }
             out.send(Event::History { chat, msgs });
@@ -354,45 +511,59 @@ async fn handle(cmd: Cmd, client: Arc<Client>, store: Arc<Mutex<Store>>, gov: Ar
                 let m: Vec<Msg> = s.messages(&chat, 20).into_iter().rev().filter(|m| !m.mine).take(5).collect();
                 (m.iter().map(|m| m.id.clone()).collect(), m.first().map(|m| m.from.clone()))
             };
-            if ids.is_empty() || !allow(&gov, Kind::Receipt, false, &out).await {
+            if ids.is_empty() {
+                note!("read {chat}: nothing to mark");
                 return;
             }
-            let (Ok(jid), sender) = (chat.parse::<Jid>(), sender.and_then(|s| s.parse::<Jid>().ok())) else { return };
+            if let Err(reason) = allow(&gov, Kind::Receipt, false, &out).await {
+                note!("read {chat}: skipped: {reason}");
+                return;
+            }
+            let (Ok(jid), sender) = (chat.parse::<Jid>(), sender.and_then(|s| s.parse::<Jid>().ok())) else {
+                note!("read {chat}: address not valid");
+                return;
+            };
             let group = chat.ends_with("@g.us");
             let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
-            let _ = client.mark_as_read(&jid, if group { sender.as_ref() } else { None }, &refs).await;
+            let _ = call("mark_as_read", &chat, client.mark_as_read(&jid, if group { sender.as_ref() } else { None }, &refs)).await;
         }
         Cmd::Typing(chat) => {
-            if !allow(&gov, Kind::Typing, false, &out).await {
+            if let Err(reason) = allow(&gov, Kind::Typing, false, &out).await {
+                note!("typing {chat}: skipped: {reason}");
                 return;
             }
             if let Ok(jid) = chat.parse::<Jid>() {
-                let _ = client.chatstate().send_composing(&jid).await;
+                let _ = call("send_composing", &chat, client.chatstate().send_composing(&jid)).await;
             }
         }
         Cmd::LogOut => {
-            let _ = client.logout().await;
+            note!("logout: start");
+            let r = client.logout().await;
+            note!("logout: {r:?}");
         }
     }
 }
 
 /// Asks the governor; waits when it says to (for what the person asked
-/// for), refuses otherwise.
-async fn allow(gov: &Mutex<Governor>, kind: Kind, wait: bool, out: &Out) -> bool {
-    let verdict = gov.lock().unwrap().ask(kind, Instant::now());
-    match verdict {
-        Verdict::Now => true,
-        Verdict::After(d) if wait => {
-            tokio::time::sleep(d).await;
-            let _ = gov.lock().unwrap().ask(kind, Instant::now());
-            true
-        }
-        Verdict::After(_) => false,
-        Verdict::Refused => {
-            if wait {
-                out.send(Event::Notice("troppi messaggi in poco tempo: aspetta un minuto".into()));
+/// for), refuses otherwise. The window is told of every delay and refusal;
+/// the error is the reason, for the person.
+async fn allow(gov: &Mutex<Governor>, kind: Kind, wait: bool, out: &Out) -> Result<(), String> {
+    let limit = |wait: Duration, refused: bool| out.send(Event::Limit { what: kind.label().into(), wait_ms: wait.as_millis() as u64, refused });
+    loop {
+        let verdict = gov.lock().unwrap().ask(kind, Instant::now());
+        note!("governor {kind:?}: {verdict:?}");
+        match verdict {
+            Verdict::Now => return Ok(()),
+            Verdict::After(d) if wait => {
+                limit(d, false);
+                tokio::time::sleep(d).await;
             }
-            false
+            Verdict::After(d) => return Err(format!("troppo presto, ancora {} ms", d.as_millis())),
+            Verdict::Refused(d) => {
+                limit(d, true);
+                return Err(format!("limite {}: riprova tra {} s", kind.label(), d.as_secs() + 1));
+            }
+            Verdict::Banned(d) => return Err(format!("numero sospeso da WhatsApp, ancora {} min", d.as_secs().div_ceil(60))),
         }
     }
 }
@@ -447,6 +618,13 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(300));
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn every_kind_of_chat_address_parses() {
+        for j in ["39333111222@s.whatsapp.net", "39333111222:12@s.whatsapp.net", "1203630@g.us", "123456789012345@lid", "123456789012345:3@lid"] {
+            assert!(j.parse::<Jid>().is_ok(), "{j}");
+        }
     }
 
     #[test]
