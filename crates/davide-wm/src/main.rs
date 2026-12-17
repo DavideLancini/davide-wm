@@ -264,8 +264,9 @@ struct App {
     /// The apps' fds in the epoll set, and their connections to the server.
     apps_watched: HashSet<RawFd>,
     apps_clients: HashSet<ClientId>,
-    /// tg is asked for.
+    /// tg and wa are asked for.
     tg_open: bool,
+    wa_open: bool,
     /// When the apps last failed: they start again a little later.
     apps_failed: Option<Instant>,
 }
@@ -1447,6 +1448,7 @@ impl App {
                 }
             }
             ipc::Command::Tg => self.tg_open = true,
+            ipc::Command::Wa => self.wa_open = true,
             ipc::Command::Term(cwd) => self.term_open.push(terminal::Open { cwd, ..Default::default() }),
             ipc::Command::TermRun(cmd) => self.term_open.push(terminal::Open { cwd: None, cmd: Some(cmd), hold: false }),
             ipc::Command::ClipboardImport(path) => {
@@ -2065,6 +2067,7 @@ fn new_app(backend: Backend, state: State, socket: Socket, ipc: ipc::Ipc, main_m
         apps_watched: HashSet::new(),
         apps_clients: HashSet::new(),
         tg_open: false,
+        wa_open: false,
         apps_failed: None,
     }
 }
@@ -2300,9 +2303,16 @@ impl App {
         }
         if std::mem::take(&mut self.tg_open) {
             if self.state.apps.is_none() {
-                self.spawn("davide-tg");
+                log!("tg: the apps are not running");
             } else if let Some(Err(e)) = self.with_apps(|a, s| Some(a.open_tg(s))) {
                 log!("tg: {e}");
+            }
+        }
+        if std::mem::take(&mut self.wa_open) {
+            if self.state.apps.is_none() {
+                log!("wa: the apps are not running");
+            } else if let Some(Err(e)) = self.with_apps(|a, s| Some(a.open_wa(s))) {
+                log!("wa: {e}");
             }
         }
         self.with_apps(|a, s| a.pump(s));

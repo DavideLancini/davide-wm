@@ -19,6 +19,7 @@ use apps::files::service::{show, Chooser, Manager};
 use apps::files::Files;
 use apps::tg::service::TgBus;
 use apps::tg::{Open, Tg};
+use apps::wa::{Open as OpenWa, Wa};
 use render::Renderer;
 
 use crate::server::{ClientId, SKey, State};
@@ -63,9 +64,10 @@ struct Slot<A: Program> {
 pub struct Apps {
     files: Slot<Files>,
     tg: Option<Slot<Tg>>,
-    /// tg after it ended, kept open until the event loop stopped watching it
+    wa: Option<Slot<Wa>>,
+    /// tg and wa after they ended, kept open until the event loop stopped watching it
     /// (its descriptors' numbers must not be reused before).
-    buried: Vec<Slot<Tg>>,
+    buried: Vec<Box<dyn std::any::Any>>,
     /// An app panicked while drawing: to be dropped by the main loop.
     pub poisoned: Cell<bool>,
 }
@@ -101,7 +103,7 @@ impl Apps {
             }
         }
         let host = Host::new(Client::with_stream(ours, Files::default())?, services, true)?;
-        Ok(Apps { files: Slot { host, client }, tg: None, buried: Vec::new(), poisoned: Cell::new(false) })
+        Ok(Apps { files: Slot { host, client }, tg: None, wa: None, buried: Vec::new(), poisoned: Cell::new(false) })
     }
 
     /// Starts tg if it is not running, and asks it for its window.
@@ -123,6 +125,19 @@ impl Apps {
         Ok(())
     }
 
+    /// Starts wa if it is not running, and asks it for its window.
+    pub fn open_wa(&mut self, s: &mut State) -> io::Result<()> {
+        if self.wa.is_none() {
+            let (ours, client) = connect(s)?;
+            let host = Host::new(Client::with_stream(ours, Wa::default())?, Vec::new(), true)?;
+            self.wa = Some(Slot { host, client });
+        }
+        if let Some(w) = &mut self.wa {
+            w.host.client.request(OpenWa);
+        }
+        Ok(())
+    }
+
     /// Windows on these folders (a file shows in its folder, selected).
     pub fn show(&mut self, paths: Vec<PathBuf>) {
         for r in show(paths, false) {
@@ -132,13 +147,16 @@ impl Apps {
 
     /// Their ids as clients of the server.
     pub fn clients(&self) -> Vec<ClientId> {
-        std::iter::once(self.files.client).chain(self.tg.as_ref().map(|t| t.client)).collect()
+        std::iter::once(self.files.client).chain(self.tg.as_ref().map(|t| t.client)).chain(self.wa.as_ref().map(|w| w.client)).collect()
     }
 
     fn hosts(&mut self) -> Vec<(ClientId, &mut dyn Embedded)> {
         let mut v: Vec<(ClientId, &mut dyn Embedded)> = vec![(self.files.client, &mut self.files.host)];
         if let Some(t) = &mut self.tg {
             v.push((t.client, &mut t.host));
+        }
+        if let Some(w) = &mut self.wa {
+            v.push((w.client, &mut w.host));
         }
         v
     }
@@ -149,6 +167,9 @@ impl Apps {
         let mut fds = self.files.host.fds();
         if let Some(t) = &self.tg {
             fds.extend(t.host.fds());
+        }
+        if let Some(w) = &self.wa {
+            fds.extend(w.host.fds());
         }
         fds
     }
@@ -182,7 +203,16 @@ impl Apps {
                 if let Some(c) = s.clients.get_mut(&t.client) {
                     c.dead = true;
                 }
-                self.buried.push(t);
+                self.buried.push(Box::new(t));
+                redraw = true;
+            }
+        }
+        if self.wa.as_mut().is_some_and(|w| w.host.expired()) {
+            if let Some(w) = self.wa.take() {
+                if let Some(c) = s.clients.get_mut(&w.client) {
+                    c.dead = true;
+                }
+                self.buried.push(Box::new(w));
                 redraw = true;
             }
         }
@@ -199,6 +229,7 @@ impl Apps {
     pub fn draw(&self, r: &mut Renderer, shapes: &mut ui::Shapes, key: SKey, x: i32, y: i32, focused: bool) {
         let host: &dyn Embedded = match (&self.tg, key.client) {
             (Some(t), c) if c == t.client => &t.host,
+            _ if self.wa.as_ref().is_some_and(|w| w.client == key.client) => &self.wa.as_ref().unwrap().host,
             (_, c) if c == self.files.client => &self.files.host,
             _ => return,
         };

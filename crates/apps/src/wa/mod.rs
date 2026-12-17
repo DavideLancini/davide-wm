@@ -1,0 +1,571 @@
+//! wa, the WhatsApp client. One window: the QR code to pair the first time,
+//! then the chat list and the open chat (`draw.rs`). The connection is the
+//! `wa` crate's, behind its governor: this window only asks for what the
+//! person does (open a chat, write, look at the new messages).
+
+mod draw;
+
+use std::time::{Duration, Instant};
+
+use ::wa::{Chat, Cmd, Event, Msg as Message};
+use wire::*;
+
+use crate::canvas::Canvas;
+use crate::client::{Client, PasteKind, Program, State};
+use crate::glyphs::Glyphs;
+use crate::keyboard::mods;
+use crate::textedit::{Editor, Effect};
+
+const APP_ID: &str = "davide-wa";
+const TITLE: &str = "WhatsApp";
+const TEXT_TYPES: [&str; 3] = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING"];
+/// "typing…" is told at most this often.
+const TYPING_EVERY: Duration = Duration::from_secs(4);
+
+mod key {
+    pub const RETURN: u32 = 0xff0d;
+    pub const KP_ENTER: u32 = 0xff8d;
+    pub const ESCAPE: u32 = 0xff1b;
+    pub const UP: u32 = 0xff52;
+    pub const DOWN: u32 = 0xff54;
+    pub const PAGE_UP: u32 = 0xff55;
+    pub const PAGE_DOWN: u32 = 0xff56;
+}
+
+/// What the window shows.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Step {
+    Starting,
+    /// Scan this from the phone.
+    Qr(String),
+    Paired,
+    Ready,
+    Offline,
+    LoggedOut,
+    Banned(u64),
+}
+
+pub struct Window {
+    pub surface: u32,
+    xdg: u32,
+    toplevel: u32,
+    size: (i32, i32),
+    pending: (i32, i32),
+}
+
+/// A window to open.
+pub struct Open;
+
+pub struct Wa {
+    pub windows: Vec<Window>,
+    backend: Option<::wa::WhatsApp>,
+    step: Step,
+    notice: Option<String>,
+    chats: Vec<Chat>,
+    /// The open chat's id and its latest messages.
+    open: Option<String>,
+    msgs: Vec<Message>,
+    list_top: usize,
+    /// Rows of the messages hidden below the view.
+    scroll: usize,
+    composer: Editor,
+    /// The window has the keyboard.
+    active: bool,
+    typing: Option<Instant>,
+}
+
+impl Default for Wa {
+    fn default() -> Wa {
+        Wa { windows: Vec::new(), backend: None, step: Step::Starting, notice: None, chats: Vec::new(), open: None, msgs: Vec::new(), list_top: 0, scroll: 0, composer: Editor::new(), active: false, typing: None }
+    }
+}
+
+/// A JID's number, for a name we were not given.
+pub(crate) fn name_of(jid: &str) -> String {
+    ::wa::store::user_of(jid).to_string()
+}
+
+impl Wa {
+    fn visible(&self) -> Vec<&Chat> {
+        self.chats.iter().filter(|c| !c.archived).collect()
+    }
+
+    /// Opens a chat: its messages are asked for, the view goes to the end.
+    fn open_chat(&mut self, id: &str) -> Vec<Cmd> {
+        self.open = Some(id.to_string());
+        self.msgs.clear();
+        self.scroll = 0;
+        self.composer = Editor::new();
+        vec![Cmd::Open(id.to_string())]
+    }
+
+    fn move_selection(&mut self, delta: isize) -> Vec<Cmd> {
+        let ids: Vec<String> = self.visible().iter().map(|c| c.id.clone()).collect();
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let at = self.open.as_ref().and_then(|o| ids.iter().position(|i| i == o));
+        let k = match at {
+            Some(a) => (a as isize + delta).clamp(0, ids.len() as isize - 1) as usize,
+            None => 0,
+        };
+        self.open_chat(&ids[k])
+    }
+}
+
+impl Program for Wa {
+    type Request = Open;
+    type Done = ();
+
+    fn index(&self, surface: u32) -> Option<usize> {
+        self.windows.iter().position(|w| w.surface == surface)
+    }
+
+    fn by_xdg(&self, xdg: u32) -> Option<usize> {
+        self.windows.iter().position(|w| w.xdg == xdg)
+    }
+
+    fn by_toplevel(&self, toplevel: u32) -> Option<usize> {
+        self.windows.iter().position(|w| w.toplevel == toplevel)
+    }
+
+    fn set_pending(&mut self, toplevel: u32, size: (i32, i32)) {
+        if let Some(w) = self.windows.iter_mut().find(|w| w.toplevel == toplevel) {
+            w.pending = size;
+        }
+    }
+
+    fn size_of(&self, surface: u32) -> Option<(i32, i32)> {
+        self.windows.iter().find(|w| w.surface == surface).map(|w| w.size)
+    }
+
+    fn busy(&self) -> bool {
+        !self.windows.is_empty()
+    }
+
+    fn request(c: &mut Client<Wa>, _: Open) {
+        c.open_wa();
+    }
+
+    fn configure(c: &mut Client<Wa>, s: &mut State, i: usize, serial: u32) {
+        c.wa_configure(s, i, serial);
+    }
+
+    fn close(c: &mut Client<Wa>, s: &mut State, i: usize) {
+        c.wa_close(s, i);
+    }
+
+    fn key(c: &mut Client<Wa>, s: &mut State, i: usize, code: u32) {
+        c.wa_key(s, i, code);
+    }
+
+    fn button(c: &mut Client<Wa>, s: &mut State, i: usize, button: u32, pressed: bool) {
+        c.wa_button(s, i, button, pressed);
+    }
+
+    fn motion(c: &mut Client<Wa>, s: &mut State, i: usize) {
+        c.wa_motion(s, i);
+    }
+
+    fn wheel(c: &mut Client<Wa>, s: &mut State, i: usize, steps: i32) {
+        c.wa_wheel(s, i, steps);
+    }
+
+    fn pointer_left(c: &mut Client<Wa>) {
+        c.app.composer.release();
+    }
+
+    fn draw(c: &Client<Wa>, canvas: &mut Canvas, surface: u32, focused: bool) {
+        c.draw_wa(canvas, surface, focused);
+    }
+
+    fn active(c: &mut Client<Wa>, _i: usize, active: bool) {
+        c.app.active = active;
+        // Looking at the chat again: what came meanwhile is read.
+        if active {
+            if let Some(chat) = c.app.open.clone() {
+                c.wa_send(Cmd::Read(chat));
+            }
+        }
+    }
+
+    fn fds(&self) -> Vec<std::os::fd::RawFd> {
+        self.backend.as_ref().map(::wa::WhatsApp::fd).into_iter().collect()
+    }
+
+    fn fd_ready(c: &mut Client<Wa>, s: &mut State, _fd: std::os::fd::RawFd) {
+        c.wa_ready(s);
+    }
+
+    fn pasted(c: &mut Client<Wa>, s: &mut State, surface: u32, kind: PasteKind, data: &[u8]) {
+        if let (PasteKind::Text, Some(i)) = (kind, c.app.index(surface)) {
+            c.app.composer.insert_text(&String::from_utf8_lossy(data));
+            c.wa_damage(s, i);
+        }
+    }
+}
+
+impl Client<Wa> {
+    /// The window; there is only ever one.
+    pub fn open_wa(&mut self) {
+        if !self.app.windows.is_empty() {
+            return;
+        }
+        let (surface, xdg, toplevel) = self.new_toplevel(APP_ID, None);
+        self.send(Msg::new(toplevel, xdg_toplevel::req::SET_TITLE).str(TITLE));
+        self.send(Msg::new(surface, wl_surface::req::COMMIT));
+        if self.app.backend.is_none() {
+            match self.start_wa() {
+                Ok(()) => self.app.step = Step::Starting,
+                Err(e) => self.app.notice = Some(format!("non parte: {e}")),
+            }
+        }
+        self.app.windows.push(Window { surface, xdg, toplevel, size: (0, 0), pending: (0, 0) });
+        self.flush();
+    }
+
+    #[cfg(not(test))]
+    fn start_wa(&mut self) -> std::io::Result<()> {
+        self.app.backend = Some(::wa::WhatsApp::start(::wa::dir())?);
+        Ok(())
+    }
+
+    /// Offline in tests.
+    #[cfg(test)]
+    fn start_wa(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn wa_layout(&self, i: usize) -> draw::Layout {
+        draw::layout(&self.app, self.app.windows[i].size, self.cell())
+    }
+
+    fn wa_resize_editor(&mut self, i: usize) {
+        let cell = self.cell();
+        let l = self.wa_layout(i);
+        let (cols, rows) = Editor::cells_in(cell, l.composer.2, l.composer.3);
+        self.app.composer.set_size(cols, rows);
+    }
+
+    fn wa_damage(&self, s: &mut State, i: usize) {
+        s.dirty.insert(self.app.windows[i].surface);
+    }
+
+    fn wa_send(&mut self, cmd: Cmd) {
+        if let Some(b) = &self.app.backend {
+            b.send(cmd);
+        }
+    }
+
+    /// The list scrolled so the open chat shows.
+    fn wa_follow(&mut self, i: usize) {
+        let l = self.wa_layout(i);
+        let shown = (l.list.3 / l.entry_h).max(1) as usize;
+        let ids: Vec<String> = self.app.visible().iter().map(|c| c.id.clone()).collect();
+        let t = &mut self.app;
+        t.list_top = t.list_top.min(ids.len().saturating_sub(1));
+        if let Some(at) = t.open.as_ref().and_then(|o| ids.iter().position(|i| i == o)) {
+            if at < t.list_top {
+                t.list_top = at;
+            } else if at >= t.list_top + shown {
+                t.list_top = at + 1 - shown;
+            }
+        }
+    }
+
+    pub(crate) fn wa_configure(&mut self, s: &mut State, i: usize, serial: u32) {
+        let cell = self.cell();
+        let w = &mut self.app.windows[i];
+        let (mut width, mut height) = w.pending;
+        if width <= 0 || height <= 0 {
+            (width, height) = (110 * cell.0, 34 * cell.1);
+        }
+        w.size = (width, height);
+        let (surface, xdg) = (w.surface, w.xdg);
+        self.wa_resize_editor(i);
+        self.ack_configure(s, xdg, surface, serial);
+    }
+
+    /// Closes the window; the connection ends with it unless a login is
+    /// still to be done (it will be, next time).
+    pub(crate) fn wa_close(&mut self, s: &mut State, i: usize) {
+        let w = self.app.windows.remove(i);
+        self.destroy_toplevel(s, (w.surface, w.xdg, w.toplevel));
+        if self.app.windows.is_empty() {
+            self.app = Wa::default();
+        }
+    }
+
+    /// The back end's news.
+    pub(crate) fn wa_ready(&mut self, s: &mut State) {
+        let Some(b) = &self.app.backend else { return };
+        let events = b.take();
+        let mut reads = Vec::new();
+        for e in events {
+            let t = &mut self.app;
+            match e {
+                Event::Connecting => t.step = Step::Starting,
+                Event::Qr(code) => t.step = Step::Qr(code),
+                Event::Paired => t.step = Step::Paired,
+                Event::Ready => {
+                    t.step = Step::Ready;
+                    t.notice = None;
+                }
+                Event::Offline => t.step = Step::Offline,
+                Event::LoggedOut => t.step = Step::LoggedOut,
+                Event::Banned { seconds } => t.step = Step::Banned(seconds),
+                Event::Notice(n) => t.notice = Some(n),
+                Event::Chats(list) => {
+                    t.chats = list;
+                    if !matches!(t.step, Step::Offline | Step::Banned(_) | Step::LoggedOut) {
+                        t.step = Step::Ready;
+                    }
+                }
+                Event::History { chat, msgs } => {
+                    if t.open.as_deref() == Some(chat.as_str()) {
+                        t.msgs = msgs;
+                        t.scroll = 0;
+                        if t.active {
+                            reads.push(chat);
+                        }
+                    }
+                }
+                Event::Message(m) => {
+                    if t.open.as_deref() == Some(m.chat.as_str()) {
+                        if t.scroll > 0 {
+                            t.scroll += 1;
+                        }
+                        let chat = m.chat.clone();
+                        t.msgs.push(m);
+                        if t.active {
+                            reads.push(chat);
+                        }
+                    }
+                }
+            }
+        }
+        for chat in reads {
+            self.wa_send(Cmd::Read(chat));
+        }
+        if let Some(i) = (!self.app.windows.is_empty()).then_some(0) {
+            self.wa_resize_editor(i);
+            self.wa_follow(i);
+            self.wa_damage(s, i);
+        }
+    }
+
+    pub(crate) fn wa_key(&mut self, s: &mut State, i: usize, code: u32) {
+        let Some(k) = &s.keyboard else { return };
+        let (sym, text, m) = (k.sym(code), k.text(code), k.bind_mods());
+        let base = k.base_sym(code);
+        let (ctrl, shift, alt) = (m & mods::CTRL != 0, m & mods::SHIFT != 0, m & mods::ALT != 0);
+        if ctrl && base == Some(0x77) {
+            return self.wa_close(s, i);
+        }
+        if ctrl && base == Some(0x71) {
+            self.wa_send(Cmd::Typing(String::new()));
+            return self.wa_close(s, i);
+        }
+        if ctrl && shift && base == Some(0x6c) {
+            self.wa_send(Cmd::LogOut);
+            return;
+        }
+        if !matches!(self.app.step, Step::Ready | Step::Offline) {
+            return;
+        }
+        let rows = (self.wa_layout(i).view.3 / self.cell().1).max(1) as usize;
+        let t = &mut self.app;
+        let mut cmds = Vec::new();
+        match sym {
+            key::UP | key::DOWN if alt => cmds = t.move_selection(if sym == key::UP { -1 } else { 1 }),
+            key::ESCAPE => {
+                t.open = None;
+                t.msgs.clear();
+            }
+            key::PAGE_UP => t.scroll += rows.saturating_sub(1),
+            key::PAGE_DOWN => t.scroll = t.scroll.saturating_sub(rows.saturating_sub(1)),
+            key::RETURN | key::KP_ENTER if !shift => {
+                let text = t.composer.text().trim().to_string();
+                if let (Some(chat), false) = (t.open.clone(), text.is_empty()) {
+                    cmds.push(Cmd::Send { chat, text });
+                    t.composer = Editor::new();
+                    t.scroll = 0;
+                    t.typing = None;
+                }
+            }
+            _ => {
+                let before = t.composer.text().len();
+                match t.composer.key(sym, text, m) {
+                    Effect::Unhandled => return,
+                    Effect::Done => {}
+                    Effect::Copy(text) => self.set_text_clipboard(text),
+                    Effect::Paste => self.wa_paste(),
+                }
+                // "typing…", while the person types, now and then.
+                let t = &mut self.app;
+                if t.composer.text().len() > before && t.typing.is_none_or(|at| at.elapsed() > TYPING_EVERY) {
+                    if let Some(chat) = t.open.clone() {
+                        t.typing = Some(Instant::now());
+                        cmds.push(Cmd::Typing(chat));
+                    }
+                }
+            }
+        }
+        for cmd in cmds {
+            self.wa_send(cmd);
+        }
+        self.wa_resize_editor(i);
+        self.wa_follow(i);
+        self.wa_damage(s, i);
+    }
+
+    /// Asks for the clipboard's text; ours is used at once.
+    fn wa_paste(&mut self) {
+        if let Some((_, t)) = &self.text_clip {
+            let t = t.clone();
+            return self.app.composer.insert_text(&t);
+        }
+        let Some(offer) = self.clipboard else { return };
+        let mimes = self.offers.get(&offer).cloned().unwrap_or_default();
+        let Some(surface) = self.app.windows.first().map(|w| w.surface) else { return };
+        if let Some(mime) = TEXT_TYPES.into_iter().find(|m| mimes.iter().any(|x| x == m)) {
+            self.receive(offer, mime, surface, PasteKind::Text);
+        }
+    }
+
+    pub(crate) fn wa_button(&mut self, s: &mut State, i: usize, button: u32, pressed: bool) {
+        if button != 0x110 {
+            return;
+        }
+        if !pressed {
+            return self.app.composer.release();
+        }
+        let (x, y) = self.mouse.pos;
+        let l = self.wa_layout(i);
+        if draw::contains(l.list, x, y) && matches!(self.app.step, Step::Ready | Step::Offline) {
+            let k = self.app.list_top + ((y - l.list.1 as f64) / l.entry_h as f64) as usize;
+            let id = self.app.visible().get(k).map(|c| c.id.clone());
+            if let Some(id) = id {
+                for cmd in self.app.open_chat(&id) {
+                    self.wa_send(cmd);
+                }
+                self.wa_resize_editor(i);
+            }
+            return self.wa_damage(s, i);
+        }
+        if self.app.open.is_some() && draw::contains(l.composer, x, y) {
+            let now = Instant::now();
+            let double = self.mouse.clicks.0 == 1 && self.mouse.clicks.1.is_some_and(|t| now.duration_since(t) < Duration::from_millis(400));
+            self.mouse.clicks = (if double { 2 } else { 1 }, Some(now));
+            let shift = s.mods() & mods::SHIFT != 0;
+            let cell = self.cell();
+            self.app.composer.press(cell, x - l.composer.0 as f64, y - l.composer.1 as f64, shift, double);
+            self.wa_damage(s, i);
+        }
+    }
+
+    pub(crate) fn wa_motion(&mut self, s: &mut State, i: usize) {
+        if self.mouse.buttons & 1 != 0 {
+            let (x, y) = self.mouse.pos;
+            let l = self.wa_layout(i);
+            let cell = self.cell();
+            if self.app.composer.drag(cell, x - l.composer.0 as f64, y - l.composer.1 as f64) {
+                self.wa_damage(s, i);
+            }
+        }
+    }
+
+    pub(crate) fn wa_wheel(&mut self, s: &mut State, i: usize, steps: i32) {
+        let (x, y) = self.mouse.pos;
+        let l = self.wa_layout(i);
+        if draw::contains(l.list, x, y) {
+            let max = self.app.visible().len().saturating_sub(1);
+            self.app.list_top = (self.app.list_top as isize + steps as isize * 3).clamp(0, max as isize) as usize;
+        } else if draw::contains(l.view, x, y) {
+            let t = &mut self.app;
+            t.scroll = (t.scroll as isize - steps as isize * 3).max(0) as usize;
+        } else {
+            return;
+        }
+        self.wa_damage(s, i);
+    }
+
+    pub(crate) fn draw_wa(&self, c: &mut Canvas, surface: u32, focused: bool) {
+        let Some(i) = self.app.index(surface) else { return };
+        let mut g = self.glyphs.borrow_mut();
+        if g.is_none() {
+            *g = Glyphs::new();
+        }
+        let Some(g) = g.as_mut() else { return };
+        let size = self.app.windows[i].size;
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+        draw::draw(c, g, &self.app, size, focused, now);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chat(id: &str, name: &str, time: i64, last: &str, unread: u32) -> Chat {
+        Chat { id: id.into(), name: name.into(), group: id.ends_with("@g.us"), time, last: last.into(), unread, ..Default::default() }
+    }
+
+    fn msg(id: &str, chat: &str, from: &str, name: &str, time: i64, text: &str, mine: bool) -> Message {
+        Message { id: id.into(), chat: chat.into(), from: from.into(), name: name.into(), text: text.into(), time, mine }
+    }
+
+    /// Draws the window offscreen, as PNGs under `DAVIDE_APPS_SNAPSHOTS`
+    /// (skipped when it is not set): the QR code, the chats, a group.
+    #[test]
+    fn snapshots() {
+        let Some(out) = std::env::var_os("DAVIDE_APPS_SNAPSHOTS").map(std::path::PathBuf::from) else { return };
+        let (ours, _theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut a = Client::with_stream(ours, Wa::default()).unwrap();
+        (a.compositor, a.wm_base, a.shm) = (100, 101, 102);
+        let mut s = State::default();
+        a.request(Open);
+        let surface = a.app.windows[0].surface;
+        a.app.set_pending(a.app.windows[0].toplevel, (1100, 760));
+        a.wa_configure(&mut s, 0, 1);
+        let now = 1_764_590_400;
+        let chats = vec![
+            chat("39333111@s.whatsapp.net", "Anna Rossi", now - 60, "ci vediamo alle otto", 2),
+            chat("1203@g.us", "Famiglia", now - 3600, "Marco: domenica pranzo da me?", 0),
+            chat("39333222@s.whatsapp.net", "Bruno", now - 86400 * 3, "📷 Foto", 0),
+        ];
+        let group = "1203@g.us";
+        let msgs = vec![
+            msg("1", group, "39333111@s.whatsapp.net", "Anna", now - 90000, "Ciao a tutti!", false),
+            msg("2", group, "39333444@s.whatsapp.net", "Marco", now - 3700, "domenica pranzo da me? Porto io il dolce, voi pensate al resto, ma sappiate che il forno è rotto", false),
+            msg("3", group, "39333000@s.whatsapp.net", "", now - 3650, "Io ci sono 👍", true),
+            msg("4", group, "39333111@s.whatsapp.net", "Anna", now - 3600, "Anch'io", false),
+        ];
+        let shots = [("wa-qr", Step::Qr("2@abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ,kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk,yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy,1".into())), ("wa-chats", Step::Ready), ("wa-group", Step::Ready)];
+        let mut gpu = render::Renderer::new("/dev/dri/renderD128").ok();
+        let mut shapes = ui::Shapes::new();
+        for (name, step) in shots {
+            a.app.step = step;
+            a.app.chats = chats.clone();
+            if name == "wa-group" {
+                a.app.open = Some(group.into());
+                a.app.msgs = msgs.clone();
+            }
+            a.wa_configure(&mut s, 0, 1);
+            let mut px = vec![0u32; 1100 * 760];
+            a.draw_wa(&mut Canvas::new(&mut px, 1100, 760), surface, true);
+            let rgba: Vec<u8> = px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();
+            std::fs::write(out.join(format!("{name}.png")), files::png::encode(1100, 760, &rgba, &[])).unwrap();
+            if let Some(r) = gpu.as_mut() {
+                let target = r.create_target(1100, 760, 0).expect("target");
+                r.begin(&target, [0.0, 0.0, 0.0, 1.0]);
+                a.draw_wa(&mut Canvas::gpu(ui::Brush::new(r, &mut shapes, 0, 0, 1100, 760), 1100, 760), surface, true);
+                r.finish();
+                let on_gpu = r.read_target(&target);
+                r.destroy_target(target);
+                let far = px.iter().zip(on_gpu.chunks(4)).filter(|(c, g)| (0..3).any(|k| (((**c >> (16 - 8 * k)) & 0xff) as i32 - g[k] as i32).abs() > 48)).count();
+                assert!(far * 50 < px.len(), "{name}: {far} pixels differ a lot on the GPU");
+            }
+        }
+    }
+}

@@ -1,0 +1,3 @@
+#!/bin/sh
+# Opens wa, the WhatsApp client, in davide-wm (or its window if it is open).
+exec davide-wm msg wa

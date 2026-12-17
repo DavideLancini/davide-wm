@@ -28,5 +28,6 @@ pub mod keyboard;
 pub mod textedit;
 pub mod tg;
 pub mod theme;
+pub mod wa;
 pub mod webp;
 pub mod worker;

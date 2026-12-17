@@ -12,6 +12,8 @@ files.workspace = true
 ui.workspace = true
 render.workspace = true
 tg.workspace = true
+wa.workspace = true
+qrcode = { version = "0.14", default-features = false }
 libc.workspace = true
 unicode-width.workspace = true
 wire.workspace = true

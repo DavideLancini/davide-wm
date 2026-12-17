@@ -1,0 +1,17 @@
+# wa: what to test by hand (2026-12-17)
+
+Needs the phone. The first time takes the QR code; everything after is on this device.
+
+1. `davide-wm msg wa` (or `davide-wa`): a window opens, "Connessione…", then the QR code.
+2. Phone → WhatsApp → Impostazioni → Dispositivi collegati → Collega un dispositivo → scan. The window says "Dispositivo collegato", then the chats appear (a few minutes for a long history; the list fills as the phone sends it).
+3. The list: names and last messages look right (groups by their subject, people by name or number), the unread counts match the phone, the latest on top.
+4. Click a chat: the latest messages show, oldest to newest, the day separators; in a group, the sender's name over each message.
+5. Write a message, Enter: it arrives on the other side; Shift+Enter makes a new line. Check the phone shows it as sent from this device.
+6. Someone writes to you: it appears in the open chat (and in the list for the others, with the unread count) and the phone still rings (the client never says "online" on its own).
+7. Read marks: they go out only when this window has the keyboard and the chat is open; a chat opened in the background stays unread on the phone.
+8. Alt+Up/Down, Esc, Page Up/Down, the wheel, copy and paste in the composer.
+9. Close the window, wait 30 s, open it again: no QR, the chats are there at once.
+10. Send many messages quickly (hold Enter with text): after about 20 in a minute the window says to wait; nothing is sent in a burst.
+11. Ctrl+Shift+L unlinks the device (the phone's list loses it).
+
+Known gaps: media (shown as 📷 Foto, 🎤 Messaggio vocale…), replies, reactions, voice, calls, group members, notifications, the profile pictures.

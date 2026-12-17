@@ -26,6 +26,15 @@ use governor::{Governor, Kind, Verdict};
 pub use store::{Chat, Msg};
 use store::Store;
 
+/// The data directory, `$XDG_DATA_HOME/davide-apps/wa`.
+pub fn dir() -> PathBuf {
+    let data = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    data.join("davide-apps/wa")
+}
+
 /// Messages sent to the window when a chat is opened.
 const PAGE: usize = 80;
 

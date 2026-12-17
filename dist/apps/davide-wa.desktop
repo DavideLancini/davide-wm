@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=WhatsApp Beta
+GenericName=WhatsApp client
+Comment=wa, the WhatsApp client of the davide-wm session
+Exec=davide-wa
+Terminal=false
+Categories=Network;InstantMessaging;
+StartupWMClass=davide-wa
