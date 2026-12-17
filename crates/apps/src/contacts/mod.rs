@@ -209,6 +209,18 @@ impl Program for Contacts {
         c.open_contacts();
     }
 
+    /// The tab and the chosen contact.
+    fn snapshot(&self, window: usize) -> Option<String> {
+        (window < self.windows.len()).then(|| format!("{}\n{}", self.source, self.sel.as_deref().unwrap_or("")))
+    }
+
+    fn restore(c: &mut Client<Contacts>, state: &str) {
+        let (tab, id) = state.split_once('\n').unwrap_or((state, ""));
+        c.open_contacts();
+        c.app.source = tab.parse().ok().filter(|k| *k < TABS.len()).unwrap_or(0);
+        c.app.sel = (!id.is_empty()).then(|| id.to_string());
+    }
+
     fn configure(c: &mut Client<Contacts>, s: &mut State, i: usize, serial: u32) {
         c.contacts_configure(s, i, serial);
     }
