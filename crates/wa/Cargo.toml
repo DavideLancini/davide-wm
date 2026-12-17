@@ -10,3 +10,5 @@ whatsapp-rust = "0.8"
 tokio.workspace = true
 libc.workspace = true
 log = "0.4"
+async-trait = "0.1"
+flate2 = "1"

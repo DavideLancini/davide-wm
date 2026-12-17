@@ -10,6 +10,12 @@
 //! `@lid` is which phone number) and `messages/<chat>` (appended). A chat's
 //! messages are read when it is asked for and dropped from memory afterwards.
 //!
+//! Nothing is lost to a crash: message files are only appended to, each line
+//! ends with a checksum (a torn last line is cut off at the next start and kept
+//! aside in `<file>.torn`), `sync` makes what was added reach the disk (the
+//! files, and the directory when one is new) and the other files are written
+//! whole to a temporary one, synced, and renamed over the old.
+//!
 //! A name is, in order: saved, title, push name, the number. A person has
 //! one chat, under the phone-number form of the JID once the `@lid` one is
 //! known to be the same.
@@ -18,6 +24,18 @@ use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+
+/// CRC-32 (IEEE), for the check at the end of each message line.
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for b in data {
+        crc ^= *b as u32;
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xedb88320 & (!(crc & 1)).wrapping_add(1));
+        }
+    }
+    !crc
+}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Chat {
@@ -85,10 +103,22 @@ fn unescape(s: &str) -> String {
 
 impl Msg {
     fn line(&self) -> String {
-        format!("{}\t{}\t{}\t{}\t{}\t{}\n", escape(&self.id), self.time, self.mine as u8, escape(&self.from), escape(&self.name), escape(&self.text))
+        let body = format!("{}\t{}\t{}\t{}\t{}\t{}", escape(&self.id), self.time, self.mine as u8, escape(&self.from), escape(&self.name), escape(&self.text));
+        format!("{body}\t{:08x}\n", crc32(body.as_bytes()))
     }
 
+    /// The line's fields, or None if it is not a message line or its
+    /// checksum does not match (older lines have none).
     fn parse(chat: &str, line: &str) -> Option<Msg> {
+        let line = match line.rsplit_once('\t') {
+            Some((body, crc)) if crc.len() == 8 && u32::from_str_radix(crc, 16).is_ok() && line.split('\t').count() == 7 => {
+                if u32::from_str_radix(crc, 16).ok()? != crc32(body.as_bytes()) {
+                    return None;
+                }
+                body
+            }
+            _ => line,
+        };
         let mut f = line.split('\t');
         let id = unescape(f.next()?);
         let time = f.next()?.parse().ok()?;
@@ -131,6 +161,10 @@ pub struct Store {
     /// Message ids seen, per chat whose file was read.
     seen: HashMap<String, HashSet<String>>,
     dirty: bool,
+    /// Message files appended to since the last `sync`, and whether one of
+    /// them is new.
+    unsynced: HashSet<PathBuf>,
+    created: bool,
 }
 
 fn private_dir(path: &Path) -> std::io::Result<()> {
@@ -141,12 +175,42 @@ fn write_private(path: &Path, data: &str) -> std::io::Result<()> {
     let tmp = path.with_extension("part");
     let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
     f.write_all(data.as_bytes())?;
-    std::fs::rename(&tmp, path)
+    f.sync_all()?;
+    std::fs::rename(&tmp, path)?;
+    sync_dir(path.parent().unwrap_or(Path::new(".")))
+}
+
+/// Makes the names in a directory durable (a new file, a rename).
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::File::open(dir)?.sync_all()
+}
+
+/// A message file that ends in the middle of a line (a crash while writing)
+/// is cut back to its last whole line; what was cut is kept in `<file>.torn`.
+fn repair(path: &Path) -> std::io::Result<bool> {
+    let data = std::fs::read(path)?;
+    if data.is_empty() || data.last() == Some(&b'\n') {
+        return Ok(false);
+    }
+    let keep = data.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+    let mut torn = std::fs::OpenOptions::new().append(true).create(true).mode(0o600).open(path.with_extension("torn"))?;
+    torn.write_all(&data[keep..])?;
+    torn.write_all(b"\n")?;
+    torn.sync_all()?;
+    std::fs::OpenOptions::new().write(true).open(path)?.set_len(keep as u64)?;
+    Ok(true)
 }
 
 impl Store {
     pub fn open(dir: &Path) -> std::io::Result<Store> {
         private_dir(&dir.join("messages"))?;
+        for e in std::fs::read_dir(dir.join("messages"))?.flatten() {
+            if e.path().extension().is_none_or(|x| x != "torn") {
+                if let Ok(true) = repair(&e.path()) {
+                    crate::note!("store: the last line of a message file was torn, cut off");
+                }
+            }
+        }
         let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
         let chats = read("chats").lines().filter_map(Chat::parse).map(|c| (c.id.clone(), c)).collect();
         let pairs = |name: &str| -> HashMap<String, String> {
@@ -160,7 +224,7 @@ impl Store {
         };
         let (names, saved, titles, lids) = (pairs("names"), pairs("saved"), pairs("titles"), pairs("lids"));
         let pns = lids.iter().map(|(l, p)| (p.clone(), l.clone())).collect();
-        Ok(Store { dir: dir.to_path_buf(), chats, names, saved, titles, lids, pns, seen: HashMap::new(), dirty: false })
+        Ok(Store { dir: dir.to_path_buf(), chats, names, saved, titles, lids, pns, seen: HashMap::new(), dirty: false, unsynced: HashSet::new(), created: false })
     }
 
     fn file(&self, chat: &str) -> PathBuf {
@@ -291,8 +355,12 @@ impl Store {
                 }
             }
             let dest = self.file(&to);
-            let ok = std::fs::OpenOptions::new().append(true).create(true).mode(0o600).open(dest).and_then(|mut f| f.write_all(moved.as_bytes())).is_ok();
+            self.created |= !dest.exists();
+            let ok = std::fs::OpenOptions::new().append(true).create(true).mode(0o600).open(&dest).and_then(|mut f| f.write_all(moved.as_bytes())).is_ok();
             if ok {
+                self.unsynced.insert(dest);
+                // The copy is on the disk before the original goes.
+                let _ = self.sync();
                 let _ = std::fs::remove_file(&src);
                 self.seen.remove(&from);
             }
@@ -358,8 +426,10 @@ impl Store {
             return Ok(false);
         }
         let path = self.file(&m.chat);
-        let mut f = std::fs::OpenOptions::new().append(true).create(true).mode(0o600).open(path)?;
+        self.created |= !path.exists();
+        let mut f = std::fs::OpenOptions::new().append(true).create(true).mode(0o600).open(&path)?;
         f.write_all(m.line().as_bytes())?;
+        self.unsynced.insert(path);
         let sender = if m.mine { String::new() } else { m.name.clone() };
         let c = self.chat_mut(&m.chat);
         if m.time >= c.time {
@@ -379,6 +449,19 @@ impl Store {
         all.sort_by_key(|m| m.time);
         let from = all.len().saturating_sub(n);
         all.split_off(from)
+    }
+
+    /// Makes what `add` appended durable: the message files, and the
+    /// directory if one is new. Call before telling anyone it was kept.
+    pub fn sync(&mut self) -> std::io::Result<()> {
+        let files = std::mem::take(&mut self.unsynced);
+        for p in files {
+            std::fs::OpenOptions::new().append(true).open(p)?.sync_data()?;
+        }
+        if std::mem::take(&mut self.created) {
+            sync_dir(&self.dir.join("messages"))?;
+        }
+        Ok(())
     }
 
     /// Lets go of the ids kept for chats nobody asked about lately.
@@ -473,6 +556,33 @@ mod tests {
         assert_eq!(s.name_of(lid), "Anna Rossi");
         s.flush().unwrap();
         assert_eq!(Store::open(&d).unwrap().canon(lid), pn);
+    }
+
+    #[test]
+    fn a_torn_last_line_is_cut_and_a_bad_checksum_is_refused() {
+        let d = dir("torn");
+        let chat = "39333@s.whatsapp.net";
+        {
+            let mut s = Store::open(&d).unwrap();
+            s.add(&msg("a", chat, 10, "uno", false), false).unwrap();
+            s.add(&msg("b", chat, 20, "due", false), false).unwrap();
+            s.sync().unwrap();
+        }
+        let path = d.join("messages").join(chat);
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        // The second line loses its end, as in a crash; a third is altered.
+        text.truncate(text.len() - 6);
+        std::fs::write(&path, &text).unwrap();
+        let mut s = Store::open(&d).unwrap();
+        assert_eq!(s.messages(chat, 10).len(), 1);
+        assert!(path.with_extension("torn").exists());
+        // The cut line can be added again, whole.
+        assert!(s.add(&msg("b", chat, 20, "due", false), false).unwrap());
+        s.sync().unwrap();
+        assert_eq!(s.messages(chat, 10).len(), 2);
+        let altered = std::fs::read_to_string(&path).unwrap().replace("due", "tre");
+        std::fs::write(&path, altered).unwrap();
+        assert_eq!(Store::open(&d).unwrap().messages(chat, 10).len(), 1);
     }
 
     #[test]

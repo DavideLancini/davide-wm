@@ -499,6 +499,214 @@ fn flush(s: &mut Store) {
     }
 }
 
+/// Keeps a batch of incoming messages: in the store and on the disk, then
+/// the window is told. Called by the library's durability hook before it
+/// acknowledges the messages to the server, so an error here makes the server
+/// send them again.
+async fn keep_messages(client: &Client, store: &Mutex<Store>, sink: &Out, batch: &[whatsapp_rust::wacore::types::events::InboundMessage]) -> Result<(), String> {
+    // What the library knows of who is who, before the
+    // store is locked: asking waits.
+    let mut pairs = Vec::new();
+    for m in batch.iter() {
+        let src = &m.info.source;
+        for j in [&src.chat, &src.sender] {
+            if j.to_string().ends_with("@lid") {
+                if let Ok(Some(e)) = client.get_lid_pn_entry(j).await {
+                    pairs.push((e.lid.to_string(), e.phone_number.to_string()));
+                }
+            }
+        }
+        for alt in [&src.sender_alt, &src.recipient_alt].into_iter().flatten() {
+            let other = if src.chat.to_string().ends_with("@lid") { &src.chat } else { &src.sender };
+            if alt.to_string().ends_with("@s.whatsapp.net") && other.to_string().ends_with("@lid") && !src.is_group {
+                pairs.push((other.user.to_string(), alt.user.to_string()));
+            }
+        }
+    }
+    let mut s = store.lock().unwrap();
+    for (lid, pn) in pairs {
+        if s.learn_lid(&lid, &pn) {
+            note!("learned that a lid is a phone number (from a message)");
+        }
+    }
+    let mut news = Vec::new();
+    let mut failed = None;
+    let mut skipped = std::collections::BTreeMap::<&str, usize>::new();
+    for m in batch.iter() {
+        let info = &m.info;
+        let chat = s.canon(&jid_str(&info.source.chat));
+        if chat == "status@broadcast" || info.is_status_stanza {
+            *skipped.entry("status").or_default() += 1;
+            continue;
+        }
+        let text = match describe(&m.message) {
+            Ok(t) => t,
+            Err(why) => {
+                note!("message {} in {chat}: not shown ({why}), from me {}", info.id, info.source.is_from_me);
+                *skipped.entry(why).or_default() += 1;
+                continue;
+            }
+        };
+        let sender = jid_str(&info.source.sender);
+        let pushed = info.push_name.to_string();
+        if !info.source.is_from_me {
+            s.set_name(&sender, &pushed);
+        }
+        let msg = Msg {
+            id: info.id.to_string(),
+            chat,
+            name: if info.source.is_from_me { String::new() } else { s.display(&sender, &pushed) },
+            from: sender,
+            text,
+            time: info.timestamp.as_secs(),
+            mine: info.source.is_from_me,
+        };
+        let new = match s.add(&msg, true) {
+            Ok(n) => n,
+            Err(e) => {
+                note!("store: add failed for {}: {e}", msg.chat);
+                failed = Some(e.to_string());
+                false
+            }
+        };
+        note!("message {} in {}: from me {}, {} chars, {}", msg.id, msg.chat, msg.mine, msg.text.chars().count(), if new { "kept" } else { "already known" });
+        if new {
+            news.push(msg);
+        }
+    }
+    note!("message batch: {} in the batch, {} new, not shown {:?}", batch.len(), news.len(), skipped);
+    flush(&mut s);
+    if let Err(e) = s.sync() {
+        note!("store: sync failed: {e}");
+        failed = failed.or(Some(e.to_string()));
+    }
+    let chats = s.chats();
+    drop(s);
+    for m in news {
+        sink.send(Event::Message(m));
+    }
+    sink.send(Event::Chats(chats));
+    if let Some(e) = failed {
+        return Err(e);
+    }
+
+    Ok(())
+}
+
+/// What the library asks of us before it tells the server a message or a
+/// history chunk arrived: that it is on our disk.
+struct Durable {
+    store: Arc<Mutex<Store>>,
+    out: Arc<Out>,
+    dir: PathBuf,
+}
+
+#[async_trait::async_trait]
+impl whatsapp_rust::InboundDurabilityHook for Durable {
+    async fn on_messages(&self, client: Arc<Client>, batch: &[whatsapp_rust::wacore::types::events::InboundMessage]) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        match keep_messages(&client, &self.store, &self.out, batch).await {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.out.send(Event::Notice(format!("salvataggio dei messaggi fallito: {e}")));
+                Err(e.into())
+            }
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl whatsapp_rust::HistorySyncCaptureHook for Durable {
+    async fn on_history_sync(&self, _client: Arc<Client>, message_id: &str, sync_type: Option<proto::message::HistorySyncType>, compressed: &[u8]) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let r = capture_chunk(&self.dir, message_id, compressed).and_then(|()| {
+            note!("history chunk {message_id} ({sync_type:?}, {} bytes) is on the disk", compressed.len());
+            keep_chunk(&self.store, &self.out, &self.dir, message_id, compressed)
+        });
+        if let Err(e) = &r {
+            note!("history chunk {message_id} not kept: {e}");
+            self.out.send(Event::Notice(format!("salvataggio della cronologia fallito: {e}")));
+        }
+        r.map_err(Into::into)
+    }
+}
+
+/// The chunks in `history/` that were saved but not kept (the program ended
+/// between the two) are kept now.
+fn replay_chunks(dir: &std::path::Path, store: &Mutex<Store>, out: &Out) {
+    let Ok(files) = std::fs::read_dir(dir.join("history")) else { return };
+    for f in files.flatten() {
+        let path = f.path();
+        let Some(id) = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".zlib")).map(str::to_string) else { continue };
+        if path.with_extension("done").exists() {
+            continue;
+        }
+        match std::fs::read(&path).map_err(|e| e.to_string()).and_then(|b| keep_chunk(store, out, dir, &id, &b).map_err(|e| e.to_string())) {
+            Ok(()) => note!("history chunk {id}: kept from the disk after a restart"),
+            Err(e) => note!("history chunk {id}: not kept: {e}"),
+        }
+    }
+}
+
+/// One history chunk, inflated and kept: the store written and synced, the
+/// chunk marked done.
+fn keep_chunk(store: &Mutex<Store>, out: &Out, dir: &std::path::Path, id: &str, compressed: &[u8]) -> std::io::Result<()> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    flate2::read::ZlibDecoder::new(compressed).read_to_end(&mut bytes)?;
+    let body = whatsapp_rust::waproto::codec::history_sync_decode(&bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+    let mut s = store.lock().unwrap();
+    let k = keep_history(&mut s, &body);
+    note!(
+        "history sync {id}: type {:?}, chunk {:?}, progress {:?}%: {} conversations, {} messages ({} kept, {} already known, {} without body, {} without id, skipped {:?}), {} status messages left out, {} push names, {} saved names, {} new lid-number pairs",
+        body.sync_type,
+        body.chunk_order,
+        body.progress,
+        k.conversations,
+        k.messages,
+        k.kept,
+        k.known,
+        k.no_body,
+        k.no_id,
+        k.skipped,
+        body.status_v3_messages.len(),
+        k.pushnames,
+        k.saved,
+        k.mappings
+    );
+    s.trim();
+    s.flush()?;
+    s.sync()?;
+    let (chats, numbers, with) = s.counts();
+    note!("store: {chats} chats, {numbers} of them with only a number, {with} with messages on disk");
+    out.send(Event::Chats(s.chats()));
+    drop(s);
+    std::fs::File::create(dir.join("history").join(format!("{}.done", id.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>())))?;
+    for chat in k.touched {
+        out.send(Event::Fresh(chat));
+    }
+    Ok(())
+}
+
+/// The history chunk as the phone sent it, kept in `history/` (written to a
+/// temporary file, synced, renamed, the directory synced) before the library
+/// says it arrived. It is kept: the store can be rebuilt from these.
+fn capture_chunk(dir: &std::path::Path, id: &str, compressed: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let h = dir.join("history");
+    std::fs::create_dir_all(&h)?;
+    let name: String = id.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    let path = h.join(format!("{name}.zlib"));
+    if path.exists() {
+        return Ok(());
+    }
+    let tmp = h.join(format!("{name}.part"));
+    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+    f.write_all(compressed)?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, &path)?;
+    std::fs::File::open(&h)?.sync_all()
+}
+
 async fn run(dir: PathBuf, mut cmds: UnboundedReceiver<Cmd>, out: Out) {
     out.send(Event::Connecting);
     let out = Arc::new(out);
@@ -523,14 +731,18 @@ async fn run(dir: PathBuf, mut cmds: UnboundedReceiver<Cmd>, out: Out) {
     names_tick.tick().await;
     let gov = Arc::new(Mutex::new(Governor::new()));
     let (sink, kept, limits) = (out.clone(), store.clone(), gov.clone());
+    let durable = Arc::new(Durable { store: store.clone(), out: out.clone(), dir: dir.clone() });
+    replay_chunks(&dir, &store, &out);
     let built = Bot::builder()
         .with_backend(db)
+        .with_inbound_durability_hook_arc(durable.clone())
+        .with_history_sync_capture_hook_arc(durable)
         .with_device_props(full_history_props())
         // Nothing the phone sends may be dropped for want of room: the default
         // keeps 256 events waiting and throws the newest away, and a history
         // is thousands of events.
         .with_event_delivery(EventDelivery::Ordered { capacity: 1 << 16 })
-        .on_event(move |ev, client| {
+        .on_event(move |ev, _client| {
             let (sink, store, gov) = (sink.clone(), kept.clone(), limits.clone());
             async move {
                 note!("library event: {:?}", ev.kind());
@@ -571,39 +783,7 @@ async fn run(dir: PathBuf, mut cmds: UnboundedReceiver<Cmd>, out: Out) {
                         }
                     }
                     Wa::HistorySync(h) => {
-                        let Some(body) = h.get() else {
-                            note!("history sync: type {}, chunk {:?}: could not be read", h.sync_type(), h.chunk_order());
-                            return;
-                        };
-                        let mut s = store.lock().unwrap();
-                        let k = keep_history(&mut s, body);
-                        note!(
-                            "history sync: type {:?} (session {:?}), chunk {:?}, progress {:?}%: {} conversations, {} messages ({} kept, {} already known, {} without body, {} without id, skipped {:?}), {} status messages left out, {} push names, {} saved names, {} new lid-number pairs",
-                            body.sync_type,
-                            h.peer_data_request_session_id(),
-                            h.chunk_order(),
-                            h.progress(),
-                            k.conversations,
-                            k.messages,
-                            k.kept,
-                            k.known,
-                            k.no_body,
-                            k.no_id,
-                            k.skipped,
-                            body.status_v3_messages.len(),
-                            k.pushnames,
-                            k.saved,
-                            k.mappings
-                        );
-                        s.trim();
-                        flush(&mut s);
-                        let (chats, numbers, with) = s.counts();
-                        note!("store: {chats} chats, {numbers} of them with only a number, {with} with messages on disk");
-                        sink.send(Event::Chats(s.chats()));
-                        drop(s);
-                        for chat in k.touched {
-                            sink.send(Event::Fresh(chat));
-                        }
+                        note!("history sync event: type {}, chunk {:?}, progress {:?} (kept by the capture hook before the receipt)", h.sync_type(), h.chunk_order(), h.progress());
                     }
                     Wa::ContactUpdate(u) => {
                         let a = &u.action;
@@ -623,82 +803,7 @@ async fn run(dir: PathBuf, mut cmds: UnboundedReceiver<Cmd>, out: Out) {
                         }
                     }
                     Wa::Messages(batch) => {
-                        // What the library knows of who is who, before the
-                        // store is locked: asking waits.
-                        let mut pairs = Vec::new();
-                        for m in batch.iter() {
-                            let src = &m.info.source;
-                            for j in [&src.chat, &src.sender] {
-                                if j.to_string().ends_with("@lid") {
-                                    if let Ok(Some(e)) = client.get_lid_pn_entry(j).await {
-                                        pairs.push((e.lid.to_string(), e.phone_number.to_string()));
-                                    }
-                                }
-                            }
-                            for alt in [&src.sender_alt, &src.recipient_alt].into_iter().flatten() {
-                                let other = if src.chat.to_string().ends_with("@lid") { &src.chat } else { &src.sender };
-                                if alt.to_string().ends_with("@s.whatsapp.net") && other.to_string().ends_with("@lid") && !src.is_group {
-                                    pairs.push((other.user.to_string(), alt.user.to_string()));
-                                }
-                            }
-                        }
-                        let mut s = store.lock().unwrap();
-                        for (lid, pn) in pairs {
-                            if s.learn_lid(&lid, &pn) {
-                                note!("learned that a lid is a phone number (from a message)");
-                            }
-                        }
-                        let mut news = Vec::new();
-                        let mut skipped = std::collections::BTreeMap::<&str, usize>::new();
-                        for m in batch.iter() {
-                            let info = &m.info;
-                            let chat = s.canon(&jid_str(&info.source.chat));
-                            if chat == "status@broadcast" || info.is_status_stanza {
-                                *skipped.entry("status").or_default() += 1;
-                                continue;
-                            }
-                            let text = match describe(&m.message) {
-                                Ok(t) => t,
-                                Err(why) => {
-                                    note!("message {} in {chat}: not shown ({why}), from me {}", info.id, info.source.is_from_me);
-                                    *skipped.entry(why).or_default() += 1;
-                                    continue;
-                                }
-                            };
-                            let sender = jid_str(&info.source.sender);
-                            let pushed = info.push_name.to_string();
-                            if !info.source.is_from_me {
-                                s.set_name(&sender, &pushed);
-                            }
-                            let msg = Msg {
-                                id: info.id.to_string(),
-                                chat,
-                                name: if info.source.is_from_me { String::new() } else { s.display(&sender, &pushed) },
-                                from: sender,
-                                text,
-                                time: info.timestamp.as_secs(),
-                                mine: info.source.is_from_me,
-                            };
-                            let new = match s.add(&msg, true) {
-                                Ok(n) => n,
-                                Err(e) => {
-                                    note!("store: add failed for {}: {e}", msg.chat);
-                                    false
-                                }
-                            };
-                            note!("message {} in {}: from me {}, {} chars, {}", msg.id, msg.chat, msg.mine, msg.text.chars().count(), if new { "kept" } else { "already known" });
-                            if new {
-                                news.push(msg);
-                            }
-                        }
-                        note!("message batch: {} in the batch, {} new, not shown {:?}", batch.len(), news.len(), skipped);
-                        flush(&mut s);
-                        let chats = s.chats();
-                        drop(s);
-                        for m in news {
-                            sink.send(Event::Message(m));
-                        }
-                        sink.send(Event::Chats(chats));
+                        note!("message batch event: {} messages, committed before the ack: {}", batch.len(), batch.hook_committed);
                     }
                     _ => {}
                 }
