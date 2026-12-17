@@ -168,6 +168,16 @@ impl Store {
         self.dirty = true;
     }
 
+    /// Names from the address book's export: `jid<TAB>name` lines, escaped as
+    /// the store's own files.
+    pub fn import_names(&mut self, text: &str) {
+        for line in text.lines() {
+            if let Some((jid, name)) = line.split_once('\t') {
+                self.set_name(&unescape(jid), &unescape(name));
+            }
+        }
+    }
+
     pub fn chat(&self, id: &str) -> Option<&Chat> {
         self.chats.get(id)
     }
@@ -255,6 +265,16 @@ mod tests {
 
     fn msg(id: &str, chat: &str, time: i64, text: &str, mine: bool) -> Msg {
         Msg { id: id.into(), chat: chat.into(), from: "39333@s.whatsapp.net".into(), name: "Anna".into(), text: text.into(), time, mine }
+    }
+
+    #[test]
+    fn the_address_books_names_are_taken() {
+        let d = dir("names");
+        let mut s = Store::open(&d).unwrap();
+        s.chat_mut("39333@s.whatsapp.net");
+        s.import_names("39333@s.whatsapp.net\tAnna Rossi\n39444@s.whatsapp.net\tBruno\nnot a line\n");
+        assert_eq!(s.chat("39333@s.whatsapp.net").unwrap().name, "Anna Rossi");
+        assert_eq!(s.name_of("39444@s.whatsapp.net"), "Bruno");
     }
 
     #[test]

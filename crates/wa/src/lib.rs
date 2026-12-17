@@ -41,6 +41,31 @@ pub fn dir() -> PathBuf {
     data.join("davide-apps/wa")
 }
 
+/// The names the address book (the contacts app) knows for numbers we have no
+/// name for; read again when the file changes.
+fn names_file(dir: &std::path::Path) -> PathBuf {
+    dir.parent().unwrap_or(dir).join("contacts/export/wa")
+}
+
+/// Takes the address book's names if its file changed since `seen`; true when
+/// it did.
+fn import_names(store: &Mutex<Store>, path: &std::path::Path, seen: &mut Option<std::time::SystemTime>) -> bool {
+    let Some(mtime) = std::fs::metadata(path).and_then(|m| m.modified()).ok() else { return false };
+    if *seen == Some(mtime) {
+        return false;
+    }
+    *seen = Some(mtime);
+    let Ok(text) = std::fs::read_to_string(path) else { return false };
+    let mut s = store.lock().unwrap();
+    s.import_names(&text);
+    flush(&mut s);
+    note!("names: read {} lines from {}", text.lines().count(), path.display());
+    true
+}
+
+/// How often the address book's file is looked at.
+const NAMES_EVERY: Duration = Duration::from_secs(180);
+
 /// Messages sent to the window when a chat is opened.
 const PAGE: usize = 80;
 
@@ -295,7 +320,11 @@ async fn run(dir: PathBuf, mut cmds: UnboundedReceiver<Cmd>, out: Out) {
             return out.send(Event::Notice(format!("sessione: {e}")));
         }
     };
+    let (names, mut names_seen) = (names_file(&dir), None);
+    import_names(&store, &names, &mut names_seen);
     out.send(Event::Chats(store.lock().unwrap().chats()));
+    let mut names_tick = tokio::time::interval(NAMES_EVERY);
+    names_tick.tick().await;
     let gov = Arc::new(Mutex::new(Governor::new()));
     let (sink, kept, limits) = (out.clone(), store.clone(), gov.clone());
     let built = Bot::builder()
@@ -418,6 +447,11 @@ async fn run(dir: PathBuf, mut cmds: UnboundedReceiver<Cmd>, out: Out) {
             _ = &mut main => {
                 note!("the library's loop ended");
                 return out.send(Event::Stopped);
+            }
+            _ = names_tick.tick() => {
+                if import_names(&store, &names, &mut names_seen) {
+                    out.send(Event::Chats(store.lock().unwrap().chats()));
+                }
             }
             cmd = cmds.recv() => {
                 let Some(cmd) = cmd else {
