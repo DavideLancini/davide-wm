@@ -12,7 +12,7 @@ use crate::textedit::{cells, wrap};
 use crate::theme;
 
 const SKIN: Skin = WHATSAPP;
-/// Font Awesome's warning triangle, in the title row when something is held
+/// Font Awesome's warning triangle, by the search field when something is held
 /// back or wrong.
 const WARN: char = '\u{f071}';
 /// A limit of ours, as opposed to `theme::ERROR`.
@@ -21,8 +21,7 @@ const LIMIT: Color = theme::rgb(0xf0a030);
 pub struct Layout {
     pub rail: Rect,
     pub rail_items: Vec<Rect>,
-    pub title: Rect,
-    pub filter: Option<Rect>,
+    pub filter: Rect,
     pub list: Rect,
     pub entry_h: i32,
     pub header: Rect,
@@ -43,11 +42,9 @@ pub fn layout(wa: &Wa, (w, h): (i32, i32), (cw, ch): (i32, i32)) -> Layout {
     let rw = rail_width(&tabs, cw);
     let lw = (LIST_COLS * cw).min((w - rw) / 3).max(14 * cw);
     let list_x = rw;
-    let title = (list_x, 0, lw, ch + 2 * PAD);
-    let field_h = ch + 4;
     let rail_items = (0..tabs.len() as i32).map(|k| (4, PAD + k * (ch + 16), rw - 8, ch + 12)).collect();
-    let filter = (wa.focus == Focus::Filter).then_some((list_x + PAD, title.3, lw - 2 * PAD, field_h));
-    let list_y = title.3 + filter.map_or(0, |f| f.3 + PAD);
+    let filter = search_rect(list_x, lw, ch);
+    let list_y = list_top(ch);
     let (rx, rwid) = (list_x + lw + 1, w - list_x - lw - 1);
     let header = (rx, 0, rwid, 2 * ch + 2 * PAD);
     let composer_h = COMPOSER_ROWS * ch + 4;
@@ -59,7 +56,6 @@ pub fn layout(wa: &Wa, (w, h): (i32, i32), (cw, ch): (i32, i32)) -> Layout {
     Layout {
         rail: (0, 0, rw, h),
         rail_items,
-        title,
         filter,
         list: (list_x, list_y, lw, h - list_y),
         entry_h: 2 * ch + 12,
@@ -242,16 +238,6 @@ pub fn draw(c: &mut Canvas, g: &mut Glyphs, wa: &Wa, size: (i32, i32), focused: 
     c.fill(l.list.0 + l.list.2, 0, 1, h, theme::LINE);
 
     let alert = wa.indicator(std::time::Instant::now()).map(|(level, text)| (if level == Level::Limit { LIMIT } else { theme::ERROR }, text));
-    let (title, tcolor) = match &alert {
-        Some((colour, text)) => (text.as_str(), *colour),
-        None => ("WhatsApp", theme::FG),
-    };
-    let mut title_x = l.title.0 + PAD;
-    if alert.is_some() {
-        glyph(c, g, WARN, (title_x, PAD, ch), ch * 3 / 4, tcolor);
-        title_x += ch + 4;
-    }
-    g.draw_text(c, (title_x, PAD), title, ((l.title.0 + l.title.2 - PAD - title_x) / cw).max(1) as usize, tcolor, true);
     for (k, (t, r)) in wa.tabs().iter().zip(&l.rail_items).enumerate() {
         if k == wa.folder {
             c.fill_round(r.0, r.1, r.2, r.3, RADIUS, corner::ALL, SKIN.selected);
@@ -268,8 +254,13 @@ pub fn draw(c: &mut Canvas, g: &mut Glyphs, wa: &Wa, size: (i32, i32), focused: 
             g.draw_text(c, (bx + cw / 2, ty + 1), &badge, usize::MAX, theme::BG, true);
         }
     }
-    if let Some(f) = l.filter {
-        wa.filter.draw_round_in(c, g, f, focused, "cerca una chat…", SKIN.accent);
+    let f = l.filter;
+    wa.filter.draw_round_in(c, g, f, focused && wa.focus == Focus::Filter, "cerca una chat…", SKIN.accent);
+    if let Some((colour, _)) = &alert {
+        // The state of the connection, at the field's end; the header says it in words.
+        let d = f.3 - 4;
+        c.fill(f.0 + f.2 - d - 4, f.1 + 2, d + 2, d, theme::FIELD);
+        glyph(c, g, WARN, (f.0 + f.2 - d - 3, f.1 + 2, d), d * 3 / 4, *colour);
     }
     let shown = wa.visible();
     let entries = (l.list.3 / l.entry_h).max(1) as usize;

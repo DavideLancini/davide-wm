@@ -21,7 +21,7 @@ const TITLE: &str = "WhatsApp";
 const TEXT_TYPES: [&str; 3] = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING"];
 /// "typing…" is told at most this often.
 const TYPING_EVERY: Duration = Duration::from_secs(4);
-/// A limit or a failure stays in the title at least this long, a failure to
+/// A limit or a failure stays shown at least this long, a failure to
 /// send this long.
 const SHOWN: Duration = Duration::from_secs(2);
 const FAILURE_SHOWN: Duration = Duration::from_secs(30);
@@ -54,7 +54,7 @@ pub enum Step {
     Stopped,
 }
 
-/// How serious what the title row says is: orange is a limit of ours, red is
+/// How serious what the indicator says is: orange is a limit of ours, red is
 /// something that does not work.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Level {
@@ -66,7 +66,7 @@ pub enum Level {
 struct Held {
     what: String,
     refused: bool,
-    /// When the wait ends, and until when it stays in the title.
+    /// When the wait ends, and until when it stays shown.
     ready: Instant,
     shown: Instant,
 }
@@ -162,7 +162,7 @@ impl Wa {
             .collect()
     }
 
-    /// What the title row says instead of "WhatsApp", if something is
+    /// What the connection's symbol and the header's second line say, if something is
     /// blocked, limited or wrong at `now`: the most serious first.
     pub(crate) fn indicator(&self, now: Instant) -> Option<(Level, String)> {
         let left = |t: Instant| t.saturating_duration_since(now);
@@ -189,7 +189,7 @@ impl Wa {
         (oldest > SLOW_SEND).then(|| (Level::Limit, format!("invio in corso da {} s", oldest.as_secs())))
     }
 
-    /// Something in the title row changes with time.
+    /// Something in the indicator changes with time.
     fn timed(&self) -> bool {
         self.held.is_some() || self.ban.is_some() || self.failure.is_some() || !self.sending.is_empty()
     }
@@ -311,7 +311,7 @@ impl Program for Wa {
         }
     }
 
-    /// Once a second while the title row counts something down.
+    /// Once a second while the indicator counts something down.
     fn tick_every(&self) -> Option<Duration> {
         self.timed().then_some(Duration::from_secs(1))
     }
@@ -380,10 +380,8 @@ impl Client<Wa> {
         let l = self.wa_layout(i);
         let (cols, rows) = Editor::cells_in(cell, l.composer.2, l.composer.3);
         self.app.composer.set_size(cols, rows);
-        if let Some(f) = l.filter {
-            let (cols, rows) = Editor::cells_in(cell, f.2, f.3);
-            self.app.filter.set_size(cols, rows);
-        }
+        let (cols, rows) = Editor::cells_in(cell, l.filter.2, l.filter.3);
+        self.app.filter.set_size(cols, rows);
     }
 
     fn wa_damage(&self, s: &mut State, i: usize) {
@@ -579,7 +577,9 @@ impl Client<Wa> {
         let t = &mut self.app;
         let mut cmds = Vec::new();
         // Ctrl+Tab: the next folder (Ctrl+Shift+Tab: the one before).
-        if ctrl && matches!(sym, key::TAB | key::ISO_LEFT_TAB) {
+        if ctrl && base == Some(0x6b) {
+            t.focus = Focus::Filter;
+        } else if ctrl && matches!(sym, key::TAB | key::ISO_LEFT_TAB) {
             let n = t.tabs().len();
             let k = if shift || sym == key::ISO_LEFT_TAB { (t.folder + n - 1) % n } else { (t.folder + 1) % n };
             t.set_folder(k);
@@ -595,10 +595,9 @@ impl Client<Wa> {
                     }
                 }
                 key::ESCAPE => {
-                    if !t.filter.text().is_empty() {
-                        t.filter = Editor::new();
-                        t.picked = 0;
-                    } else if t.open.is_some() {
+                    t.filter = Editor::new();
+                    t.picked = 0;
+                    if t.open.is_some() {
                         t.focus = Focus::Composer;
                     }
                 }
@@ -719,14 +718,16 @@ impl Client<Wa> {
                 return self.wa_damage(s, i);
             }
         }
-        let target = match self.app.focus {
-            Focus::Filter => l.filter,
-            Focus::Composer => self.app.open.is_some().then_some(l.composer),
-        };
-        let Some((rx, ry, rw, rh)) = target else { return };
-        if !crate::chatui::contains((rx, ry, rw, rh), x, y) {
+        // A click in the search field or the composer gives it the keys.
+        let (rx, ry) = if crate::chatui::contains(l.filter, x, y) {
+            self.app.focus = Focus::Filter;
+            (l.filter.0, l.filter.1)
+        } else if self.app.open.is_some() && crate::chatui::contains(l.composer, x, y) {
+            self.app.focus = Focus::Composer;
+            (l.composer.0, l.composer.1)
+        } else {
             return;
-        }
+        };
         let now = Instant::now();
         let double = self.mouse.clicks.0 == 1 && self.mouse.clicks.1.is_some_and(|t| now.duration_since(t) < Duration::from_millis(400));
         self.mouse.clicks = (if double { 2 } else { 1 }, Some(now));
@@ -742,7 +743,7 @@ impl Client<Wa> {
             let l = self.wa_layout(i);
             let cell = self.cell();
             let (bx, by) = match self.app.focus {
-                Focus::Filter => l.filter.map_or((0, 0), |f| (f.0, f.1)),
+                Focus::Filter => (l.filter.0, l.filter.1),
                 Focus::Composer => (l.composer.0, l.composer.1),
             };
             if self.wa_editor().drag(cell, x - bx as f64, y - by as f64) {
@@ -792,7 +793,7 @@ mod tests {
     }
 
     #[test]
-    fn the_title_row_says_what_is_held_back() {
+    fn the_indicator_says_what_is_held_back() {
         let now = Instant::now();
         let mut w = Wa::default();
         assert_eq!(w.indicator(now), None);

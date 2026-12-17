@@ -9,9 +9,9 @@ Needs the phone. The first time takes the QR code; everything after is on this d
 5. Write a message, Enter: it arrives on the other side; Shift+Enter makes a new line. Check the phone shows it as sent from this device.
 6. Someone writes to you: it appears in the open chat (and in the list for the others, with the unread count) and the phone still rings (the client never says "online" on its own).
 7. Read marks: they go out only when this window has the keyboard and the chat is open; a chat opened in the background stays unread on the phone.
-8. Alt+Up/Down, Esc, Page Up/Down, the wheel, copy and paste in the composer.
+8. The search field is always there: with a chat open click it or press Ctrl+K, type, Esc clears it and goes back to the composer. Alt+Up/Down, Esc, Page Up/Down, the wheel, copy and paste in the composer.
 9. Close the window, wait 30 s, open it again: no QR, the chats are there at once.
-10. Title row of the list: it says "WhatsApp" when all is well. With a warning triangle in orange it says something is limited (a message held back by the governor, "invio in corso da N s" if a send is slow); in red something is wrong (offline, a number suspended with a countdown, a message that was not sent). Try: switch the network off and send, the text must come back in the composer with the reason.
+10. Indicator: no triangle at the end of the search field when all is well. In orange it says something is limited (a message held back by the governor, "invio in corso da N s" if a send is slow), in red that something is wrong; the words are in the header's second line (offline, a number suspended with a countdown, a message that was not sent). Try: switch the network off and send, the text must come back in the composer with the reason.
 11. Send many messages quickly (hold Enter with text): after about 20 in a minute the window says to wait; nothing is sent in a burst.
 12. Ctrl+Shift+L unlinks the device (the phone's list loses it).
 
