@@ -172,6 +172,9 @@ pub enum Cmd {
     Typing(String),
     /// Pin, silence, archive or mark a chat: the phone's list changes too.
     Chat { chat: String, act: ChatAct },
+    /// Ask the server for the chat flags and the contacts' names again (a
+    /// snapshot of the phone's app state: pins, silences, archives, names).
+    Resync,
     /// Disconnect and forget the pairing.
     LogOut,
 }
@@ -186,6 +189,7 @@ impl Cmd {
             Cmd::Read(c) => format!("Read {c}"),
             Cmd::Typing(c) => format!("Typing {c}"),
             Cmd::Chat { chat, act } => format!("Chat {chat} {act:?}"),
+            Cmd::Resync => "Resync".into(),
             Cmd::LogOut => "LogOut".into(),
         }
     }
@@ -1145,6 +1149,19 @@ async fn handle(cmd: Cmd, client: Arc<Client>, store: Arc<Mutex<Store>>, gov: Ar
                 }
                 Err(e) => {
                     out.send(Event::Notice(format!("azione sulla chat non riuscita: {e}")));
+                }
+            }
+        }
+        Cmd::Resync => {
+            if let Err(reason) = allow(&gov, Kind::Lookup, false, &out).await {
+                return out.send(Event::Notice(format!("risincronizzazione: {reason}")));
+            }
+            use whatsapp_rust::{AppStateResyncMode, WAPatchName};
+            out.send(Event::Limit { what: "stato della chat dal telefono".into(), wait_ms: 8000, refused: false });
+            match call("resync_app_state", "", client.resync_app_state([WAPatchName::Regular, WAPatchName::CriticalUnblockLow], AppStateResyncMode::Snapshot)).await {
+                Ok(report) => note!("resync: synced {:?}, not synced {:?}", report.synced, report.unsynced().collect::<Vec<_>>()),
+                Err(e) => {
+                    out.send(Event::Notice(format!("risincronizzazione non riuscita: {e}")));
                 }
             }
         }

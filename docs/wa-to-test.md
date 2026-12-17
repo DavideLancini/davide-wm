@@ -24,6 +24,8 @@ Sending was checked on the real account on 2026-12-17 (the log showed verdict No
 
 16. `davide-wm msg wa-check` prints the counts of the store; `~/.local/share/davide-apps/wa/backup/` has one folder a day (last 7). Open a chat that shows no messages: the header says "cronologia dal telefono" (orange) and `wa.log` has `call fetch_message_history` and, if the phone answers, `history sync ... type ON_DEMAND`. Tell what the log shows.
 
+17. Pinned chats lead the list with the pin; silenced ones show the bell; the Archiviate folder holds the archived. If they are missing (they came with the first pairing and were not applied then), Ctrl+Shift+R asks the phone again: a few seconds later they appear, and so do the saved names. Right button on a chat: Segna come letta/non letta, Fissa/Non fissare, Silenzia/Attiva le notifiche, Archivia/Estrai (Ctrl+U/P/M/E): the phone follows (tell me if it does not).
+
 If something does not work, `~/.local/share/davide-apps/wa/wa.log` says what was asked, what the governor and the library answered and how long it took (no message texts).
 
 Known gaps: media (shown as 📷 Foto, 🎤 Messaggio vocale…), replies, reactions, voice, calls, group members, notifications, the profile pictures.

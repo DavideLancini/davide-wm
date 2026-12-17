@@ -730,6 +730,10 @@ impl Client<Wa> {
         if ctrl && base == Some(0x71) {
             return self.wa_close(s, i);
         }
+        if ctrl && shift && base == Some(0x72) {
+            self.wa_send(Cmd::Resync);
+            return;
+        }
         if ctrl && shift && base == Some(0x6c) {
             self.wa_send(Cmd::LogOut);
             return;
