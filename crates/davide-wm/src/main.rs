@@ -2322,7 +2322,7 @@ impl App {
         if std::mem::take(&mut self.wa_open) {
             if self.state.apps.is_none() {
                 log!("wa: the apps are not running");
-            } else if let Some(Err(e)) = self.with_apps(|a, s| Some(a.open_wa(s))) {
+            } else if let Some(Err(e)) = self.with_apps(|a, s| Some(a.open_wa(s, true))) {
                 log!("wa: {e}");
             }
         }

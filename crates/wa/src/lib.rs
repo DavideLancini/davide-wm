@@ -120,6 +120,26 @@ fn full_history_props() -> whatsapp_rust::wacore::store::device::DevicePropsOver
     DevicePropsOverride::new().with_platform_type(PlatformType::UWP).with_require_full_sync(true).with_history_sync_config(config)
 }
 
+/// Whether the connection is to be started with the session: only for a paired
+/// account, and not if it was started four times in the last ten minutes
+/// (a session that keeps restarting must not reconnect each time).
+pub fn autostart() -> bool {
+    let dir = dir();
+    if !dir.join("whatsapp.db").exists() {
+        return false;
+    }
+    let path = dir.join("starts");
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let mut recent: Vec<u64> = std::fs::read_to_string(&path).unwrap_or_default().lines().filter_map(|l| l.parse().ok()).filter(|t| now.saturating_sub(*t) < 600).collect();
+    if recent.len() >= 4 {
+        note!("autostart: {} starts in ten minutes, not connecting by itself", recent.len());
+        return false;
+    }
+    recent.push(now);
+    let _ = std::fs::write(path, recent.iter().map(|t| format!("{t}\n")).collect::<String>());
+    true
+}
+
 /// Messages sent to the window when a chat is opened.
 const PAGE: usize = 80;
 

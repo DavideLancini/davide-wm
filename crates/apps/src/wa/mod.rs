@@ -4,6 +4,9 @@
 //! person does (open a chat, write, look at the new messages).
 
 mod draw;
+pub mod service;
+
+pub use ::wa::autostart;
 
 use std::time::{Duration, Instant};
 
@@ -17,6 +20,7 @@ use crate::keyboard::mods;
 use crate::textedit::{Editor, Effect};
 
 const APP_ID: &str = "davide-wa";
+const APP_NAME: &str = "WhatsApp Beta";
 const TITLE: &str = "WhatsApp";
 const TEXT_TYPES: [&str; 3] = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING"];
 /// "typing…" is told at most this often.
@@ -79,8 +83,20 @@ pub struct Window {
     pending: (i32, i32),
 }
 
-/// A window to open.
-pub struct Open;
+/// Wanted: a window, or only the connection (the start of the session).
+pub struct Open {
+    pub window: bool,
+}
+
+/// What wa asks the bus to show.
+pub enum Notice {
+    Show { key: u64, title: String, body: String },
+    Withdraw(u64),
+}
+
+/// A message older than this when it arrives (the server's backlog after a
+/// long absence) does not ring.
+const FRESH: i64 = 600;
 
 /// Where the keys go.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -124,11 +140,14 @@ pub struct Wa {
     /// The window has the keyboard.
     active: bool,
     typing: Option<Instant>,
+    notices: Vec<Notice>,
+    /// The chats with a notification, by key (their place here).
+    notified: Vec<String>,
 }
 
 impl Default for Wa {
     fn default() -> Wa {
-        Wa { windows: Vec::new(), backend: None, step: Step::Starting, notice: None, failure: None, drafts: Vec::new(), held: None, ban: None, sending: Vec::new(), chats: Vec::new(), open: None, msgs: Vec::new(), list_top: 0, folder: 0, filter: Editor::new(), picked: 0, focus: Focus::Filter, scroll: 0, asked: None, composer: Editor::new(), active: false, typing: None }
+        Wa { windows: Vec::new(), backend: None, step: Step::Starting, notice: None, failure: None, drafts: Vec::new(), held: None, ban: None, sending: Vec::new(), chats: Vec::new(), open: None, msgs: Vec::new(), list_top: 0, folder: 0, filter: Editor::new(), picked: 0, focus: Focus::Filter, scroll: 0, asked: None, composer: Editor::new(), active: false, typing: None, notices: Vec::new(), notified: Vec::new() }
     }
 }
 
@@ -138,6 +157,36 @@ pub(crate) fn name_of(jid: &str) -> String {
 }
 
 impl Wa {
+    pub fn take_notices(&mut self) -> Vec<Notice> {
+        std::mem::take(&mut self.notices)
+    }
+
+    /// The key of a chat's notification.
+    fn key_of(&mut self, chat: &str) -> u64 {
+        match self.notified.iter().position(|c| c == chat) {
+            Some(k) => k as u64,
+            None => {
+                self.notified.push(chat.to_string());
+                self.notified.len() as u64 - 1
+            }
+        }
+    }
+
+    /// A new message rings unless it is ours, old, from a muted or archived
+    /// chat, or in the chat the person is looking at.
+    fn announce(&mut self, m: &Message, now: i64) {
+        let chat = self.chats.iter().find(|c| c.id == m.chat);
+        let seen = !self.windows.is_empty() && self.active && self.open.as_deref() == Some(m.chat.as_str());
+        if m.mine || seen || now - m.time > FRESH || chat.is_some_and(|c| c.muted || c.archived) {
+            return;
+        }
+        let title = chat.map_or_else(|| name_of(&m.chat), |c| c.name.clone());
+        let who = if chat.is_some_and(|c| c.group) && !m.name.is_empty() { format!("{}: ", m.name) } else { String::new() };
+        let body: String = format!("{who}{}", m.text.replace('\n', " ")).chars().take(200).collect();
+        let key = self.key_of(&m.chat);
+        self.notices.push(Notice::Show { key, title, body });
+    }
+
     /// The folders' names and how many chats in each have news.
     pub(crate) fn tabs(&self) -> Vec<(String, u32)> {
         let news = |f: &dyn Fn(&Chat) -> bool| self.chats.iter().filter(|c| c.unread > 0 && f(c)).count() as u32;
@@ -264,12 +313,14 @@ impl Program for Wa {
         self.windows.iter().find(|w| w.surface == surface).map(|w| w.size)
     }
 
+    /// A window, or the connection of a paired account: messages keep
+    /// coming (and are kept) with no window.
     fn busy(&self) -> bool {
-        !self.windows.is_empty()
+        !self.windows.is_empty() || (self.backend.is_some() && matches!(self.step, Step::Ready | Step::Offline | Step::Starting | Step::Paired))
     }
 
-    fn request(c: &mut Client<Wa>, _: Open) {
-        c.open_wa();
+    fn request(c: &mut Client<Wa>, open: Open) {
+        c.open_wa(open.window);
     }
 
     fn configure(c: &mut Client<Wa>, s: &mut State, i: usize, serial: u32) {
@@ -343,20 +394,21 @@ impl Program for Wa {
 }
 
 impl Client<Wa> {
-    /// The window; there is only ever one.
-    pub fn open_wa(&mut self) {
-        if !self.app.windows.is_empty() {
-            return;
-        }
-        let (surface, xdg, toplevel) = self.new_toplevel(APP_ID, None);
-        self.send(Msg::new(toplevel, xdg_toplevel::req::SET_TITLE).str(TITLE));
-        self.send(Msg::new(surface, wl_surface::req::COMMIT));
+    /// The connection, started if it is not; and, if wanted, the window
+    /// (there is only ever one).
+    pub fn open_wa(&mut self, window: bool) {
         if self.app.backend.is_none() {
             match self.start_wa() {
                 Ok(()) => self.app.step = Step::Starting,
                 Err(e) => self.app.notice = Some(format!("non parte: {e}")),
             }
         }
+        if !window || !self.app.windows.is_empty() {
+            return;
+        }
+        let (surface, xdg, toplevel) = self.new_toplevel(APP_ID, None);
+        self.send(Msg::new(toplevel, xdg_toplevel::req::SET_TITLE).str(TITLE));
+        self.send(Msg::new(surface, wl_surface::req::COMMIT));
         note!("window: opened");
         self.app.windows.push(Window { surface, xdg, toplevel, size: (0, 0), pending: (0, 0) });
         self.flush();
@@ -392,6 +444,11 @@ impl Client<Wa> {
     }
 
     fn wa_send(&mut self, cmd: Cmd) {
+        if let Cmd::Open(chat) | Cmd::Read(chat) = &cmd {
+            if let Some(k) = self.app.notified.iter().position(|c| c == chat) {
+                self.app.notices.push(Notice::Withdraw(k as u64));
+            }
+        }
         if matches!(cmd, Cmd::Send { .. }) {
             self.app.sending.push(Instant::now());
             self.arm();
@@ -443,7 +500,22 @@ impl Client<Wa> {
         let w = self.app.windows.remove(i);
         self.destroy_toplevel(s, (w.surface, w.xdg, w.toplevel));
         if self.app.windows.is_empty() {
-            self.app = Wa::default();
+            // The window's state goes; the connection and the chats stay.
+            let t = &mut self.app;
+            *t = Wa { backend: t.backend.take(), step: std::mem::replace(&mut t.step, Step::Starting), chats: std::mem::take(&mut t.chats), notices: std::mem::take(&mut t.notices), notified: std::mem::take(&mut t.notified), ban: t.ban, notice: t.notice.take(), ..Wa::default() };
+        }
+    }
+
+    /// A notification was clicked: the window, on that chat.
+    pub(crate) fn wa_notice(&mut self, s: &mut State, key: u64) {
+        let Some(chat) = self.app.notified.get(key as usize).cloned() else { return };
+        self.open_wa(true);
+        for cmd in self.app.open_chat(&chat) {
+            self.wa_send(cmd);
+        }
+        if let Some(i) = (!self.app.windows.is_empty()).then_some(0) {
+            self.wa_resize_editor(i);
+            self.wa_damage(s, i);
         }
     }
 
@@ -532,6 +604,8 @@ impl Client<Wa> {
                     }
                 }
                 Event::Message(m) => {
+                    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+                    t.announce(&m, now);
                     if t.open.as_deref() == Some(m.chat.as_str()) {
                         if t.scroll > 0 {
                             t.scroll += 1;
@@ -837,6 +911,25 @@ mod tests {
     }
 
     #[test]
+    fn a_message_rings_unless_it_is_ours_old_muted_or_in_view() {
+        let now = 1_764_590_400;
+        let mut w = Wa::default();
+        w.chats = vec![chat("1@s.whatsapp.net", "Anna", now, "x", 0), Chat { muted: true, ..chat("2@s.whatsapp.net", "Bruno", now, "x", 0) }];
+        let shown = |w: &Wa| w.notices.iter().filter(|n| matches!(n, Notice::Show { .. })).count();
+        w.announce(&msg("a", "1@s.whatsapp.net", "1@s.whatsapp.net", "Anna", now, "ciao", false), now);
+        assert_eq!(shown(&w), 1);
+        w.announce(&msg("b", "1@s.whatsapp.net", "", "", now, "mio", true), now);
+        w.announce(&msg("c", "2@s.whatsapp.net", "2@s.whatsapp.net", "Bruno", now, "muto", false), now);
+        w.announce(&msg("d", "1@s.whatsapp.net", "1@s.whatsapp.net", "Anna", now - 3600, "vecchio", false), now);
+        assert_eq!(shown(&w), 1);
+        // The chat open and looked at: no ring.
+        w.windows.push(Window { surface: 1, xdg: 2, toplevel: 3, size: (1, 1), pending: (0, 0) });
+        (w.open, w.active) = (Some("1@s.whatsapp.net".into()), true);
+        w.announce(&msg("e", "1@s.whatsapp.net", "1@s.whatsapp.net", "Anna", now, "visto", false), now);
+        assert_eq!(shown(&w), 1);
+    }
+
+    #[test]
     fn the_indicator_says_what_is_held_back() {
         let now = Instant::now();
         let mut w = Wa::default();
@@ -867,7 +960,7 @@ mod tests {
         let mut a = Client::with_stream(ours, Wa::default()).unwrap();
         (a.compositor, a.wm_base, a.shm) = (100, 101, 102);
         let mut s = State::default();
-        a.request(Open);
+        a.request(Open { window: true });
         let surface = a.app.windows[0].surface;
         a.app.set_pending(a.app.windows[0].toplevel, (1100, 760));
         a.wa_configure(&mut s, 0, 1);

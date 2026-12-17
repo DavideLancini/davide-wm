@@ -21,6 +21,7 @@ use apps::tg::service::TgBus;
 use apps::tg::{Open, Tg};
 use apps::contacts::{Contacts, Open as OpenContacts};
 use apps::mail::{Mail, Open as OpenMail};
+use apps::wa::service::WaBus;
 use apps::wa::{Open as OpenWa, Wa};
 use render::Renderer;
 
@@ -107,7 +108,13 @@ impl Apps {
             }
         }
         let host = Host::new(Client::with_stream(ours, Files::default())?, services, true)?;
-        Ok(Apps { files: Slot { host, client }, tg: None, wa: None, contacts: None, mail: None, buried: Vec::new(), poisoned: Cell::new(false) })
+        let mut apps = Apps { files: Slot { host, client }, tg: None, wa: None, contacts: None, mail: None, buried: Vec::new(), poisoned: Cell::new(false) };
+        if bus && apps::wa::autostart() {
+            if let Err(e) = apps.open_wa(s, false) {
+                log!("wa: {e}");
+            }
+        }
+        Ok(apps)
     }
 
     /// Starts tg if it is not running, and asks it for its window.
@@ -129,15 +136,22 @@ impl Apps {
         Ok(())
     }
 
-    /// Starts wa if it is not running, and asks it for its window.
-    pub fn open_wa(&mut self, s: &mut State) -> io::Result<()> {
+    /// Starts wa if it is not running (its connection stays up with no
+    /// window), and asks it for its window if `window`.
+    pub fn open_wa(&mut self, s: &mut State, window: bool) -> io::Result<()> {
         if self.wa.is_none() {
             let (ours, client) = connect(s)?;
-            let host = Host::new(Client::with_stream(ours, Wa::default())?, Vec::new(), true)?;
+            let mut services: Vec<Box<dyn Service<Wa>>> = Vec::new();
+            match WaBus::start() {
+                Ok(Some(b)) => services.push(Box::new(b)),
+                Ok(None) => {}
+                Err(e) => log!("wa: no session bus ({e})"),
+            }
+            let host = Host::new(Client::with_stream(ours, Wa::default())?, services, true)?;
             self.wa = Some(Slot { host, client });
         }
         if let Some(w) = &mut self.wa {
-            w.host.client.request(OpenWa);
+            w.host.client.request(OpenWa { window });
         }
         Ok(())
     }

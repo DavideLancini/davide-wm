@@ -20,6 +20,8 @@ Needs the phone. The first time takes the QR code; everything after is on this d
 
 Sending was checked on the real account on 2026-12-17 (the log showed verdict Now, call ok, server ack without error); the governor's limits stay as they are.
 
+15. Close the window and leave wa: a message sent to you from the phone makes a notification (not for muted or archived chats), a click opens the window on that chat; `ps -o rss` of davide-wm barely changes with the window closed. After a restart of the compositor wa connects by itself (the log shows `start in` with no window).
+
 If something does not work, `~/.local/share/davide-apps/wa/wa.log` says what was asked, what the governor and the library answered and how long it took (no message texts).
 
 Known gaps: media (shown as 📷 Foto, 🎤 Messaggio vocale…), replies, reactions, voice, calls, group members, notifications, the profile pictures.
