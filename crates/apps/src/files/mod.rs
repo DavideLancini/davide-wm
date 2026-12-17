@@ -2020,6 +2020,23 @@ impl Program for Files {
         !self.windows.is_empty() || !self.ops.is_empty()
     }
 
+    /// The folder and the file under the cursor; a chooser does not come back.
+    fn snapshot(&self, window: usize) -> Option<String> {
+        let w = self.windows.get(window).filter(|w| w.chooser.is_none())?;
+        let under = w.shown.get(w.cursor).and_then(|k| w.items.get(*k)).map(|it| it.entry.name.to_string_lossy().into_owned()).unwrap_or_default();
+        Some(format!("{}\n{under}", w.dir.display()))
+    }
+
+    fn restore(c: &mut Client<Files>, state: &str) {
+        let (dir, name) = state.split_once('\n').unwrap_or((state, ""));
+        c.open_files(PathBuf::from(dir), (!name.is_empty()).then(|| OsString::from(name)));
+    }
+
+    /// A copy or a move in progress would be cut off.
+    fn working(&self) -> bool {
+        !self.ops.is_empty()
+    }
+
     fn request(c: &mut Client<Files>, r: Request) {
         match r {
             Request::Show(dir, select) => c.open_files(dir, select),
