@@ -57,6 +57,17 @@ pub const WHATSAPP: Skin = Skin { accent: rgb(0x25d366), selected: rgb(0x1f4a3c)
 /// The address book's violet, on the same dark ground.
 pub const CONTACTS: Skin = Skin { accent: rgb(0xb388ff), selected: rgb(0x3a2f5c), bubble_out: rgb(0x4a3a7a), bubble_selected: rgb(0x5b49a0), dim_out: rgb(0xcbb8f5) };
 
+/// The list's search field: at the top of the list column, always there (the
+/// list has no title above it), in both apps.
+pub fn search_rect(list_x: i32, list_w: i32, ch: i32) -> Rect {
+    (list_x + PAD, PAD, list_w - 2 * PAD, ch + 4)
+}
+
+/// Where the list's entries start, under the search field.
+pub fn list_top(ch: i32) -> i32 {
+    PAD + (ch + 4) + PAD
+}
+
 pub fn contains((x, y, w, h): Rect, px: f64, py: f64) -> bool {
     px >= x as f64 && py >= y as f64 && px < (x + w) as f64 && py < (y + h) as f64
 }
