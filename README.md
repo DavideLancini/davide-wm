@@ -606,7 +606,9 @@ davide-wm/
 | Item | Kind | Notes |
 |------|------|-------|
 | tg phases | feature | From davide-apps: 3. cache, sponsored messages, chats beyond 200; 4. save received files through the chooser (sending is done, 2026-12-13); 5. forum topics, reactions, pinned messages, members; 6. sending stickers and GIFs, playing video inline, animated stickers (ADR-056; voice done 2026-12-13, static stickers, previews and the emoji panel 2026-12-14). Not done, and why: calls, video calls and screen sharing in calls (Telegram's call protocol is `tgcalls`, a large C++ library on top of WebRTC, which this machine does not have and which does not fit a 5 MB app; they would be a library loaded with `dlopen` only during a call, ADR-056, and PipeWire for the screen). |
-| Mail client | feature, on hold | Its own app in `crates/apps` (plan kept from davide-apps). |
+| Contacts app | feature, next app | A small app like the others (2026-12-17): one address book, synced with Google Contacts, with WhatsApp (the `wa` app's contacts and names), with Telegram (the `tg` app's) and later with the mail client; first, because wa and tg show numbers where a name is known elsewhere, and mail needs it for addresses. Protocol: CardDAV or the Google People API for Google; the others come from the apps' own back ends. |
+| Mail client | feature, after contacts | Its own app in `crates/apps`, on the usual protocols (IMAP and SMTP) for Gmail, Outlook and iCloud (OAuth2 for the first two, an app password for iCloud), addresses from the contacts app. Plan kept from davide-apps. |
+| wa phases | feature | From the first version (2026-12-17): the limit and failure indicator, a full log (`wa.log`), contact names and the `@lid` identities merged, media, replies, reactions, voice, notifications, calls last. |
 | Screenshot folder | decision | `config::SCREENSHOT_DIR` is `~/Screenshots`; to be moved, folder not chosen yet. |
 | Smaller screenshots | improvement | Fixed-Huffman deflate makes a photo-heavy full screen about 10 MB (a good encoder: about 3 MB): add dynamic Huffman blocks and a PNG row filter. |
 | Move and resize floating windows with Main+drag | feature, deferred | |
