@@ -11,7 +11,10 @@ Needs the phone. The first time takes the QR code; everything after is on this d
 7. Read marks: they go out only when this window has the keyboard and the chat is open; a chat opened in the background stays unread on the phone.
 8. Alt+Up/Down, Esc, Page Up/Down, the wheel, copy and paste in the composer.
 9. Close the window, wait 30 s, open it again: no QR, the chats are there at once.
-10. Send many messages quickly (hold Enter with text): after about 20 in a minute the window says to wait; nothing is sent in a burst.
-11. Ctrl+Shift+L unlinks the device (the phone's list loses it).
+10. Title row of the list: it says "WhatsApp" when all is well. With a warning triangle in orange it says something is limited (a message held back by the governor, "invio in corso da N s" if a send is slow); in red something is wrong (offline, a number suspended with a countdown, a message that was not sent). Try: switch the network off and send, the text must come back in the composer with the reason.
+11. Send many messages quickly (hold Enter with text): after about 20 in a minute the window says to wait; nothing is sent in a burst.
+12. Ctrl+Shift+L unlinks the device (the phone's list loses it).
+
+If something does not work, `~/.local/share/davide-apps/wa/wa.log` says what was asked, what the governor and the library answered and how long it took (no message texts).
 
 Known gaps: media (shown as 📷 Foto, 🎤 Messaggio vocale…), replies, reactions, voice, calls, group members, notifications, the profile pictures.

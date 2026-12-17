@@ -4,7 +4,7 @@
 
 use ::wa::{Chat, Msg};
 
-use super::{Focus, Step, Wa};
+use super::{Focus, Level, Step, Wa};
 use crate::canvas::{corner, Canvas, Color};
 use crate::chatui::*;
 use crate::glyphs::Glyphs;
@@ -12,6 +12,11 @@ use crate::textedit::{cells, wrap};
 use crate::theme;
 
 const SKIN: Skin = WHATSAPP;
+/// Font Awesome's warning triangle, in the title row when something is held
+/// back or wrong.
+const WARN: char = '\u{f071}';
+/// A limit of ours, as opposed to `theme::ERROR`.
+const LIMIT: Color = theme::rgb(0xf0a030);
 
 pub struct Layout {
     pub rail: Rect,
@@ -228,10 +233,6 @@ pub fn draw(c: &mut Canvas, g: &mut Glyphs, wa: &Wa, size: (i32, i32), focused: 
         Step::Paired => return say(c, g, &["Dispositivo collegato", "Il telefono sta inviando le chat…"]),
         Step::Stopped => return say(c, g, &["Connessione chiusa", "Il codice QR è scaduto o WhatsApp ha chiuso la connessione", "Premi Invio per un nuovo codice"]),
         Step::LoggedOut => return say(c, g, &["Dispositivo scollegato", "Chiudi la finestra e riaprila per collegarlo di nuovo"]),
-        Step::Banned(s) => {
-            let t = format!("{} minuti", s.div_ceil(60));
-            return say(c, g, &["WhatsApp ha sospeso questo numero", &t, "Nessun messaggio parte finché non finisce"]);
-        }
         Step::Ready | Step::Offline => {}
     }
     let l = layout(wa, size, g.cell);
@@ -240,12 +241,17 @@ pub fn draw(c: &mut Canvas, g: &mut Glyphs, wa: &Wa, size: (i32, i32), focused: 
     c.fill(l.rail.2 - 1, 0, 1, h, theme::LINE);
     c.fill(l.list.0 + l.list.2, 0, 1, h, theme::LINE);
 
-    let (title, tcolor) = match (&wa.step, &wa.notice) {
-        (_, Some(n)) => (n.clone(), theme::ERROR),
-        (Step::Offline, _) => ("WhatsApp · offline".to_string(), theme::ERROR),
-        _ => ("WhatsApp".to_string(), theme::FG),
+    let alert = wa.indicator(std::time::Instant::now()).map(|(level, text)| (if level == Level::Limit { LIMIT } else { theme::ERROR }, text));
+    let (title, tcolor) = match &alert {
+        Some((colour, text)) => (text.as_str(), *colour),
+        None => ("WhatsApp", theme::FG),
     };
-    g.draw_text(c, (l.title.0 + PAD, PAD), &title, ((l.title.2 - 2 * PAD) / cw).max(1) as usize, tcolor, true);
+    let mut title_x = l.title.0 + PAD;
+    if alert.is_some() {
+        glyph(c, g, WARN, (title_x, PAD, ch), ch * 3 / 4, tcolor);
+        title_x += ch + 4;
+    }
+    g.draw_text(c, (title_x, PAD), title, ((l.title.0 + l.title.2 - PAD - title_x) / cw).max(1) as usize, tcolor, true);
     for (k, (t, r)) in wa.tabs().iter().zip(&l.rail_items).enumerate() {
         if k == wa.folder {
             c.fill_round(r.0, r.1, r.2, r.3, RADIUS, corner::ALL, SKIN.selected);
@@ -300,7 +306,11 @@ pub fn draw(c: &mut Canvas, g: &mut Glyphs, wa: &Wa, size: (i32, i32), focused: 
         Focus::Composer => "",
     };
     let status = open.map_or_else(String::new, |c| if c.group { "gruppo".to_string() } else { super::name_of(&c.id) });
-    let (line, color) = if !hint.is_empty() { (hint.to_string(), theme::DIM) } else { (status, theme::DIM) };
+    let (line, color) = match &alert {
+        Some((colour, text)) => (text.clone(), *colour),
+        None if !hint.is_empty() => (hint.to_string(), theme::DIM),
+        None => (status, theme::DIM),
+    };
     g.draw_text(c, (tx, PAD + ch + 4), &line, hroom, color, false);
     c.fill(hx, hh - 1, hw, 1, theme::LINE);
 

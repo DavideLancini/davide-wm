@@ -7,7 +7,7 @@ mod draw;
 
 use std::time::{Duration, Instant};
 
-use ::wa::{Chat, Cmd, Event, Msg as Message};
+use ::wa::{note, Chat, Cmd, Event, Msg as Message};
 use wire::*;
 
 use crate::canvas::Canvas;
@@ -21,6 +21,12 @@ const TITLE: &str = "WhatsApp";
 const TEXT_TYPES: [&str; 3] = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING"];
 /// "typing…" is told at most this often.
 const TYPING_EVERY: Duration = Duration::from_secs(4);
+/// A limit or a failure stays in the title at least this long, a failure to
+/// send this long.
+const SHOWN: Duration = Duration::from_secs(2);
+const FAILURE_SHOWN: Duration = Duration::from_secs(30);
+/// A message still on its way after this long is shown as slow.
+const SLOW_SEND: Duration = Duration::from_secs(3);
 
 mod key {
     pub const RETURN: u32 = 0xff0d;
@@ -44,9 +50,25 @@ pub enum Step {
     Ready,
     Offline,
     LoggedOut,
-    Banned(u64),
     /// The connection ended (the QR codes ran out): Enter starts again.
     Stopped,
+}
+
+/// How serious what the title row says is: orange is a limit of ours, red is
+/// something that does not work.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Level {
+    Limit,
+    Fault,
+}
+
+/// What the governor holds back.
+struct Held {
+    what: String,
+    refused: bool,
+    /// When the wait ends, and until when it stays in the title.
+    ready: Instant,
+    shown: Instant,
 }
 
 pub struct Window {
@@ -73,6 +95,16 @@ pub struct Wa {
     backend: Option<::wa::WhatsApp>,
     step: Step,
     notice: Option<String>,
+    /// Why the last message was not sent, and until when to say so.
+    failure: Option<(String, Instant)>,
+    /// The texts that were not sent, back in the composer when their chat is
+    /// open.
+    drafts: Vec<(String, String)>,
+    held: Option<Held>,
+    /// WhatsApp banned the number until then.
+    ban: Option<Instant>,
+    /// Messages handed to the back end, not yet sent.
+    sending: Vec<Instant>,
     chats: Vec<Chat>,
     /// The open chat's id and its latest messages.
     open: Option<String>,
@@ -94,7 +126,7 @@ pub struct Wa {
 
 impl Default for Wa {
     fn default() -> Wa {
-        Wa { windows: Vec::new(), backend: None, step: Step::Starting, notice: None, chats: Vec::new(), open: None, msgs: Vec::new(), list_top: 0, folder: 0, filter: Editor::new(), picked: 0, focus: Focus::Filter, scroll: 0, composer: Editor::new(), active: false, typing: None }
+        Wa { windows: Vec::new(), backend: None, step: Step::Starting, notice: None, failure: None, drafts: Vec::new(), held: None, ban: None, sending: Vec::new(), chats: Vec::new(), open: None, msgs: Vec::new(), list_top: 0, folder: 0, filter: Editor::new(), picked: 0, focus: Focus::Filter, scroll: 0, composer: Editor::new(), active: false, typing: None }
     }
 }
 
@@ -130,12 +162,55 @@ impl Wa {
             .collect()
     }
 
+    /// What the title row says instead of "WhatsApp", if something is
+    /// blocked, limited or wrong at `now`: the most serious first.
+    pub(crate) fn indicator(&self, now: Instant) -> Option<(Level, String)> {
+        let left = |t: Instant| t.saturating_duration_since(now);
+        let secs = |d: Duration| if d < Duration::from_secs(10) { format!("{:.1} s", d.as_secs_f32()) } else { format!("{} s", d.as_secs()) };
+        if let Some(until) = self.ban.filter(|u| *u > now) {
+            let d = left(until).as_secs();
+            return Some((Level::Fault, format!("sospeso: {}:{:02}", d / 60, d % 60)));
+        }
+        if let Some((why, _)) = self.failure.as_ref().filter(|(_, t)| *t > now) {
+            return Some((Level::Fault, why.clone()));
+        }
+        if let Some(n) = &self.notice {
+            return Some((Level::Fault, n.clone()));
+        }
+        if self.step == Step::Offline {
+            return Some((Level::Fault, "offline".into()));
+        }
+        if let Some(h) = self.held.as_ref().filter(|h| h.shown > now) {
+            let wait = left(h.ready);
+            let text = if h.refused { format!("{}: attendi {}", h.what, secs(wait)) } else { format!("{}: in attesa {}", h.what, secs(wait)) };
+            return Some((Level::Limit, text));
+        }
+        let oldest = self.sending.iter().map(|t| now.saturating_duration_since(*t)).max()?;
+        (oldest > SLOW_SEND).then(|| (Level::Limit, format!("invio in corso da {} s", oldest.as_secs())))
+    }
+
+    /// Something in the title row changes with time.
+    fn timed(&self) -> bool {
+        self.held.is_some() || self.ban.is_some() || self.failure.is_some() || !self.sending.is_empty()
+    }
+
+    /// Forgets what ran out.
+    fn expire(&mut self, now: Instant) {
+        self.held = self.held.take().filter(|h| h.shown > now);
+        self.ban = self.ban.filter(|t| *t > now);
+        self.failure = self.failure.take().filter(|(_, t)| *t > now);
+    }
+
     /// Opens a chat: its messages are asked for, the view goes to the end.
     fn open_chat(&mut self, id: &str) -> Vec<Cmd> {
         self.open = Some(id.to_string());
         self.msgs.clear();
         self.scroll = 0;
         self.composer = Editor::new();
+        if let Some(k) = self.drafts.iter().position(|(c, _)| c == id) {
+            let (_, text) = self.drafts.remove(k);
+            self.composer.insert_text(&text);
+        }
         self.focus = Focus::Composer;
         vec![Cmd::Open(id.to_string())]
     }
@@ -236,6 +311,18 @@ impl Program for Wa {
         }
     }
 
+    /// Once a second while the title row counts something down.
+    fn tick_every(&self) -> Option<Duration> {
+        self.timed().then_some(Duration::from_secs(1))
+    }
+
+    fn tick(c: &mut Client<Wa>, s: &mut State) {
+        c.app.expire(Instant::now());
+        if !c.app.windows.is_empty() {
+            c.wa_damage(s, 0);
+        }
+    }
+
     fn fds(&self) -> Vec<std::os::fd::RawFd> {
         self.backend.as_ref().map(::wa::WhatsApp::fd).into_iter().collect()
     }
@@ -267,6 +354,7 @@ impl Client<Wa> {
                 Err(e) => self.app.notice = Some(format!("non parte: {e}")),
             }
         }
+        note!("window: opened");
         self.app.windows.push(Window { surface, xdg, toplevel, size: (0, 0), pending: (0, 0) });
         self.flush();
     }
@@ -303,8 +391,13 @@ impl Client<Wa> {
     }
 
     fn wa_send(&mut self, cmd: Cmd) {
-        if let Some(b) = &self.app.backend {
-            b.send(cmd);
+        if matches!(cmd, Cmd::Send { .. }) {
+            self.app.sending.push(Instant::now());
+            self.arm();
+        }
+        match &self.app.backend {
+            Some(b) => b.send(cmd),
+            None => note!("window: no back end, command dropped"),
         }
     }
 
@@ -345,6 +438,7 @@ impl Client<Wa> {
     /// Closes the window; the connection ends with it unless a login is
     /// still to be done (it will be, next time).
     pub(crate) fn wa_close(&mut self, s: &mut State, i: usize) {
+        note!("window: closed");
         let w = self.app.windows.remove(i);
         self.destroy_toplevel(s, (w.surface, w.xdg, w.toplevel));
         if self.app.windows.is_empty() {
@@ -356,6 +450,7 @@ impl Client<Wa> {
     pub(crate) fn wa_ready(&mut self, s: &mut State) {
         let Some(b) = &self.app.backend else { return };
         let events = b.take();
+        self.app.expire(Instant::now());
         let mut reads = Vec::new();
         for e in events {
             let t = &mut self.app;
@@ -366,15 +461,53 @@ impl Client<Wa> {
                 Event::Ready => {
                     t.step = Step::Ready;
                     t.notice = None;
+                    t.ban = None;
                 }
                 Event::Offline => t.step = Step::Offline,
                 Event::LoggedOut => t.step = Step::LoggedOut,
                 Event::Stopped => t.step = Step::Stopped,
-                Event::Banned { seconds } => t.step = Step::Banned(seconds),
-                Event::Notice(n) => t.notice = Some(n),
+                Event::Banned { seconds } => {
+                    t.ban = Some(Instant::now() + Duration::from_secs(seconds));
+                    note!("window: banned for {seconds} s");
+                }
+                Event::Notice(n) => {
+                    note!("window: notice shown: {n}");
+                    t.notice = Some(n);
+                }
+                Event::Limit { what, wait_ms, refused } => {
+                    let (now, wait) = (Instant::now(), Duration::from_millis(wait_ms));
+                    note!("window: limit shown: {what}, {wait_ms} ms, refused {refused}");
+                    t.held = Some(Held { what, refused, ready: now + wait, shown: now + wait.max(SHOWN) });
+                }
+                Event::Sent => {
+                    if !t.sending.is_empty() {
+                        t.sending.remove(0);
+                    }
+                }
+                Event::SendFailed { chat, text, reason } => {
+                    if !t.sending.is_empty() {
+                        t.sending.remove(0);
+                    }
+                    note!("window: send failed in {chat} ({} chars): {reason}; text back in the composer", text.chars().count());
+                    let name = t.chats.iter().find(|c| c.id == chat).map_or_else(|| name_of(&chat), |c| c.name.clone());
+                    let shown = if t.open.as_deref() == Some(chat.as_str()) { reason } else { format!("{name}: {reason}") };
+                    t.failure = Some((shown, Instant::now() + FAILURE_SHOWN));
+                    if t.open.as_deref() == Some(chat.as_str()) {
+                        let draft = t.composer.text().to_string();
+                        t.composer = Editor::new();
+                        t.composer.insert_text(&text);
+                        if !draft.is_empty() {
+                            t.composer.insert_text("\n");
+                            t.composer.insert_text(&draft);
+                        }
+                        t.focus = Focus::Composer;
+                    } else {
+                        t.drafts.push((chat, text));
+                    }
+                }
                 Event::Chats(list) => {
                     t.chats = list;
-                    if !matches!(t.step, Step::Offline | Step::Banned(_) | Step::LoggedOut) {
+                    if !matches!(t.step, Step::Offline | Step::LoggedOut) {
                         t.step = Step::Ready;
                     }
                 }
@@ -404,6 +537,7 @@ impl Client<Wa> {
         for chat in reads {
             self.wa_send(Cmd::Read(chat));
         }
+        self.arm();
         if let Some(i) = (!self.app.windows.is_empty()).then_some(0) {
             self.wa_resize_editor(i);
             self.wa_follow(i);
@@ -436,6 +570,9 @@ impl Client<Wa> {
             return self.wa_damage(s, i);
         }
         if !matches!(self.app.step, Step::Ready | Step::Offline) {
+            if matches!(sym, key::RETURN | key::KP_ENTER) {
+                note!("window: Enter ignored, the connection is in step {:?}", self.app.step);
+            }
             return;
         }
         let rows = (self.wa_layout(i).view.3 / self.cell().1).max(1) as usize;
@@ -576,7 +713,8 @@ impl Client<Wa> {
                     self.app.scroll = 0;
                     self.wa_resize_editor(i);
                 } else {
-                    self.app.notice = Some("file e vocali: non ancora".into());
+                    self.app.failure = Some(("file e vocali: non ancora".into(), Instant::now() + Duration::from_secs(5)));
+                    self.arm();
                 }
                 return self.wa_damage(s, i);
             }
@@ -653,6 +791,28 @@ mod tests {
         Message { id: id.into(), chat: chat.into(), from: from.into(), name: name.into(), text: text.into(), time, mine }
     }
 
+    #[test]
+    fn the_title_row_says_what_is_held_back() {
+        let now = Instant::now();
+        let mut w = Wa::default();
+        assert_eq!(w.indicator(now), None);
+        w.sending.push(now);
+        assert_eq!(w.indicator(now + Duration::from_secs(1)), None);
+        assert_eq!(w.indicator(now + Duration::from_secs(5)), Some((Level::Limit, "invio in corso da 5 s".into())));
+        w.held = Some(Held { what: "messaggi".into(), refused: true, ready: now + Duration::from_secs(12), shown: now + Duration::from_secs(12) });
+        assert_eq!(w.indicator(now), Some((Level::Limit, "messaggi: attendi 12 s".into())));
+        // Once it ends, it goes.
+        assert_eq!(w.indicator(now + Duration::from_secs(13)).map(|i| i.1), Some("invio in corso da 13 s".into()));
+        w.sending.clear();
+        assert_eq!(w.indicator(now + Duration::from_secs(13)), None);
+        w.step = Step::Offline;
+        assert_eq!(w.indicator(now).map(|i| i.0), Some(Level::Fault));
+        w.failure = Some(("nessuna risposta dopo 45 s".into(), now + Duration::from_secs(30)));
+        assert_eq!(w.indicator(now), Some((Level::Fault, "nessuna risposta dopo 45 s".into())));
+        w.ban = Some(now + Duration::from_secs(125));
+        assert_eq!(w.indicator(now), Some((Level::Fault, "sospeso: 2:05".into())));
+    }
+
     /// Draws the window offscreen, as PNGs under `DAVIDE_APPS_SNAPSHOTS`
     /// (skipped when it is not set): the QR code, the chats, a group.
     #[test]
@@ -679,13 +839,16 @@ mod tests {
             msg("3", group, "39333000@s.whatsapp.net", "", now - 3650, "Io ci sono 👍", true),
             msg("4", group, "39333111@s.whatsapp.net", "Anna", now - 3600, "Anch'io", false),
         ];
-        let shots = [("wa-qr", Step::Qr("2@abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ,kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk,yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy,1".into())), ("wa-chats", Step::Ready), ("wa-group", Step::Ready)];
+        let shots = [("wa-qr", Step::Qr("2@abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ,kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk,yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy,1".into())), ("wa-chats", Step::Ready), ("wa-group", Step::Ready), ("wa-limit", Step::Ready), ("wa-fault", Step::Ready)];
         let mut gpu = render::Renderer::new("/dev/dri/renderD128").ok();
         let mut shapes = ui::Shapes::new();
         for (name, step) in shots {
             a.app.step = step;
             a.app.chats = chats.clone();
-            if name == "wa-group" {
+            let now = Instant::now();
+            a.app.held = (name == "wa-limit").then(|| Held { what: "messaggi".into(), refused: true, ready: now + Duration::from_secs(40), shown: now + Duration::from_secs(40) });
+            a.app.failure = (name == "wa-fault").then(|| ("limite messaggi: riprova tra 41 s".to_string(), now + Duration::from_secs(30)));
+            if name.starts_with("wa-") && name != "wa-qr" && name != "wa-chats" {
                 a.app.open = Some(group.into());
                 a.app.msgs = msgs.clone();
                 a.app.focus = Focus::Composer;
