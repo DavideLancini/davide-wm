@@ -8,6 +8,11 @@ pub mod service;
 
 pub use ::wa::autostart;
 
+/// What `davide-wm msg wa-check` prints: whether the store is whole.
+pub fn check_report() -> String {
+    ::wa::check::report(&::wa::dir())
+}
+
 use std::time::{Duration, Instant};
 
 use ::wa::{note, Chat, Cmd, Event, Msg as Message};

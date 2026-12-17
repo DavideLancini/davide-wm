@@ -96,6 +96,8 @@ pub enum Command {
     Term(Option<String>),
     /// Opens wa, the WhatsApp client, or its window if it is open.
     Wa,
+    /// Counts of wa's store: what is kept, what is missing, what is damaged.
+    WaCheck,
     /// Opens contacts, the address book, or its window if it is open.
     Contacts,
     /// Opens mail, the mail client, or its window if it is open.
@@ -183,6 +185,7 @@ fn parse(line: &str) -> Result<Command, String> {
         "night" => Ok(Command::Night((!arg.is_empty()).then(|| arg.to_string()))),
         "tg" => Ok(Command::Tg),
         "wa" => Ok(Command::Wa),
+        "wa-check" => Ok(Command::WaCheck),
         "contacts" => Ok(Command::Contacts),
         "mail" => Ok(Command::Mail),
         "files" => Ok(Command::Files((!arg.is_empty()).then(|| arg.to_string()))),

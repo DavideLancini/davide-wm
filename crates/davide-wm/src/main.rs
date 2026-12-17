@@ -1454,6 +1454,7 @@ impl App {
             }
             ipc::Command::Tg => self.tg_open = true,
             ipc::Command::Wa => self.wa_open = true,
+            ipc::Command::WaCheck => return ::apps::wa::check_report(),
             ipc::Command::Contacts => self.contacts_open = true,
             ipc::Command::Mail => self.mail_open = true,
             ipc::Command::Term(cwd) => self.term_open.push(terminal::Open { cwd, ..Default::default() }),

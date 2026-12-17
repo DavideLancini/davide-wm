@@ -26,7 +26,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 /// CRC-32 (IEEE), for the check at the end of each message line.
-fn crc32(data: &[u8]) -> u32 {
+pub(crate) fn crc32(data: &[u8]) -> u32 {
     let mut crc = !0u32;
     for b in data {
         crc ^= *b as u32;
@@ -69,7 +69,7 @@ pub fn user_of(jid: &str) -> &str {
     jid.split(['@', ':']).next().unwrap_or(jid)
 }
 
-fn escape(s: &str) -> String {
+pub(crate) fn escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
@@ -83,7 +83,7 @@ fn escape(s: &str) -> String {
     out
 }
 
-fn unescape(s: &str) -> String {
+pub(crate) fn unescape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut it = s.chars();
     while let Some(c) = it.next() {
@@ -102,14 +102,14 @@ fn unescape(s: &str) -> String {
 }
 
 impl Msg {
-    fn line(&self) -> String {
+    pub(crate) fn line(&self) -> String {
         let body = format!("{}\t{}\t{}\t{}\t{}\t{}", escape(&self.id), self.time, self.mine as u8, escape(&self.from), escape(&self.name), escape(&self.text));
         format!("{body}\t{:08x}\n", crc32(body.as_bytes()))
     }
 
     /// The line's fields, or None if it is not a message line or its
     /// checksum does not match (older lines have none).
-    fn parse(chat: &str, line: &str) -> Option<Msg> {
+    pub(crate) fn parse(chat: &str, line: &str) -> Option<Msg> {
         let line = match line.rsplit_once('\t') {
             Some((body, crc)) if crc.len() == 8 && u32::from_str_radix(crc, 16).is_ok() && line.split('\t').count() == 7 => {
                 if u32::from_str_radix(crc, 16).ok()? != crc32(body.as_bytes()) {
@@ -131,12 +131,12 @@ impl Msg {
 }
 
 impl Chat {
-    fn line(&self) -> String {
+    pub(crate) fn line(&self) -> String {
         let flags = (self.group as u8) | (self.pinned as u8) << 1 | (self.muted as u8) << 2 | (self.archived as u8) << 3;
         format!("{}\t{}\t{}\t{}\t{}\t{}\n", escape(&self.id), escape(&self.name), self.time, self.unread, flags, escape(&self.last))
     }
 
-    fn parse(line: &str) -> Option<Chat> {
+    pub(crate) fn parse(line: &str) -> Option<Chat> {
         let mut f = line.split('\t');
         let id = unescape(f.next()?);
         let name = unescape(f.next()?);
@@ -158,6 +158,9 @@ pub struct Store {
     /// `@lid` user to phone number, and back.
     lids: HashMap<String, String>,
     pns: HashMap<String, String>,
+    /// What the phone said at the end of a chat's history: whether more of it
+    /// remains there.
+    ends: HashMap<String, String>,
     /// Message ids seen, per chat whose file was read.
     seen: HashMap<String, HashSet<String>>,
     dirty: bool,
@@ -222,9 +225,9 @@ impl Store {
                 })
                 .collect()
         };
-        let (names, saved, titles, lids) = (pairs("names"), pairs("saved"), pairs("titles"), pairs("lids"));
+        let (names, saved, titles, lids, ends) = (pairs("names"), pairs("saved"), pairs("titles"), pairs("lids"), pairs("ends"));
         let pns = lids.iter().map(|(l, p)| (p.clone(), l.clone())).collect();
-        Ok(Store { dir: dir.to_path_buf(), chats, names, saved, titles, lids, pns, seen: HashMap::new(), dirty: false, unsynced: HashSet::new(), created: false })
+        Ok(Store { dir: dir.to_path_buf(), chats, names, saved, titles, lids, pns, ends, seen: HashMap::new(), dirty: false, unsynced: HashSet::new(), created: false })
     }
 
     fn file(&self, chat: &str) -> PathBuf {
@@ -302,6 +305,14 @@ impl Store {
     /// What the person calls themselves.
     pub fn set_name(&mut self, jid: &str, name: &str) {
         self.put(0, jid, name);
+    }
+
+    /// The phone's word on the end of a chat's history.
+    pub fn set_end(&mut self, jid: &str, end: &str) {
+        if self.ends.get(jid).map(String::as_str) != Some(end) {
+            self.ends.insert(jid.to_string(), end.to_string());
+            self.dirty = true;
+        }
     }
 
     /// The name in the phone's address book.
@@ -485,7 +496,8 @@ impl Store {
         write_private(&self.dir.join("names"), &pairs(&self.names))?;
         write_private(&self.dir.join("saved"), &pairs(&self.saved))?;
         write_private(&self.dir.join("titles"), &pairs(&self.titles))?;
-        write_private(&self.dir.join("lids"), &pairs(&self.lids))
+        write_private(&self.dir.join("lids"), &pairs(&self.lids))?;
+        write_private(&self.dir.join("ends"), &pairs(&self.ends))
     }
 }
 

@@ -9,6 +9,7 @@
 //! store's (`chats`, `names`, `messages/`) and `wa.log` (what was done, never
 //! a message's text).
 
+pub mod check;
 pub mod governor;
 pub mod log;
 pub mod store;
@@ -61,6 +62,15 @@ fn import_names(store: &Mutex<Store>, path: &std::path::Path, seen: &mut Option<
     flush(&mut s);
     note!("names: read {} lines from {}", text.lines().count(), path.display());
     true
+}
+
+/// The day's copy of the store, if it is not made yet.
+fn back_up(dir: &std::path::Path) {
+    match check::backup(dir) {
+        Ok(true) => note!("backup: today's copy of the store made"),
+        Ok(false) => {}
+        Err(e) => note!("backup: failed: {e}"),
+    }
 }
 
 /// How often the address book's file is looked at.
@@ -454,6 +464,9 @@ fn keep_history(store: &mut Store, h: &proto::HistorySync) -> Kept {
             continue;
         }
         store.chat_mut(&id);
+        if let Some(t) = c.end_of_history_transfer_type {
+            store.set_end(&id, &format!("{t:?}"));
+        }
         if let Some(n) = c.name.clone().or_else(|| c.display_name.clone()).filter(|n| !n.is_empty()) {
             store.set_title(&id, &n);
         }
@@ -695,6 +708,14 @@ fn keep_chunk(store: &Mutex<Store>, out: &Out, dir: &std::path::Path, id: &str, 
     s.trim();
     s.flush()?;
     s.sync()?;
+    {
+        use std::io::Write;
+        let skipped: usize = k.skipped.values().sum();
+        let line = format!("{}\t{:?}\t{:?}\t{}\t{}\t{}\t{}\n", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()), body.sync_type, body.chunk_order, k.conversations, k.messages, k.kept, skipped);
+        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open(dir.join("syncs.log")) {
+            let _ = f.write_all(line.as_bytes());
+        }
+    }
     let (chats, numbers, with) = s.counts();
     note!("store: {chats} chats, {numbers} of them with only a number, {with} with messages on disk");
     out.send(Event::Chats(s.chats()));
@@ -749,6 +770,12 @@ async fn run(dir: PathBuf, mut cmds: UnboundedReceiver<Cmd>, out: Out) {
     out.send(Event::Chats(store.lock().unwrap().chats()));
     let mut names_tick = tokio::time::interval(NAMES_EVERY);
     names_tick.tick().await;
+    let mut backup_tick = tokio::time::interval(Duration::from_secs(6 * 3600));
+    backup_tick.tick().await;
+    back_up(&dir);
+    for line in check::report(&dir).lines() {
+        note!("check: {line}");
+    }
     let gov = Arc::new(Mutex::new(Governor::new()));
     let (sink, kept, limits) = (out.clone(), store.clone(), gov.clone());
     let durable = Arc::new(Durable { store: store.clone(), out: out.clone(), dir: dir.clone() });
@@ -877,6 +904,7 @@ async fn run(dir: PathBuf, mut cmds: UnboundedReceiver<Cmd>, out: Out) {
                 }
                 return out.send(Event::Stopped);
             }
+            _ = backup_tick.tick() => back_up(&dir),
             _ = names_tick.tick() => {
                 if import_names(&store, &names, &mut names_seen) {
                     out.send(Event::Chats(store.lock().unwrap().chats()));
