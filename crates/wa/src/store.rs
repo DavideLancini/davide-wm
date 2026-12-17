@@ -62,6 +62,8 @@ pub struct Msg {
     pub text: String,
     pub time: i64,
     pub mine: bool,
+    /// What the message carries besides text (see `media`), or empty.
+    pub media: String,
 }
 
 /// A JID's part before the `@`: the number, for a person.
@@ -103,7 +105,11 @@ pub(crate) fn unescape(s: &str) -> String {
 
 impl Msg {
     pub(crate) fn line(&self) -> String {
-        let body = format!("{}\t{}\t{}\t{}\t{}\t{}", escape(&self.id), self.time, self.mine as u8, escape(&self.from), escape(&self.name), escape(&self.text));
+        let mut body = format!("{}\t{}\t{}\t{}\t{}\t{}", escape(&self.id), self.time, self.mine as u8, escape(&self.from), escape(&self.name), escape(&self.text));
+        if !self.media.is_empty() {
+            body.push('\t');
+            body.push_str(&self.media);
+        }
         format!("{body}\t{:08x}\n", crc32(body.as_bytes()))
     }
 
@@ -111,7 +117,7 @@ impl Msg {
     /// checksum does not match (older lines have none).
     pub(crate) fn parse(chat: &str, line: &str) -> Option<Msg> {
         let line = match line.rsplit_once('\t') {
-            Some((body, crc)) if crc.len() == 8 && u32::from_str_radix(crc, 16).is_ok() && line.split('\t').count() == 7 => {
+            Some((body, crc)) if crc.len() == 8 && u32::from_str_radix(crc, 16).is_ok() && matches!(line.split('\t').count(), 7 | 8) => {
                 if u32::from_str_radix(crc, 16).ok()? != crc32(body.as_bytes()) {
                     return None;
                 }
@@ -126,7 +132,8 @@ impl Msg {
         let from = unescape(f.next()?);
         let name = unescape(f.next()?);
         let text = unescape(f.next()?);
-        Some(Msg { id, chat: chat.to_string(), from, name, text, time, mine })
+        let media = f.next().unwrap_or("").to_string();
+        Some(Msg { id, chat: chat.to_string(), from, name, text, time, mine, media })
     }
 }
 
@@ -512,7 +519,7 @@ mod tests {
     }
 
     fn msg(id: &str, chat: &str, time: i64, text: &str, mine: bool) -> Msg {
-        Msg { id: id.into(), chat: chat.into(), from: "39333@s.whatsapp.net".into(), name: "Anna".into(), text: text.into(), time, mine }
+        Msg { id: id.into(), chat: chat.into(), from: "39333@s.whatsapp.net".into(), name: "Anna".into(), text: text.into(), time, mine, media: String::new() }
     }
 
     #[test]

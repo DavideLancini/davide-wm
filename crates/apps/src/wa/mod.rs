@@ -917,7 +917,7 @@ mod tests {
     }
 
     fn msg(id: &str, chat: &str, from: &str, name: &str, time: i64, text: &str, mine: bool) -> Message {
-        Message { id: id.into(), chat: chat.into(), from: from.into(), name: name.into(), text: text.into(), time, mine }
+        Message { id: id.into(), chat: chat.into(), from: from.into(), name: name.into(), text: text.into(), time, mine, media: String::new() }
     }
 
     #[test]

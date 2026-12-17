@@ -12,3 +12,4 @@ libc.workspace = true
 log = "0.4"
 async-trait = "0.1"
 flate2 = "1"
+base64 = "0.22"

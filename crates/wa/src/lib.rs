@@ -12,6 +12,7 @@
 pub mod check;
 pub mod governor;
 pub mod log;
+pub mod media;
 pub mod store;
 
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -508,6 +509,7 @@ fn keep_history(store: &mut Store, h: &proto::HistorySync) -> Kept {
                 text,
                 time: w.message_timestamp.unwrap_or(0) as i64,
                 mine: from_me,
+                media: media::extract(body),
             };
             if m.id.is_empty() {
                 k.no_id += 1;
@@ -594,6 +596,7 @@ async fn keep_messages(client: &Client, store: &Mutex<Store>, sink: &Out, batch:
             text,
             time: info.timestamp.as_secs(),
             mine: info.source.is_from_me,
+            media: media::extract(&m.message),
         };
         let new = match s.add(&msg, true) {
             Ok(n) => n,
@@ -964,7 +967,7 @@ async fn handle(cmd: Cmd, client: Arc<Client>, store: Arc<Mutex<Store>>, gov: Ar
             match call("send_text", &chat, client.send_text(jid, text.clone())).await {
                 Ok(sent) => {
                     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-                    let m = Msg { id: sent.message_id.to_string(), chat: chat.clone(), from: String::new(), name: String::new(), text: text.clone(), time: now, mine: true };
+                    let m = Msg { id: sent.message_id.to_string(), chat: chat.clone(), from: String::new(), name: String::new(), text: text.clone(), time: now, mine: true, media: String::new() };
                     let mut s = store.lock().unwrap();
                     let new = s.add(&m, false).unwrap_or_else(|e| {
                         note!("store: add failed for {chat}: {e}");
