@@ -13,6 +13,7 @@ pub mod compose;
 pub mod config;
 pub mod html;
 pub mod imap;
+pub mod import;
 pub mod log;
 pub mod mime;
 pub mod model;
@@ -31,7 +32,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 
-pub use backend::{AccountInfo, Backend, Cmd, Event, Kind, Shown, To};
+pub use backend::{AccountInfo, Backend, Cmd, Event, Kind, Need, Shown, To};
 pub use compose::Draft;
 pub use model::{Addr, Flags, Folder, Header, Role};
 

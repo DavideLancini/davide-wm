@@ -212,7 +212,7 @@ mod tests {
 
     fn account(provider: Provider) -> Account {
         let s = Server { host: "h".into(), port: 1, security: Security::Tls };
-        Account { id: "a".into(), label: "A".into(), address: "me@example.org".into(), name: String::new(), provider, user: "me@example.org".into(), imap: s.clone(), smtp: s, auth: Auth::Oauth, client_id: "cid.apps".into(), client_secret: "csec".into(), tenant: "common".into(), save_sent: false, fetch: 500 }
+        Account { id: "a".into(), label: "A".into(), address: "me@example.org".into(), name: String::new(), provider, user: "me@example.org".into(), imap: s.clone(), smtp: s, auth: Auth::Oauth, client_id: "cid.apps".into(), client_secret: "csec".into(), tenant: "common".into(), save_sent: false, fetch: 500, reply_to: String::new(), signature: String::new() }
     }
 
     #[test]

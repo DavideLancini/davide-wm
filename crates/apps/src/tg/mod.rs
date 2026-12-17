@@ -529,11 +529,27 @@ impl Client<Tg> {
             }
             Event::Error(e) => t.error = Some(e),
             Event::Downloaded { chat, id, path } => {
+                let follow = t.chats.follow.remove(&(chat, id));
                 if t.chats.take_loading(chat, id, &path) {
                     return self.tg_play(PlayCmd::Play(path));
                 }
                 t.chats.note = None;
-                self.spawn(&format!("xdg-open {}", quote(&path.to_string_lossy())));
+                let shown = quote(&path.to_string_lossy());
+                match follow.unwrap_or(chats::Follow::Open) {
+                    chats::Follow::Open => self.spawn(&format!("xdg-open {shown}")),
+                    chats::Follow::Show => self.spawn(&format!("davide-wm msg files {shown}")),
+                    chats::Follow::CopyPath => {
+                        self.set_text_clipboard(path.to_string_lossy().into_owned());
+                        self.app.chats.note = Some("percorso copiato".into());
+                    }
+                    chats::Follow::CopyImage => {
+                        let mime = if path.extension().is_some_and(|e| e == "png") { "image/png" } else { "image/jpeg" };
+                        match std::fs::read(&path) {
+                            Ok(data) => self.set_blob_clipboard(&[mime], data),
+                            Err(e) => self.app.error = Some(format!("{}: {e}", path.display())),
+                        }
+                    }
+                }
             }
             e => {
                 for cmd in t.chats.apply(e) {
@@ -583,6 +599,9 @@ impl Client<Tg> {
         }
         if let Some(t) = r.copy {
             self.set_text_clipboard(t);
+        }
+        if let Some((mime, data)) = r.image {
+            self.set_blob_clipboard(&[mime], data);
         }
         if let Some(url) = r.open {
             self.spawn(&format!("xdg-open {}", quote(&url)));
@@ -857,6 +876,7 @@ impl Client<Tg> {
             return;
         }
         if !pressed {
+            self.app.chats.drag_from = None;
             return self.app.editor().release();
         }
         let (x, y) = self.mouse.pos;
@@ -959,6 +979,20 @@ impl Client<Tg> {
             self.tg_follow(i);
             return self.tg_damage(s, i);
         }
+        if ready {
+            // Shift extends the selection to here; any other click drops it.
+            let shift = s.mods() & mods::SHIFT != 0;
+            let in_view = draw::contains(self.tg_layout(i).view, x, y);
+            if shift && in_view && self.app.chats.open.is_some() {
+                if let Some(at) = self.tg_text_pos(i, x, y) {
+                    let c = &mut self.app.chats;
+                    let anchor = c.sel.map(|s| s.anchor).or(c.selected.map(|id| (id, 0))).unwrap_or(at);
+                    (c.sel, c.selected, c.focus) = (Some(chats::Sel { anchor, head: at }), None, Focus::Composer);
+                    return self.tg_damage(s, i);
+                }
+            }
+            self.app.chats.sel = None;
+        }
         if ready && self.tg_click(i, x, y) {
             self.tg_resize_editors(i);
             self.tg_follow(i);
@@ -993,6 +1027,29 @@ impl Client<Tg> {
         let k = usize::try_from((first + shown_rows) as isize - 1 - from_bottom.floor() as isize).ok().filter(|k| *k < rows.len())?;
         let row = rows.swap_remove(k);
         Some((row.msg?, row))
+    }
+
+    /// The message and the byte of its text nearest (x, y), the point kept
+    /// inside the view: where a selection begins or reaches.
+    fn tg_text_pos(&self, i: usize, x: f64, y: f64) -> Option<(i32, usize)> {
+        let cell @ (cw, ch) = self.cell();
+        let l = self.tg_layout(i);
+        let c = &self.app.chats;
+        let rows = draw::rows(c, (l.view.2 / cw).max(1) as usize, cell);
+        if rows.is_empty() {
+            return None;
+        }
+        let view = (l.view.3 / ch).max(1) as usize;
+        let first = draw::first_row(rows.len(), view, c.scroll);
+        let y = y.clamp(l.view.1 as f64, (l.view.1 + l.view.3) as f64 - 1.0);
+        let from_bottom = ((l.view.1 + l.view.3) as f64 - y) / ch as f64;
+        let k = ((first + rows.len().min(view)) as isize - 1 - from_bottom.floor() as isize).clamp(0, rows.len() as isize - 1) as usize;
+        let at = (k..rows.len()).find(|j| rows[*j].msg.is_some()).or_else(|| (0..k).rev().find(|j| rows[*j].msg.is_some()))?;
+        let (row, id) = (&rows[at], rows[at].msg?);
+        let len = c.message(id)?.text.len();
+        let col = (x - (l.view.0 + row.indent as i32 * cw) as f64) / cw as f64;
+        let before_text = rows.iter().position(|r| r.msg == Some(id) && r.text.is_some()).is_none_or(|t| at < t);
+        Some((id, if at < k { len } else { row.offset_at(col.max(0.0)).unwrap_or(if before_text { 0 } else { len }) }))
     }
 
     /// A click on the chat list or the messages; false when it is for an
@@ -1055,6 +1112,7 @@ impl Client<Tg> {
             return true;
         }
         if draw::contains(l.view, x, y) {
+            let pos = self.tg_text_pos(i, x, y);
             if let Some((id, row)) = self.tg_message_at(i, x, y) {
                 let col = ((x - l.view.0 as f64) / cw as f64).max(0.0) as usize;
                 let rel = (x - (l.view.0 + row.indent as i32 * cw) as f64) as i32;
@@ -1080,6 +1138,19 @@ impl Client<Tg> {
                     (None, Some(_)) => c.act(id, chats::Act::Open),
                     _ => {
                         (c.selected, c.focus, c.confirm) = (Some(id), Focus::Messages, None);
+                        if let Some(at) = pos.filter(|_| row.text.is_some()) {
+                            let now = Instant::now();
+                            let n = if self.mouse.clicks.1.is_some_and(|t| now.duration_since(t) < Duration::from_millis(400)) { self.mouse.clicks.0 % 3 + 1 } else { 1 };
+                            self.mouse.clicks = (n, Some(now));
+                            let c = &mut self.app.chats;
+                            match n {
+                                1 => c.drag_from = Some(at),
+                                _ => {
+                                    let span = if n == 2 { c.word_at(id, at.1) } else { (0, c.message(id).map_or(0, |m| m.text.len())) };
+                                    (c.sel, c.selected, c.focus) = (Some(chats::Sel { anchor: (id, span.0), head: (id, span.1) }), None, Focus::Composer);
+                                }
+                            }
+                        }
                         Reaction::default()
                     }
                 };
@@ -1134,6 +1205,22 @@ impl Client<Tg> {
                 self.tg_damage(s, i);
             }
             return;
+        }
+        if let Some(from) = self.app.chats.drag_from.filter(|_| self.mouse.buttons & 1 != 0) {
+            let view = self.tg_layout(i).view;
+            if y < view.1 as f64 {
+                self.app.chats.scroll_by(1);
+            } else if y > (view.1 + view.3) as f64 {
+                self.app.chats.scroll_by(-1);
+            }
+            if let Some(at) = self.tg_text_pos(i, x, y) {
+                let c = &mut self.app.chats;
+                c.sel = (at != from).then_some(chats::Sel { anchor: from, head: at });
+                if c.sel.is_some() {
+                    (c.selected, c.focus) = (None, Focus::Composer);
+                }
+            }
+            return self.tg_damage(s, i);
         }
         if self.mouse.buttons & 1 == 0 {
             return;
@@ -1397,6 +1484,8 @@ mod tests {
             ("tg-stars", Step::Ready("Davide Lancini".into()), None, ""),
             ("tg-search", Step::Ready("Davide Lancini".into()), None, "a"),
             ("tg-stickers", Step::Ready("Davide Lancini".into()), None, ""),
+            ("tg-select", Step::Ready("Davide Lancini".into()), None, ""),
+            ("tg-menu", Step::Ready("Davide Lancini".into()), None, ""),
         ];
         for (name, step, error, text) in shots {
             a.app.test_step(step, error);
@@ -1406,7 +1495,7 @@ mod tests {
             if name == "tg-none" {
                 a.app.test_close();
             }
-            if name == "tg-group" || name == "tg-rec" || name == "tg-drop" || name == "tg-react" || name == "tg-emoji" || name == "tg-stars" || name == "tg-search" || name == "tg-stickers" {
+            if name == "tg-group" || name == "tg-rec" || name == "tg-drop" || name == "tg-react" || name == "tg-emoji" || name == "tg-stars" || name == "tg-search" || name == "tg-stickers" || name == "tg-select" || name == "tg-menu" {
                 a.app.test_close();
                 a.app.test_group();
             }
@@ -1424,6 +1513,23 @@ mod tests {
                 a.app.chats.dropping = false;
                 a.app.chats.note = None;
                 a.app.chats.focus_filter();
+            }
+            if name == "tg-select" {
+                let c = &mut a.app.chats;
+                (c.stars_open, c.dropping, c.note, c.focus, c.filter, c.stickers) = (false, false, None, Focus::Composer, Editor::new(), None);
+                c.sel = Some(chats::Sel { anchor: (1, 9), head: (4, 21) });
+                c.scroll = 999;
+            }
+            if name == "tg-menu" {
+                let c = &mut a.app.chats;
+                (c.stars_open, c.dropping, c.note, c.focus, c.filter, c.stickers, c.sel) = (false, false, None, Focus::Composer, Editor::new(), None, None);
+                let g = c.open.unwrap();
+                if let Some(m) = c.history.get_mut(&g).and_then(|h| h.messages.iter_mut().find(|m| m.id == 12)) {
+                    (m.file, m.file_name) = (true, Some("foto-12.jpg".into()));
+                    m.media = Some("foto".into());
+                }
+                c.open_menu(12, (560, 250));
+                c.menu.as_mut().unwrap().hover = Some(4);
             }
             if name == "tg-stickers" {
                 let c = &mut a.app.chats;

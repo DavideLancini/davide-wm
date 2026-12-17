@@ -35,6 +35,19 @@ pub struct AccountInfo {
     pub label: String,
     pub address: String,
     pub oauth: bool,
+    pub signature: String,
+}
+
+/// What an account lacks before it can be used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Need {
+    Ready,
+    /// A password account without its password.
+    Password,
+    /// An OAuth account without a refresh token.
+    SignIn,
+    /// An OAuth account whose client id is not in the file.
+    Client,
 }
 
 /// Where a reply starts.
@@ -77,6 +90,8 @@ pub enum Cmd {
     Live(bool),
     /// The address book changed.
     Addresses,
+    /// Looks for the accounts of other mail clients and adds them.
+    Import,
     /// The window is gone for good: let go of everything.
     Quit,
     #[doc(hidden)]
@@ -119,6 +134,8 @@ pub enum Event {
     /// The sign-in page to open in a browser.
     Auth { account: String, url: String },
     Addresses(Vec<Addr>),
+    /// What each account lacks (account id, need).
+    Needs(Vec<(String, Need)>),
 }
 
 enum Fail {
@@ -172,6 +189,7 @@ pub struct Backend {
     vault: Box<dyn Vault>,
     cmds: Sender<Cmd>,
     contacts: PathBuf,
+    data: PathBuf,
     live: bool,
     generation: u64,
     /// The OAuth endpoints, for tests to point at a local server.
@@ -206,7 +224,59 @@ impl Backend {
             let store = Store::open(data, &cfg.id)?;
             accounts.push(Acct { cfg, store, imap: None, token: None, open: "INBOX".into(), idler: None });
         }
-        Ok(Backend { accounts, vault, cmds, contacts, live: false, generation: 0, oauth: HashMap::new(), notices })
+        Ok(Backend { accounts, vault, cmds, contacts, data: data.to_path_buf(), live: false, generation: 0, oauth: HashMap::new(), notices })
+    }
+
+    /// What each account lacks, from the file and the secret store.
+    fn needs(&mut self, out: &mut dyn FnMut(Event)) {
+        let mut v = Vec::new();
+        for i in 0..self.accounts.len() {
+            let id = self.accounts[i].cfg.id.clone();
+            let need = if self.accounts[i].cfg.auth == Auth::Oauth && !self.oauth_of(i).is_some_and(|o| o.configured()) {
+                Need::Client
+            } else {
+                match self.vault.get(&id) {
+                    Ok(Some(_)) => Need::Ready,
+                    Ok(None) if self.accounts[i].cfg.auth == Auth::Oauth => Need::SignIn,
+                    Ok(None) => Need::Password,
+                    Err(_) => Need::Ready,
+                }
+            };
+            v.push((id, need));
+        }
+        out(Event::Needs(v));
+    }
+
+    /// Adds the accounts of the other clients to the file, and the new ones to the running set.
+    fn import(&mut self, out: &mut dyn FnMut(Event)) {
+        let r = crate::import::run_here(true);
+        for l in crate::import::describe(&r) {
+            note!("import: {l}");
+        }
+        let (cfgs, errors) = config::load(&config::path());
+        let data = self.data.clone();
+        let mut added = 0;
+        for cfg in cfgs {
+            if self.accounts.iter().any(|a| a.cfg.id == cfg.id) {
+                continue;
+            }
+            if let Ok(store) = Store::open(&data, &cfg.id) {
+                self.accounts.push(Acct { cfg, store, imap: None, token: None, open: "INBOX".into(), idler: None });
+                added += 1;
+            }
+        }
+        for e in errors {
+            out(Event::Notice(e));
+        }
+        out(Event::Notice(if r.added == 0 { "nessun account nuovo da importare".to_string() } else { format!("importati {} account: serve la password o l'accesso di ognuno", r.added) }));
+        out(Event::Accounts(self.infos()));
+        for a in &self.accounts {
+            let mut folders = a.store.load_folders();
+            sort_folders(&mut folders);
+            out(Event::Folders { account: a.cfg.id.clone(), folders });
+        }
+        let _ = added;
+        self.needs(out);
     }
 
     fn find(&self, id: &str) -> Option<usize> {
@@ -214,7 +284,7 @@ impl Backend {
     }
 
     pub fn infos(&self) -> Vec<AccountInfo> {
-        self.accounts.iter().map(|a| AccountInfo { id: a.cfg.id.clone(), label: a.cfg.label.clone(), address: a.cfg.address.clone(), oauth: a.cfg.auth == Auth::Oauth }).collect()
+        self.accounts.iter().map(|a| AccountInfo { id: a.cfg.id.clone(), label: a.cfg.label.clone(), address: a.cfg.address.clone(), oauth: a.cfg.auth == Auth::Oauth, signature: a.cfg.signature.clone() }).collect()
     }
 
     /// What the window shows at start: the accounts, their folders and the addresses, from disk.
@@ -229,6 +299,7 @@ impl Backend {
             out(Event::Folders { account: a.cfg.id.clone(), folders });
         }
         self.addresses(out);
+        self.needs(out);
     }
 
     fn oauth_of(&self, i: usize) -> Option<Oauth> {
@@ -695,6 +766,7 @@ impl Backend {
             out(Event::SendFailed { account: account.clone(), why });
         };
         let from = self.sender(i);
+        let draft = Draft { reply_to: self.accounts[i].cfg.reply_to.clone(), ..draft };
         let raw = compose::build(&from, &draft, now());
         let cfg = self.accounts[i].cfg.clone();
         let cred = match self.secret(i) {
@@ -920,6 +992,7 @@ impl Backend {
             Cmd::Live(_) => "live",
             Cmd::Addresses => "addresses",
             Cmd::Quit => "quit",
+            Cmd::Import => "import",
             Cmd::Login { .. } => "login",
             Cmd::Idled { .. } => "idled",
         };
@@ -945,6 +1018,7 @@ impl Backend {
                 }
             }
             (Cmd::Addresses, _) => self.addresses(out),
+            (Cmd::Import, _) => self.import(out),
             (Cmd::Quit, _) => self.handle(Cmd::Live(false), out),
             (Cmd::Open { folder, .. }, Some(i)) => self.open_folder(i, &folder, false, out),
             (Cmd::Refresh { folder, .. }, Some(i)) => self.open_folder(i, &folder, true, out),
@@ -961,6 +1035,7 @@ impl Backend {
                 match self.vault.put(&id, &password) {
                     Ok(()) => {
                         self.accounts[i].imap = None;
+                        self.needs(out);
                         let folder = self.accounts[i].open.clone();
                         self.open_folder(i, &folder, true, out);
                     }
@@ -976,6 +1051,7 @@ impl Backend {
                 if let Err(e) = self.vault.remove(&id) {
                     out(Event::Notice(e));
                 }
+                self.needs(out);
             }
             (Cmd::Login { result, .. }, Some(i)) => match result {
                 Ok(refresh) => {
@@ -984,6 +1060,7 @@ impl Backend {
                         Ok(()) => {
                             self.accounts[i].token = None;
                             self.accounts[i].imap = None;
+                            self.needs(out);
                             let folder = self.accounts[i].open.clone();
                             self.open_folder(i, &folder, true, out);
                         }

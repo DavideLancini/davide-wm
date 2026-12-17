@@ -3,6 +3,8 @@
 //! message list with its search, and the chosen message, or the editor to
 //! write one.
 
+use ::mail::Need;
+
 use super::{Compose, Entry, Mail, Mode, Show};
 use crate::canvas::{corner, Canvas, Color};
 use crate::chatui::*;
@@ -69,7 +71,11 @@ pub fn layout(app: &Mail, (w, h): (i32, i32), (cw, ch): (i32, i32)) -> Layout {
     let rail = app.rail();
     let mut rail_items = Vec::new();
     for e in &rail {
-        let hgt = if matches!(e, Entry::Account(_)) { ch + 10 } else { ch + 12 };
+        let hgt = match e {
+            Entry::Account(_) => ch + 10,
+            Entry::Note(_) => ch + 2,
+            Entry::Folder(..) => ch + 12,
+        };
         rail_items.push((4, y, rw - 8, hgt));
         y += hgt + 4;
     }
@@ -208,6 +214,15 @@ pub fn draw(c: &mut Canvas, g: &mut Glyphs, app: &Mail, size: (i32, i32), focuse
                 let acc = &app.accounts[*a];
                 g.draw_text(c, (r.0 + cw / 2 + 2, r.1 + 5), &acc.label, ((r.2 / cw) as usize).max(1), SKIN.accent, true);
             }
+            Entry::Note(a) => {
+                let (text, color) = match app.need(*a) {
+                    Need::Password => ("serve la password", theme::ERROR),
+                    Need::SignIn => ("serve l'accesso", theme::ERROR),
+                    Need::Client => ("serve il client OAuth", theme::ERROR),
+                    Need::Ready => ("", theme::DIM),
+                };
+                g.draw_text(c, (r.0 + cw / 2 + 2, r.1), text, ((r.2 / cw) as usize).max(1), color, false);
+            }
             Entry::Folder(a, f) => {
                 let folder = &app.folders[*a][*f];
                 let here = *a == app.account && folder.name == app.folder;
@@ -299,6 +314,20 @@ pub fn draw(c: &mut Canvas, g: &mut Glyphs, app: &Mail, size: (i32, i32), focuse
                 y += ch;
             }
             button(c, g, l.link, "Accedi", true);
+            return;
+        }
+        Mode::NoClient { account } => {
+            let acc = &app.accounts[*account];
+            g.draw_text(c, (hx + PAD, PAD), &format!("{}: serve il client OAuth", acc.label), hroom, theme::FG, true);
+            g.draw_text(c, (hx + PAD, PAD + ch + 4), "Esc: chiudi · Ctrl+Tab: un altro account", hroom, theme::DIM, false);
+            let (bx, by, bw, _) = l.body;
+            let cols = ((bw / cw) as usize).max(1);
+            let say = "Per Gmail e Outlook l'accesso passa da un client OAuth che crei tu (Google Cloud, o Entra per Microsoft): non si può riusare quello di un altro programma. Scritto `client-id` (e per Google `client-secret`) nel blocco di questo account in ~/.config/davide-apps/mail, riapri la posta e premi Invio per accedere. I passi sono in docs/mail-to-test.md. Gli altri account non ne hanno bisogno: iCloud e i server normali chiedono solo la password.";
+            let mut y = by;
+            for line in wrap(say, cols) {
+                g.draw_text(c, (bx, y), &say[line.start..line.end], cols, theme::FG, false);
+                y += ch;
+            }
             return;
         }
         Mode::Auth(url) => {

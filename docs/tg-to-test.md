@@ -112,3 +112,14 @@ the real clients accept them is what this checks. If something fails, note at wh
 - [ ] Esc or a click outside closes the panel; Recenti shows the sticker just sent next time.
 - [ ] In a secret chat, sending a sticker says it is not possible yet.
 - [ ] After login `~/.local/share/davide-apps/tg/contacts` exists (mode 600) with one line per Telegram contact; it is not rewritten on a restart within a day.
+
+## Selecting, copying, menu, downloads (2026-12-17)
+
+- [ ] Drag over a message's text highlights it; dragging across several messages highlights from the start to the pointer; dragging past the top or bottom of the view scrolls it.
+- [ ] Double click selects a word, triple click the whole message, Shift+click extends the selection to the point clicked.
+- [ ] Ctrl+C inside one message pastes the plain text; across several, each part has a "Nome, hh:mm" line before it.
+- [ ] The highlight stays when scrolling; Esc or a click elsewhere drops it. Ctrl+C with text selected in the composer still copies that.
+- [ ] Right button on a message: "Copia" copies the selection when the message is part of it, else its text; "Seleziona" selects the whole message (then Shift+click another to extend).
+- [ ] On a photo: "Copia immagine" then paste in an image editor or the file manager; on a sticker the same.
+- [ ] On a photo, file, voice note or video: "Apri", "Salva con nome…", "Mostra nella cartella" (the header says "scarico il file…", then the file manager shows the folder with the file under the cursor), "Copia percorso" (paste it in a terminal).
+- [ ] `~/.cache/davide-apps/tg/files/<chat>_<id>/` holds files named as in Telegram, voice notes `vocale-<id>.ogg`, videos `video-<id>.mp4`, photos `foto-<id>.jpg`; nothing else is downloaded unasked.

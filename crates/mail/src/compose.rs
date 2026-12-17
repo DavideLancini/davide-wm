@@ -15,6 +15,7 @@ pub struct Draft {
     pub body: String,
     pub in_reply_to: String,
     pub references: Vec<String>,
+    pub reply_to: String,
     /// The Drafts folder's message this one continues, to delete once saved or sent.
     pub resume: Option<u32>,
 }
@@ -74,6 +75,9 @@ pub fn build(from: &Addr, d: &Draft, now: i64) -> Vec<u8> {
     }
     if !cc.is_empty() {
         h.push(format!("Cc: {}", list(&cc)));
+    }
+    if !d.reply_to.trim().is_empty() {
+        h.push(format!("Reply-To: {}", list(&parse_addrs(&d.reply_to))));
     }
     h.push(format!("Subject: {}", encode_words(&d.subject)));
     h.push(format!("Message-ID: {id}"));

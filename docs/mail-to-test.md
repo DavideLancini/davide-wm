@@ -29,6 +29,12 @@ provider: icloud
 
 Other keys: `imap: host:port tls|none`, `smtp: host:port tls|starttls|none`, `auth: password|oauth` (custom servers), `save-sent: yes|no` (default: no for Gmail and Outlook, which file sent mail themselves; yes otherwise), `fetch: 500` (headers kept per folder). A mistake in a block is reported in the window and the block is skipped.
 
+## Importing the accounts of other clients
+
+`davide-wm msg mail-import` (or Ctrl+I in the window, or `cargo run -p mail --bin mail-import [-- --write]` for a dry run in the terminal) reads the account *definitions* of Betterbird/Thunderbird (every profile's `prefs.js`: server, port, security, user name, identity, SMTP server, reply-to, signature) and aerc (`accounts.conf`: host, user, port), and adds the new ones to the accounts file. Nothing else is read: no stored password, token or login (`logins.json`, `key4.db`, keyrings), no message. The old file is copied to `mail.bak-<time>` before a change; an account already in the file (same address, same server) is left alone, so it is safe to repeat. Gmail, Outlook and iCloud accounts get the presets; other servers get their `imap:` and `smtp:` lines. POP3 accounts are not imported (this app is IMAP only). Betterbird's local copies of the mail are not imported either: the IMAP sync rebuilds the cache.
+
+An imported account has no secret. The rail shows under its name what it lacks, and choosing it shows the prompt, one account at a time: **serve la password** (the window asks, Enter keeps it in the Secret Service), **serve l'accesso** (Enter opens the browser sign-in), **serve il client OAuth** (Gmail and Outlook accounts: `client-id`, and for Google `client-secret`, are not in the file yet, see below; Betterbird's own client ids belong to Mozilla and cannot be reused).
+
 ## Google (Gmail): what you create
 
 1. https://console.cloud.google.com, new project (e.g. "davide-mail").

@@ -101,7 +101,7 @@ pub enum Command {
     /// Opens contacts, the address book, or its window if it is open.
     Contacts,
     /// Opens mail, the mail client, or its window if it is open.
-    Mail,
+    Mail { import: bool },
     /// Opens tg, the Telegram client, or its window if it is open.
     Tg,
     /// Opens a file manager window on a folder (a file: on its folder), home
@@ -187,13 +187,14 @@ fn parse(line: &str) -> Result<Command, String> {
         "wa" => Ok(Command::Wa),
         "wa-check" => Ok(Command::WaCheck),
         "contacts" => Ok(Command::Contacts),
-        "mail" => Ok(Command::Mail),
+        "mail" => Ok(Command::Mail { import: false }),
+        "mail-import" => Ok(Command::Mail { import: true }),
         "files" => Ok(Command::Files((!arg.is_empty()).then(|| arg.to_string()))),
         "term" => Ok(Command::Term((!arg.is_empty()).then(|| arg.to_string()))),
         "term-run" if !arg.is_empty() => Ok(Command::TermRun(arg.to_string())),
         "clipboard-import" if !arg.is_empty() => Ok(Command::ClipboardImport(arg.to_string())),
         "exit" => Ok(Command::Exit),
-        _ => Err("commands: workspace <1-41|chat|special>, exec <cmd>, close, windows, focus-app <app-id>, upgrade, pointer <x> <y>, click, press, release, key <code>..., focused, blank, wake, screensaver [cycle|on|off|auto|<secs>], lid-inhibit [toggle], outputs, clipboard, notifications, screenshot <file.png>, cast [window], cast-stop <id>, lock, dnd [on|off], damage on|off, cursor hw|sw, night [on|off|auto], gpu-ui [on|off], term [dir], term-run <cmd>, files [path], tg, wa, contacts, mail, clipboard-import <file>, exit".into()),
+        _ => Err("commands: workspace <1-41|chat|special>, exec <cmd>, close, windows, focus-app <app-id>, upgrade, pointer <x> <y>, click, press, release, key <code>..., focused, blank, wake, screensaver [cycle|on|off|auto|<secs>], lid-inhibit [toggle], outputs, clipboard, notifications, screenshot <file.png>, cast [window], cast-stop <id>, lock, dnd [on|off], damage on|off, cursor hw|sw, night [on|off|auto], gpu-ui [on|off], term [dir], term-run <cmd>, files [path], tg, wa, contacts, mail, mail-import, clipboard-import <file>, exit".into()),
     }
 }
 

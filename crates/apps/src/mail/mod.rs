@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use ::mail::compose::{complete, last_token};
 use ::mail::model::{rows, Row};
-use ::mail::{AccountInfo, Addr, Cmd, Draft, Event, Flags, Folder, Header, Kind, Shown, To};
+use ::mail::{AccountInfo, Addr, Cmd, Draft, Event, Flags, Folder, Header, Kind, Need, Shown, To};
 use wire::*;
 
 use crate::canvas::Canvas;
@@ -48,8 +48,10 @@ pub struct Window {
     pending: (i32, i32),
 }
 
-/// A window to open.
-pub struct Open;
+/// A window to open (`import`: look for the accounts of other clients first).
+pub struct Open {
+    pub import: bool,
+}
 
 /// Which messages the list shows.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -64,6 +66,8 @@ pub enum Show {
 pub enum Entry {
     Account(usize),
     Folder(usize, usize),
+    /// What the account above lacks.
+    Note(usize),
 }
 
 /// A message being written: To, Cc, Subject, body.
@@ -91,6 +95,8 @@ pub enum Mode {
     Compose(Compose),
     Password { account: usize, editor: Editor, wrong: bool },
     SignIn { account: usize },
+    /// The account's OAuth client is not in the accounts file.
+    NoClient { account: usize },
     /// The sign-in's address, to open in a browser.
     Auth(String),
     /// "Delete for good?" for the chosen message of a trash.
@@ -103,6 +109,7 @@ pub struct Mail {
     notice: Option<(String, Instant)>,
     busy: bool,
     accounts: Vec<AccountInfo>,
+    needs: Vec<(String, Need)>,
     folders: Vec<Vec<Folder>>,
     account: usize,
     folder: String,
@@ -134,6 +141,7 @@ impl Default for Mail {
             notice: None,
             busy: false,
             accounts: Vec::new(),
+            needs: Vec::new(),
             folders: Vec::new(),
             account: 0,
             folder: "INBOX".into(),
@@ -170,9 +178,28 @@ impl Mail {
         let mut v = Vec::new();
         for a in 0..self.accounts.len() {
             v.push(Entry::Account(a));
+            if self.need(a) != Need::Ready {
+                v.push(Entry::Note(a));
+            }
             v.extend((0..self.folders.get(a).map_or(0, Vec::len)).map(|f| Entry::Folder(a, f)));
         }
         v
+    }
+
+    pub(crate) fn need(&self, a: usize) -> Need {
+        let id = self.accounts.get(a).map(|a| a.id.as_str());
+        self.needs.iter().find(|(i, _)| Some(i.as_str()) == id).map_or(Need::Ready, |(_, n)| *n)
+    }
+
+    /// The prompt for what an account lacks, if it lacks anything.
+    fn prompt(&mut self, a: usize) -> bool {
+        match self.need(a) {
+            Need::Ready => return false,
+            Need::Password => self.mode = Mode::Password { account: a, editor: Editor::secret(), wrong: false },
+            Need::SignIn => self.mode = Mode::SignIn { account: a },
+            Need::Client => self.mode = Mode::NoClient { account: a },
+        }
+        true
     }
 
     pub(crate) fn current_folder(&self) -> Option<&Folder> {
@@ -250,8 +277,8 @@ impl Mail {
         match e {
             Event::Accounts(a) => {
                 self.folders = vec![Vec::new(); a.len()];
+                self.start = !a.is_empty() && self.accounts.is_empty();
                 self.accounts = a;
-                self.start = !self.accounts.is_empty();
             }
             Event::Folders { account, folders } => {
                 if let Some(a) = self.accounts.iter().position(|a| a.id == account) {
@@ -282,6 +309,7 @@ impl Mail {
             }
             Event::Draft { account, draft } => {
                 if let Some(a) = self.accounts.iter().position(|x| x.id == account) {
+                    let draft = self.signed(a, draft);
                     self.mode = Mode::Compose(Mail::open_compose(a, &draft));
                 }
             }
@@ -325,7 +353,24 @@ impl Mail {
             }
             Event::Auth { url, .. } => self.mode = Mode::Auth(url),
             Event::Addresses(a) => self.addresses = a,
+            Event::Needs(n) => {
+                self.needs = n;
+                if let Mode::NoClient { account } | Mode::SignIn { account } | Mode::Password { account, .. } = &self.mode {
+                    if self.need(*account) == Need::Ready {
+                        self.mode = Mode::Browse;
+                    }
+                }
+            }
         }
+    }
+
+    /// A new draft, a reply or a forward with the account's signature under the caret.
+    fn signed(&self, a: usize, mut d: Draft) -> Draft {
+        let sig = self.accounts.get(a).map_or("", |a| a.signature.as_str());
+        if !sig.is_empty() && d.resume.is_none() {
+            d.body = format!("\n\n-- \n{sig}{}", if d.body.is_empty() { String::new() } else { d.body.clone() });
+        }
+        d
     }
 
     fn notice(&mut self, text: &str) {
@@ -424,8 +469,11 @@ impl Program for Mail {
         !self.windows.is_empty() || self.sending
     }
 
-    fn request(c: &mut Client<Mail>, _: Open) {
+    fn request(c: &mut Client<Mail>, r: Open) {
         c.open_mail();
+        if r.import {
+            c.mail_send(Cmd::Import);
+        }
     }
 
     fn configure(c: &mut Client<Mail>, s: &mut State, i: usize, serial: u32) {
@@ -558,6 +606,9 @@ impl Client<Mail> {
     fn mail_open_folder(&mut self, account: usize, folder: &str) {
         let Some(id) = self.app.accounts.get(account).map(|a| a.id.clone()) else { return };
         self.app.set_folder(account, folder);
+        if !matches!(self.app.mode, Mode::Compose(_)) && self.app.prompt(account) {
+            return;
+        }
         if !matches!(self.app.mode, Mode::Compose(_)) {
             self.app.mode = Mode::Browse;
         }
@@ -566,6 +617,7 @@ impl Client<Mail> {
 
     fn mail_select_entry(&mut self, e: Entry) {
         match e {
+            Entry::Note(a) => self.mail_select_entry(Entry::Account(a)),
             Entry::Account(a) => {
                 let folder = self.app.folders.get(a).and_then(|f| f.first()).map_or("INBOX".to_string(), |f| f.name.clone());
                 self.mail_open_folder(a, &folder);
@@ -580,13 +632,21 @@ impl Client<Mail> {
 
     /// The next (or previous) folder of the rail.
     fn mail_step_folder(&mut self, back: bool) {
-        let folders: Vec<Entry> = self.app.rail().into_iter().filter(|e| matches!(e, Entry::Folder(..))).collect();
-        if folders.is_empty() {
+        let stops: Vec<Entry> = self.app.rail().into_iter().filter(|e| match e {
+            Entry::Folder(..) => true,
+            Entry::Account(a) => self.app.folders.get(*a).is_none_or(Vec::is_empty),
+            Entry::Note(_) => false,
+        }).collect();
+        if stops.is_empty() {
             return;
         }
-        let here = folders.iter().position(|e| matches!(e, Entry::Folder(a, f) if *a == self.app.account && self.app.folders[*a][*f].name == self.app.folder)).unwrap_or(0);
-        let n = folders.len();
-        self.mail_select_entry(folders[if back { (here + n - 1) % n } else { (here + 1) % n }]);
+        let here = stops.iter().position(|e| match e {
+            Entry::Folder(a, f) => *a == self.app.account && self.app.folders[*a][*f].name == self.app.folder,
+            Entry::Account(a) => *a == self.app.account,
+            Entry::Note(_) => false,
+        }).unwrap_or(0);
+        let n = stops.len();
+        self.mail_select_entry(stops[if back { (here + n - 1) % n } else { (here + 1) % n }]);
     }
 
     /// Asks for the message to show: at once, or when the choice rests.
@@ -756,7 +816,10 @@ impl Client<Mail> {
         match (kind, self.app.sel) {
             (Some(kind), Some(uid)) => self.mail_send(Cmd::Compose { account: id, folder: self.app.folder.clone(), uid, kind }),
             (Some(_), None) => {}
-            (None, _) => self.app.mode = Mode::Compose(Mail::open_compose(self.app.account, &Draft::default())),
+            (None, _) => {
+                let d = self.app.signed(self.app.account, Draft::default());
+                self.app.mode = Mode::Compose(Mail::open_compose(self.app.account, &d));
+            }
         }
     }
 
@@ -799,7 +862,8 @@ impl Client<Mail> {
         let rows = (self.mail_layout(i).list.3 / self.cell().1).max(1) as isize;
         let t = &mut self.app;
         match &mut t.mode {
-            Mode::Auth(_) | Mode::SignIn { .. } if sym == key::ESCAPE => t.mode = Mode::Browse,
+            Mode::Auth(_) | Mode::SignIn { .. } | Mode::NoClient { .. } if sym == key::ESCAPE => t.mode = Mode::Browse,
+            Mode::NoClient { .. } => return,
             Mode::Auth(_) => return,
             Mode::SignIn { account } => match sym {
                 key::RETURN | key::KP_ENTER => {
@@ -880,7 +944,9 @@ impl Client<Mail> {
             }
             Mode::Browse => {
                 let base = base.unwrap_or(0);
-                if ctrl && base == 0x6e {
+                if ctrl && base == 0x69 {
+                    self.mail_send(Cmd::Import);
+                } else if ctrl && base == 0x6e {
                     self.mail_compose(None);
                 } else if ctrl && base == 0x72 {
                     self.mail_compose(Some(if shift { Kind::ReplyAll } else { Kind::Reply }));
@@ -1140,10 +1206,11 @@ mod tests {
     fn app() -> Mail {
         let mut a = Mail::default();
         a.accounts = vec![
-            AccountInfo { id: "personale".into(), label: "Personale".into(), address: "me@gmail.com".into(), oauth: true },
-            AccountInfo { id: "icloud".into(), label: "iCloud".into(), address: "me@icloud.com".into(), oauth: false },
+            AccountInfo { id: "personale".into(), label: "Personale".into(), address: "me@gmail.com".into(), oauth: true, signature: "Davide Lancini\nlancini.net".into() },
+            AccountInfo { id: "icloud".into(), label: "iCloud".into(), address: "me@icloud.com".into(), oauth: false, signature: String::new() },
         ];
         a.folders = vec![folders(2), folders(0)[..3].to_vec()];
+        a.needs = vec![("personale".into(), Need::Ready), ("icloud".into(), Need::Password)];
         a.headers = headers();
         a.rebuild();
         a.addresses = vec![Addr { name: "Anna Rossi".into(), email: "anna@example.com".into() }, Addr { name: "Annalisa Verdi".into(), email: "annalisa@example.net".into() }, Addr { name: "Bruno Bianchi".into(), email: "bruno@example.com".into() }];
@@ -1154,7 +1221,7 @@ mod tests {
     fn the_rail_lists_each_account_with_its_folders() {
         let a = app();
         let r = a.rail();
-        assert_eq!((r.len(), r[0], r[1], r[7]), (6 + 3 + 2, Entry::Account(0), Entry::Folder(0, 0), Entry::Account(1)));
+        assert_eq!((r.len(), r[0], r[1], r[7]), (6 + 3 + 2 + 1, Entry::Account(0), Entry::Folder(0, 0), Entry::Account(1)));
     }
 
     #[test]
@@ -1200,7 +1267,7 @@ mod tests {
         let mut a = app();
         a.apply(Event::Draft { account: "personale".into(), draft: Draft { to: "Anna Rossi <anna@example.com>".into(), subject: "Re: Pranzo".into(), body: "\n\nIl giorno, Anna ha scritto:\n> ciao\n".into(), in_reply_to: "<1@x>".into(), ..Default::default() } });
         let Mode::Compose(c) = &mut a.mode else { panic!() };
-        assert_eq!((c.field, c.editors[3].text().starts_with("\n\nIl")), (3, true));
+        assert_eq!((c.field, c.editors[3].text().starts_with("\n\n-- \nDavide Lancini")), (3, true));
         assert_eq!(Mail::draft_of(c), c.saved, "nothing to lose yet");
         c.editors[0] = Mail::editor("anna@example.com, ann");
         c.field = 0;
@@ -1210,6 +1277,22 @@ mod tests {
         let Mode::Compose(c) = &mut a.mode else { panic!() };
         c.editors[0] = Mail::editor("br");
         assert_eq!(a.suggestions(match &a.mode { Mode::Compose(c) => c, _ => unreachable!() }).len(), 1);
+    }
+
+    #[test]
+    fn an_account_that_lacks_something_says_so_and_opens_on_its_prompt() {
+        let mut a = app();
+        assert_eq!(a.rail().iter().filter(|e| matches!(e, Entry::Note(_))).count(), 1, "only iCloud lacks something");
+        assert!(a.prompt(1) && matches!(a.mode, Mode::Password { account: 1, wrong: false, .. }));
+        a.apply(Event::Needs(vec![("personale".into(), Need::Client), ("icloud".into(), Need::Ready)]));
+        assert!(matches!(a.mode, Mode::Browse), "the password prompt ends when the account is ready");
+        assert!(a.prompt(0) && matches!(a.mode, Mode::NoClient { .. }));
+        a.apply(Event::Needs(vec![("personale".into(), Need::SignIn), ("icloud".into(), Need::Ready)]));
+        assert!(matches!(a.mode, Mode::NoClient { .. }) && a.prompt(0) && matches!(a.mode, Mode::SignIn { .. }));
+        let d = a.signed(0, Draft { body: "\n\nIl giorno, X ha scritto:\n> y\n".into(), ..Default::default() });
+        assert!(d.body.starts_with("\n\n-- \nDavide Lancini\nlancini.net\n\nIl giorno"), "{:?}", d.body);
+        assert_eq!(a.signed(1, Draft::default()).body, "", "no signature, nothing added");
+        assert_eq!(a.signed(0, Draft { resume: Some(3), body: "x".into(), ..Default::default() }).body, "x", "a draft keeps what it had");
     }
 
     #[test]
@@ -1251,13 +1334,13 @@ mod tests {
         let mut a = Client::with_stream(ours, Mail::default()).unwrap();
         (a.compositor, a.wm_base, a.shm) = (100, 101, 102);
         let mut s = State::default();
-        a.request(Open);
+        a.request(Open { import: false });
         let surface = a.app.windows[0].surface;
         a.app.set_pending(a.app.windows[0].toplevel, (1200, 760));
         a.mail_configure(&mut s, 0, 1);
         let mut gpu = render::Renderer::new("/dev/dri/renderD128").ok();
         let mut shapes = ui::Shapes::new();
-        for name in ["mail-list", "mail-compose", "mail-password", "mail-signin", "mail-none", "mail-confirm"] {
+        for name in ["mail-list", "mail-compose", "mail-password", "mail-signin", "mail-noclient", "mail-none", "mail-confirm"] {
             let w = a.app.windows.remove(0);
             a.app = if name == "mail-none" { Mail::default() } else { app() };
             a.app.windows.push(w);
@@ -1277,6 +1360,10 @@ mod tests {
                 }
                 "mail-password" => a.app.mode = Mode::Password { account: 1, editor: Mail::editor(""), wrong: true },
                 "mail-signin" => a.app.mode = Mode::SignIn { account: 0 },
+                "mail-noclient" => {
+                    a.app.needs[0].1 = Need::Client;
+                    a.app.mode = Mode::NoClient { account: 0 };
+                }
                 "mail-confirm" => {
                     a.app.account = 0;
                     a.app.folder = "Trash".into();

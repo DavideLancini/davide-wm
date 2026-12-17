@@ -271,7 +271,7 @@ struct App {
     tg_open: bool,
     wa_open: bool,
     contacts_open: bool,
-    mail_open: bool,
+    mail_open: Option<bool>,
     /// When the apps last failed: they start again a little later.
     apps_failed: Option<Instant>,
 }
@@ -1456,7 +1456,7 @@ impl App {
             ipc::Command::Wa => self.wa_open = true,
             ipc::Command::WaCheck => return ::apps::wa::check_report(),
             ipc::Command::Contacts => self.contacts_open = true,
-            ipc::Command::Mail => self.mail_open = true,
+            ipc::Command::Mail { import } => self.mail_open = Some(self.mail_open.unwrap_or(false) || import),
             ipc::Command::Term(cwd) => self.term_open.push(terminal::Open { cwd, ..Default::default() }),
             ipc::Command::TermRun(cmd) => self.term_open.push(terminal::Open { cwd: None, cmd: Some(cmd), hold: false }),
             ipc::Command::ClipboardImport(path) => {
@@ -2078,7 +2078,7 @@ fn new_app(backend: Backend, state: State, socket: Socket, ipc: ipc::Ipc, main_m
         tg_open: false,
         wa_open: false,
         contacts_open: false,
-        mail_open: false,
+        mail_open: None,
         apps_failed: None,
     }
 }
@@ -2303,7 +2303,7 @@ impl App {
             log!("an app panicked while drawing: dropped, to start again");
             self.drop_apps();
         }
-        self.apps_touched |= !self.files_open.is_empty() || self.tg_open || self.wa_open || self.contacts_open || self.mail_open;
+        self.apps_touched |= !self.files_open.is_empty() || self.tg_open || self.wa_open || self.contacts_open || self.mail_open.is_some();
         let paths = std::mem::take(&mut self.files_open);
         if self.state.apps.is_none() && !paths.is_empty() {
             // Not running (it failed): the old way.
@@ -2327,10 +2327,10 @@ impl App {
                 log!("wa: {e}");
             }
         }
-        if std::mem::take(&mut self.mail_open) {
+        if let Some(import) = self.mail_open.take() {
             if self.state.apps.is_none() {
                 log!("mail: the apps are not running");
-            } else if let Some(Err(e)) = self.with_apps(|a, s| Some(a.open_mail(s))) {
+            } else if let Some(Err(e)) = self.with_apps(|a, s| Some(a.open_mail(s, import))) {
                 log!("mail: {e}");
             }
         }

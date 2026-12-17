@@ -25,6 +25,8 @@ const PLAY: char = '\u{f04b}';
 const PAUSE: char = '\u{f04c}';
 const SPINNER: char = '\u{f110}';
 const CLOSE: char = '\u{f00d}';
+/// The text of the messages selected with the pointer.
+const MARK: Color = theme::rgb(0x5b8fd6);
 const STICKER_ICON: char = '\u{f249}';
 const STAR: char = '\u{f005}';
 const LOCK: char = '\u{f023}';
@@ -231,11 +233,51 @@ pub struct Row {
     pub chips: Vec<Chip>,
     /// Cells the content takes, when it is not its text's.
     pub span: Option<usize>,
+    /// For a row of the message's text: the bytes of `Msg::text` it shows.
+    pub text: Option<(usize, usize)>,
 }
 
 impl Row {
     fn new(msg: Option<i32>, indent: usize, pieces: Vec<(String, Look)>) -> Row {
-        Row { msg, indent, pieces, picture: None, bubble: None, stamp: None, quote: false, avatar: None, audio: false, chips: Vec::new(), span: None }
+        Row { msg, indent, pieces, picture: None, bubble: None, stamp: None, quote: false, avatar: None, audio: false, chips: Vec::new(), span: None, text: None }
+    }
+
+    /// The byte of the message's text at `col` cells from the row's indent:
+    /// the nearest boundary between two characters.
+    pub fn offset_at(&self, col: f64) -> Option<usize> {
+        let (start, _) = self.text?;
+        let (mut at, mut bytes) = (0, 0);
+        for ch in self.pieces.iter().flat_map(|(s, _)| s.chars()) {
+            let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+            if col * 2.0 <= (2 * at + w) as f64 {
+                break;
+            }
+            at += w;
+            bytes += ch.len_utf8();
+        }
+        Some(start + bytes)
+    }
+
+    /// The cells from the row's indent that bytes `from..to` of the message's text cover.
+    pub fn cells_of(&self, from: usize, to: usize) -> Option<(usize, usize)> {
+        let (start, end) = self.text?;
+        let (from, to) = (from.clamp(start, end), to.clamp(start, end));
+        if from >= to {
+            return None;
+        }
+        let (mut at, mut byte) = (0, start);
+        let (mut a, mut b) = (0, 0);
+        for ch in self.pieces.iter().flat_map(|(s, _)| s.chars()) {
+            if byte == from {
+                a = at;
+            }
+            at += unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+            byte += ch.len_utf8();
+            if byte == to {
+                b = at;
+            }
+        }
+        Some((a, b))
     }
 
     /// The link of the piece at column `col` (from the row's indent).
@@ -474,7 +516,9 @@ pub fn rows(c: &Chats, cols: usize, (cw, ch): (i32, i32)) -> Vec<Row> {
         }
         if !m.text.is_empty() {
             for l in wrap(&m.text, maxw) {
-                body.push(Row::new(id, 0, styled(m, l.start, l.end)));
+                let mut r = Row::new(id, 0, styled(m, l.start, l.end));
+                r.text = Some((l.start, l.end));
+                body.push(r);
             }
         }
         // Reactions, as chips that wrap.
@@ -1066,6 +1110,7 @@ pub fn draw(c: &mut Canvas, g: &mut Glyphs, chats: &Chats, size: (i32, i32), err
     let (vx, vy, vw, vh) = l.view;
     let cols = (vw / cw).max(1) as usize;
     let all = rows(chats, cols, g.cell);
+    let marks = chats.sel_spans();
     let view_rows = (vh / ch).max(0) as usize;
     let first = first_row(all.len(), view_rows, chats.scroll);
     let loading = chats.open.and_then(|o| chats.history.get(&o)).is_some_and(|h| h.loading);
@@ -1091,6 +1136,9 @@ pub fn draw(c: &mut Canvas, g: &mut Glyphs, chats: &Chats, size: (i32, i32), err
             c.fill(x - cw / 2 - 1, y + 2, 2, ch - 4, theme::ACCENT);
         }
         let bubble_right = row.bubble.map_or(cols, |b| b.left + b.width - 1);
+        if let Some((a, b)) = row.msg.and_then(|id| marks.get(&id)).and_then(|(from, to)| row.cells_of(*from, *to)) {
+            c.fill(x + a as i32 * cw, y + 1, (b - a) as i32 * cw, ch - 2, MARK);
+        }
         draw_pieces(c, g, (x, y), &row.pieces, bubble_right.saturating_sub(row.indent));
         if let (Some(stamp), Some(b)) = (&row.stamp, &row.bubble) {
             let faint = if b.kind == BubbleKind::Out { theme::DIM_OUT } else { theme::DIM };

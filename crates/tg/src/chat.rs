@@ -538,11 +538,54 @@ fn audio(m: &Media) -> Option<Audio> {
     })
 }
 
-/// The name a photo or file is saved under.
-fn file_name(m: &Media, id: i32) -> Option<String> {
+/// The extension programs know a type of file by.
+fn extension(mime: &str) -> Option<&'static str> {
+    Some(match mime {
+        "audio/ogg" => "ogg",
+        "audio/mpeg" => "mp3",
+        "audio/mp4" | "audio/m4a" | "audio/x-m4a" => "m4a",
+        "audio/flac" => "flac",
+        "audio/wav" | "audio/x-wav" => "wav",
+        "video/mp4" => "mp4",
+        "video/webm" => "webm",
+        "video/quicktime" => "mov",
+        "video/x-matroska" => "mkv",
+        "image/jpeg" => "jpg",
+        "image/png" => "png",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "application/pdf" => "pdf",
+        "application/zip" => "zip",
+        "text/plain" => "txt",
+        "application/x-tgsticker" => "tgs",
+        _ => return None,
+    })
+}
+
+/// The name a photo or file is saved and cached under: its own, else one
+/// that says what it is and has the extension other programs look for.
+pub fn file_name(m: &Media, id: i32) -> Option<String> {
     match m {
         Media::Photo(_) => Some(format!("foto-{id}.jpg")),
-        Media::Document(d) => Some(d.name().filter(|n| !n.is_empty()).map_or_else(|| format!("file-{id}"), str::to_string)),
+        Media::Document(d) => {
+            if let Some(n) = d.name().filter(|n| !n.is_empty()) {
+                return Some(n.to_string());
+            }
+            let mime = d.mime_type().unwrap_or("");
+            let kind = if audio(m).is_some_and(|a| a.voice) {
+                "vocale"
+            } else if mime.starts_with("audio/") {
+                "audio"
+            } else if mime.starts_with("video/") {
+                "video"
+            } else {
+                "file"
+            };
+            Some(match extension(mime) {
+                Some(ext) => format!("{kind}-{id}.{ext}"),
+                None => format!("{kind}-{id}"),
+            })
+        }
         _ => None,
     }
 }
@@ -610,6 +653,13 @@ pub fn msg(m: &Message) -> Msg {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn files_get_the_extension_programs_look_for() {
+        assert_eq!(extension("audio/ogg"), Some("ogg"));
+        assert_eq!(extension("video/mp4"), Some("mp4"));
+        assert_eq!(extension("application/x-unknown"), None);
+    }
 
     #[test]
     fn waveform_unpacks_five_bits_a_sample() {

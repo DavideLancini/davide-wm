@@ -925,11 +925,7 @@ impl Link {
     async fn cached(&self, chat: ChatId, id: i32) -> Result<PathBuf, String> {
         use grammers_client::media::Media;
         let media = self.media(chat, id).await?;
-        let name = match &media {
-            Media::Photo(_) => format!("{id}.jpg"),
-            Media::Document(d) => plain_name(d.name().filter(|n| !n.is_empty()).unwrap_or(&format!("{id}"))),
-            _ => return Err("niente da scaricare".into()),
-        };
+        let name = plain_name(&chat::file_name(&media, id).ok_or("niente da scaricare")?);
         let path = cache().join("files").join(format!("{}_{id}", chat.bot_api_dialog_id_unchecked())).join(name);
         if !path.exists() {
             let data = self.fetch(&media).await?;

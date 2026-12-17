@@ -170,14 +170,14 @@ impl Apps {
     }
 
     /// Starts mail if it is not running, and asks it for its window.
-    pub fn open_mail(&mut self, s: &mut State) -> io::Result<()> {
+    pub fn open_mail(&mut self, s: &mut State, import: bool) -> io::Result<()> {
         if self.mail.is_none() {
             let (ours, client) = connect(s)?;
             let host = Host::new(Client::with_stream(ours, Mail::default())?, Vec::new(), true)?;
             self.mail = Some(Slot { host, client });
         }
         if let Some(m) = &mut self.mail {
-            m.host.client.request(OpenMail);
+            m.host.client.request(OpenMail { import });
         }
         Ok(())
     }

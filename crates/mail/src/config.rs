@@ -15,6 +15,8 @@
 //! auth: password              # custom only: password or oauth
 //! save-sent: yes              # append sent mail to Sent (default: not on gmail, outlook)
 //! fetch: 500                  # headers kept per folder
+//! reply-to: other@example.org # optional
+//! signature: Name\nRole      # optional, \n is a line break
 //! ```
 
 use std::path::{Path, PathBuf};
@@ -68,6 +70,9 @@ pub struct Account {
     pub tenant: String,
     pub save_sent: bool,
     pub fetch: usize,
+    pub reply_to: String,
+    /// Added under new messages; `\n` in the file is a line break.
+    pub signature: String,
 }
 
 pub fn path() -> PathBuf {
@@ -81,7 +86,7 @@ pub fn dir() -> PathBuf {
     data.join("davide-apps/mail")
 }
 
-fn slug(s: &str) -> String {
+pub fn slug(s: &str) -> String {
     let t: String = s.chars().map(|c| if c.is_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
     t.trim_matches('-').to_string()
 }
@@ -137,6 +142,8 @@ fn build(b: &[(String, String)]) -> Result<Account, String> {
             Some(v) => matches!(v, "yes" | "true" | "1"),
             None => !matches!(provider, Provider::Gmail | Provider::Outlook),
         },
+        reply_to: get("reply-to").unwrap_or("").to_string(),
+        signature: get("signature").unwrap_or("").replace("\\n", "\n"),
         fetch: get("fetch").and_then(|v| v.parse().ok()).unwrap_or(500).clamp(20, 5000),
         label,
         address,

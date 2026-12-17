@@ -135,6 +135,23 @@ pub struct StickerPanel {
     pub list_top: usize,
 }
 
+/// A range of text across the messages: where it began and where it is
+/// now, each a message and a byte of its text.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sel {
+    pub anchor: (i32, usize),
+    pub head: (i32, usize),
+}
+
+/// What to do with a file once it has been downloaded.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Follow {
+    Open,
+    Show,
+    CopyPath,
+    CopyImage,
+}
+
 /// How long someone stays "typing" without another sign of it.
 const TYPING_FOR: Duration = Duration::from_secs(6);
 /// How often our own typing is announced.
@@ -162,6 +179,14 @@ pub enum Act {
     Open,
     /// Its photo or file, saved where the file chooser says.
     Save,
+    /// Its file's folder in the file manager, the file selected (downloaded first).
+    Show,
+    /// Its file's path on the clipboard (downloaded first).
+    CopyPath,
+    /// Its picture on the clipboard.
+    CopyImage,
+    /// The whole message selected, to copy it with others.
+    Select,
     /// Opens the reactions to pick one.
     React,
     /// Pins the message in its chat, or unpins it.
@@ -190,10 +215,14 @@ impl Act {
             Act::Reply => "Rispondi",
             Act::Edit => "Modifica",
             Act::Forward => "Inoltra",
-            Act::Copy => "Copia il testo",
+            Act::Copy => "Copia",
             Act::OpenLink => "Apri il link",
-            Act::Open => "Apri il file",
+            Act::Open => "Apri",
             Act::Save => "Salva con nome…",
+            Act::Show => "Mostra nella cartella",
+            Act::CopyPath => "Copia percorso",
+            Act::CopyImage => "Copia immagine",
+            Act::Select => "Seleziona",
             Act::React => "Reagisci…",
             Act::PinMessage => "Fissa il messaggio",
             Act::UnpinMessage => "Non fissare più",
@@ -221,6 +250,7 @@ impl Act {
             Act::Copy => "c",
             Act::OpenLink | Act::Open => "o",
             Act::Save => "s",
+            Act::Show | Act::CopyPath | Act::CopyImage | Act::Select => "",
             Act::React | Act::PinMessage | Act::UnpinMessage | Act::StartSecret | Act::CloseSecret => "",
             Act::MarkRead | Act::MarkUnread => "Ctrl+U",
             Act::Pin | Act::Unpin => "Ctrl+P",
@@ -263,6 +293,8 @@ pub struct Reaction {
     pub attach: bool,
     /// A file to save: the chooser is wanted for its destination (chat, message, name).
     pub save: Option<(ChatId, i32, String)>,
+    /// A picture for the clipboard: its type and bytes.
+    pub image: Option<(&'static str, Vec<u8>)>,
     /// The key was for none of this.
     pub unhandled: bool,
 }
@@ -333,6 +365,12 @@ pub struct Chats {
     /// The emoji panel over the composer, while open.
     pub emojis: Option<EmojiPanel>,
     pub stickers: Option<StickerPanel>,
+    /// The text selected across the messages.
+    pub sel: Option<Sel>,
+    /// Where the button went down on text: dragging extends the selection from here.
+    pub drag_from: Option<(i32, usize)>,
+    /// What a download asked for is to be followed by.
+    pub follow: HashMap<(ChatId, i32), Follow>,
     /// The installed sticker sets, once the back end has said.
     pub sticker_sets: Option<Vec<(Pack, String)>>,
     sticker_sets_asked: bool,
@@ -394,6 +432,9 @@ impl Chats {
             picker: None,
             emojis: None,
             stickers: None,
+            sel: None,
+            drag_from: None,
+            follow: HashMap::new(),
             sticker_sets: None,
             sticker_sets_asked: false,
             sticker_items: HashMap::new(),
@@ -485,12 +526,80 @@ impl Chats {
     /// Closes the open chat; the list's highlight goes to it.
     fn close_chat(&mut self) {
         let Some(o) = self.open.take() else { return };
-        self.stickers = None;
+        (self.stickers, self.sel) = (None, None);
         self.picked = self.visible().iter().position(|i| self.list[*i].id == o).unwrap_or(0);
         (self.selected, self.scroll, self.reply, self.editing, self.found, self.confirm, self.menu) = (None, 0, None, None, None, None, None);
         if !self.composer.text().is_empty() {
             self.composer = Editor::new();
         }
+    }
+
+    /// The messages the selection covers and, in each, the bytes of its text.
+    pub fn sel_list(&self) -> Vec<(&Msg, (usize, usize))> {
+        let Some(s) = self.sel else { return Vec::new() };
+        let shown = self.shown();
+        let at = |id: i32| shown.iter().position(|m| m.id == id);
+        let (Some(a), Some(b)) = (at(s.anchor.0), at(s.head.0)) else { return Vec::new() };
+        let ((i, from), (j, to)) = if (a, s.anchor.1) <= (b, s.head.1) { ((a, s.anchor.1), (b, s.head.1)) } else { ((b, s.head.1), (a, s.anchor.1)) };
+        (i..=j)
+            .filter(|k| !shown[*k].service)
+            .map(|k| {
+                let m = shown[k];
+                let len = m.text.len();
+                (m, (if k == i { from.min(len) } else { 0 }, if k == j { to.min(len) } else { len }))
+            })
+            .collect()
+    }
+
+    /// The selected bytes of each message, by id.
+    pub fn sel_spans(&self) -> HashMap<i32, (usize, usize)> {
+        self.sel_list().into_iter().map(|(m, s)| (m.id, s)).collect()
+    }
+
+    /// Whether message `id` is part of the selection.
+    pub fn sel_touches(&self, id: i32) -> bool {
+        self.sel_list().iter().any(|(m, _)| m.id == id)
+    }
+
+    /// The selection is a range of text (not just a click).
+    pub fn has_sel(&self) -> bool {
+        self.sel.is_some()
+    }
+
+    /// The selected text: inside one message, as it is; across several, each
+    /// with a line of its sender and time.
+    pub fn sel_text(&self) -> Option<String> {
+        let list = self.sel_list();
+        let label = |m: &Msg| m.media.as_ref().map(|l| format!("[{l}]")).unwrap_or_default();
+        let body = |m: &Msg, (from, to): (usize, usize)| if from < to { m.text[from..to].to_string() } else if m.text.is_empty() { label(m) } else { String::new() };
+        match list[..] {
+            [] => None,
+            [(m, s)] => Some(body(m, s)).filter(|t| !t.is_empty()),
+            _ => {
+                let parts: Vec<String> = list
+                    .into_iter()
+                    .filter_map(|(m, s)| {
+                        let text = body(m, s);
+                        let who = if m.out { "Tu" } else { m.sender.as_str() };
+                        (!text.is_empty()).then(|| format!("{who}, {}\n{text}", crate::chatui::hm(m.date)))
+                    })
+                    .collect();
+                Some(parts.join("\n\n")).filter(|t| !t.is_empty())
+            }
+        }
+    }
+
+    /// The word of message `id`'s text around byte `at`, as a range.
+    pub fn word_at(&self, id: i32, at: usize) -> (usize, usize) {
+        let Some(m) = self.message(id) else { return (0, 0) };
+        let class = |c: char| if c.is_alphanumeric() || c == '_' { 0 } else if c.is_whitespace() { 1 } else { 2 };
+        let at = at.min(m.text.len());
+        let (before, after) = m.text.split_at(at);
+        let Some(here) = after.chars().next().or_else(|| before.chars().next_back()) else { return (0, 0) };
+        let k = class(here);
+        let start = before.char_indices().rev().take_while(|(_, c)| class(*c) == k).last().map_or(at, |(i, _)| i);
+        let end = after.char_indices().find(|(_, c)| class(*c) != k).map_or(m.text.len(), |(i, _)| at + i);
+        (start, end)
     }
 
     /// The messages the view shows: the search's results (oldest first) or
@@ -514,7 +623,7 @@ impl Chats {
         self.stars_open = false;
         if self.open != Some(id) {
             self.open = Some(id);
-            self.stickers = None;
+            (self.stickers, self.sel) = (None, None);
             (self.selected, self.scroll, self.reply, self.editing, self.found, self.confirm) = (None, 0, None, None, None, None);
             if let std::collections::hash_map::Entry::Vacant(e) = self.history.entry(id) {
                 e.insert(History { loading: true, ..History::default() });
@@ -972,8 +1081,7 @@ impl Chats {
             acts.push(Act::React);
         }
         if m.file {
-            acts.push(Act::Open);
-            acts.push(Act::Save);
+            acts.extend([Act::Open, Act::Save, Act::Show, Act::CopyPath]);
         }
         acts.extend([Act::Reply, Act::Forward]);
         if m.out && !m.service {
@@ -981,6 +1089,12 @@ impl Chats {
         }
         if !m.text.is_empty() {
             acts.push(Act::Copy);
+        }
+        if m.picture.is_some() && (m.sticker || m.media.as_deref() == Some("foto")) {
+            acts.push(Act::CopyImage);
+        }
+        if !m.service {
+            acts.push(Act::Select);
         }
         acts.push(Act::Delete);
         acts
@@ -1284,9 +1398,32 @@ impl Chats {
                 self.note = Some("inoltra a: scegli la chat, Invio".into());
                 Vec::new()
             }
-            Act::Copy => return Reaction { copy: Some(m.text.clone()), ..Reaction::default() },
+            Act::Copy => {
+                let text = self.sel_text().filter(|_| self.sel_touches(id)).unwrap_or_else(|| m.text.clone());
+                return Reaction { copy: Some(text), ..Reaction::default() };
+            }
+            Act::Select => {
+                self.sel = Some(Sel { anchor: (id, 0), head: (id, m.text.len()) });
+                return Reaction::default();
+            }
+            Act::CopyImage if m.sticker => {
+                let Some(img) = self.pictures.get(&(m.chat, id)) else { return Reaction::default() };
+                let png = files::png::encode(img.width, img.height, &img.rgba, &[]);
+                return Reaction { image: Some(("image/png", png)), ..Reaction::default() };
+            }
+            Act::CopyImage | Act::Show | Act::CopyPath if m.file => {
+                self.follow.insert((m.chat, id), match act {
+                    Act::Show => Follow::Show,
+                    Act::CopyPath => Follow::CopyPath,
+                    _ => Follow::CopyImage,
+                });
+                self.note = Some("scarico il file…".into());
+                vec![Cmd::Download { chat: m.chat, id }]
+            }
+            Act::CopyImage | Act::Show | Act::CopyPath => Vec::new(),
             Act::OpenLink => return Reaction { open: m.links.first().map(|l| l.url.clone()), ..Reaction::default() },
             Act::Open if m.file => {
+                self.follow.insert((m.chat, id), Follow::Open);
                 self.note = Some("scarico il file…".into());
                 vec![Cmd::Download { chat: m.chat, id }]
             }
@@ -1382,6 +1519,14 @@ impl Chats {
         self.note = None;
         if let Some(r) = self.picker_key(sym, enter) {
             return r;
+        }
+        if ctrl && !shift && base == Some(0x63) && self.menu.is_none() && matches!(self.focus, Focus::Composer | Focus::Messages) && self.composer.selection().is_none() {
+            if let Some(text) = self.sel_text() {
+                return Reaction { copy: Some(text), ..Reaction::default() };
+            }
+        }
+        if sym == key::ESCAPE && self.menu.is_none() && self.sel.take().is_some() {
+            return Reaction::default();
         }
         if self.stars_open && sym == key::ESCAPE {
             self.stars_open = false;
@@ -2125,6 +2270,50 @@ pub mod tests {
     }
 
     #[test]
+    fn selecting_text_across_messages_and_copying_it() {
+        let mut c = Chats::new();
+        c.apply(Event::Chats(vec![chat(1, "Anna", 0)]));
+        c.open_chat(c.list[0].id);
+        let a = c.list[0].id;
+        c.apply(Event::History { chat: a, messages: vec![msg(a, 1, false, "uno due tre"), msg(a, 2, true, "quattro"), msg(a, 3, false, "cinque sei")], older: false });
+        // Inside one message: the plain text.
+        c.sel = Some(Sel { anchor: (1, 4), head: (1, 7) });
+        assert_eq!(c.sel_text().as_deref(), Some("due"));
+        assert_eq!(c.word_at(1, 5), (4, 7));
+        assert_eq!(c.word_at(1, 3), (3, 4));
+        // Across several, from the end backwards too: sender and time lines.
+        c.sel = Some(Sel { anchor: (3, 6), head: (1, 8) });
+        let text = c.sel_text().unwrap();
+        let (t1, t2, t3) = (crate::chatui::hm(msg(a, 1, false, "").date), crate::chatui::hm(msg(a, 2, false, "").date), crate::chatui::hm(msg(a, 3, false, "").date));
+        assert_eq!(text, format!("Anna, {t1}\ntre\n\nTu, {t2}\nquattro\n\nAnna, {t3}\ncinque"));
+        // Ctrl+C copies it; Esc drops it.
+        let r = c.key(0x63, Some(0x63), Some('c'), mods::CTRL);
+        assert_eq!(r.copy.as_deref(), Some(text.as_str()));
+        c.key(key::ESCAPE, Some(key::ESCAPE), None, 0);
+        assert!(c.sel.is_none() && c.open.is_some());
+        // "Seleziona" takes the whole message.
+        c.act(2, Act::Select);
+        assert_eq!(c.sel_text().as_deref(), Some("quattro"));
+        assert_eq!(c.sel_spans().get(&2), Some(&(0, 7)));
+    }
+
+    #[test]
+    fn file_actions_download_and_follow() {
+        let mut c = Chats::new();
+        c.apply(Event::Chats(vec![chat(1, "Anna", 0)]));
+        c.open_chat(c.list[0].id);
+        let a = c.list[0].id;
+        let mut m = msg(a, 9, false, "");
+        (m.file, m.file_name, m.media) = (true, Some("relazione.pdf".into()), Some("relazione.pdf".into()));
+        c.apply(Event::History { chat: a, messages: vec![m], older: false });
+        let acts = Chats::acts(c.message(9).unwrap());
+        assert!(acts.contains(&Act::Show) && acts.contains(&Act::CopyPath) && !acts.contains(&Act::CopyImage) && !acts.contains(&Act::Copy));
+        let r = c.act(9, Act::Show);
+        assert!(matches!(&r.cmds[..], [Cmd::Download { id: 9, .. }]) && c.note.is_some());
+        assert_eq!(c.follow.get(&(a, 9)), Some(&Follow::Show));
+    }
+
+    #[test]
     fn menu_and_notices() {
         let mut c = Chats::new();
         c.apply(Event::Chats(vec![chat(1, "Anna", 0), chat(2, "Bruno", 0)]));
@@ -2134,7 +2323,7 @@ pub mod tests {
         m.links = vec![::tg::Anchor { start: 5, end: 24, url: "https://example.org".into() }];
         c.apply(Event::History { chat: a, messages: vec![m], older: false });
         c.open_menu(7, (10, 10));
-        assert_eq!(c.menu.as_ref().unwrap().acts, [Act::OpenLink, Act::React, Act::PinMessage, Act::Reply, Act::Forward, Act::Edit, Act::Copy, Act::Delete]);
+        assert_eq!(c.menu.as_ref().unwrap().acts, [Act::OpenLink, Act::React, Act::PinMessage, Act::Reply, Act::Forward, Act::Edit, Act::Copy, Act::Select, Act::Delete]);
         // Delete asks twice, the menu staying open.
         assert!(c.menu_act(7, Act::Delete).cmds.is_empty());
         assert!(c.menu.is_some());
