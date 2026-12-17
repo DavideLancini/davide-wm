@@ -151,6 +151,26 @@ impl<T: Copy + PartialEq> Dwindle<T> {
         }
     }
 
+    /// Puts `new` where `old` is, with the splits untouched.
+    pub fn rename(&mut self, old: T, new: T) {
+        fn walk<T: PartialEq + Copy>(n: &mut Node<T>, old: &T, new: T) {
+            match n {
+                Node::Leaf(t) if t == old => *t = new,
+                Node::Leaf(_) => {}
+                Node::Split { a, b, .. } => {
+                    walk(a, old, new);
+                    walk(b, old, new);
+                }
+            }
+        }
+        if let Some(r) = self.root.as_mut() {
+            walk(r, &old, new);
+        }
+        if self.last == Some(old) {
+            self.last = Some(new);
+        }
+    }
+
     pub fn windows(&self) -> Vec<T> {
         self.layout(Rect::new(0, 0, 2, 2)).into_iter().map(|(t, _)| t).collect()
     }
@@ -245,6 +265,22 @@ impl<T: Copy + PartialEq> Workspace<T> {
         }
         if self.fullscreen.is_some_and(|(f, _)| f == w) {
             self.fullscreen = None;
+        }
+    }
+
+    /// Puts `new` in the place of `old`: tile, floating rectangle, focus, maximised state.
+    pub fn rename(&mut self, old: T, new: T) {
+        self.tiling.rename(old, new);
+        for (t, _) in &mut self.floating {
+            if *t == old {
+                *t = new;
+            }
+        }
+        if self.focus == Some(old) {
+            self.focus = Some(new);
+        }
+        if let Some((f, _)) = self.fullscreen.as_mut().filter(|(f, _)| *f == old) {
+            *f = new;
         }
     }
 
@@ -386,6 +422,25 @@ mod tests {
         d.remove(1);
         d.remove(3);
         assert!(d.is_empty());
+    }
+
+    #[test]
+    fn rename_keeps_the_places() {
+        let mut ws = Workspace::default();
+        for (w, at) in [(1, None), (2, Some(1)), (3, Some(2))] {
+            ws.tiling.insert(w, at);
+        }
+        ws.focus = Some(2);
+        ws.fullscreen = Some((3, FsMode::Maximized));
+        let before = ws.tiling.layout(AREA);
+        ws.rename(2, 20);
+        ws.rename(3, 30);
+        let after = ws.tiling.layout(AREA);
+        assert_eq!(after.iter().map(|(_, r)| *r).collect::<Vec<_>>(), before.iter().map(|(_, r)| *r).collect::<Vec<_>>());
+        assert_eq!(after.iter().map(|(w, _)| *w).collect::<Vec<_>>(), vec![1, 20, 30]);
+        assert_eq!((ws.focus, ws.fullscreen), (Some(20), Some((30, FsMode::Maximized))));
+        ws.tiling.insert(4, None);
+        assert!(ws.tiling.contains(4) && !ws.tiling.contains(3));
     }
 
     #[test]
