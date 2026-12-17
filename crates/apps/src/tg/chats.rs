@@ -322,6 +322,8 @@ pub struct Chats {
     /// The folder shown (an index of `folders`, one past them the
     /// archive), else all the chats.
     pub folder: Option<usize>,
+    /// The tab to show once the folders are known (after an upgrade of the compositor).
+    pub tab: Option<usize>,
     /// First entry of the list on screen.
     pub list_top: usize,
     pub selected: Option<i32>,
@@ -406,6 +408,7 @@ impl Chats {
             picked: 0,
             folders: Vec::new(),
             folder: None,
+            tab: None,
             list_top: 0,
             selected: None,
             scroll: 0,
@@ -730,6 +733,9 @@ impl Chats {
                 let shown = self.folder.and_then(|k| self.folders.get(k)).map(|f| f.id);
                 self.folders = folders;
                 self.folder = if archive { Some(self.folders.len()) } else { shown.and_then(|id| self.folders.iter().position(|f| f.id == id)) };
+                if let Some(k) = self.tab.take() {
+                    self.set_folder(k);
+                }
             }
             Event::History { chat, messages, older } => {
                 let h = self.history.entry(chat).or_default();

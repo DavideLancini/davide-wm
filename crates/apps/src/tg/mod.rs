@@ -166,6 +166,22 @@ impl Program for Tg {
         c.open_tg();
     }
 
+    /// The folder tab and the open chat.
+    fn snapshot(&self, window: usize) -> Option<String> {
+        (window < self.windows.len()).then(|| format!("{}\n{}", self.chats.folder.map_or(0, |f| f + 1), self.chats.open.map_or(0, |c| c.bot_api_dialog_id_unchecked())))
+    }
+
+    fn restore(c: &mut Client<Tg>, state: &str) {
+        let (tab, chat) = state.split_once('\n').unwrap_or((state, "0"));
+        c.open_tg();
+        c.app.chats.tab = tab.parse().ok().filter(|k| *k > 0);
+        if let Some(chat) = chat.parse().ok().and_then(ChatId::from_bot_api_dialog_id) {
+            for cmd in c.app.chats.open_chat(chat) {
+                c.tg_send(cmd);
+            }
+        }
+    }
+
     fn configure(c: &mut Client<Tg>, s: &mut State, i: usize, serial: u32) {
         c.tg_configure(s, i, serial);
     }
