@@ -3092,6 +3092,7 @@ fn run_loop(ctx: &mut Ctx) -> io::Result<()> {
             app.xwm_stop(ep);
         }
         app.terminals(ep)?;
+        app.apps(ep)?;
         app.update_bar();
         app.render(renderer)?;
         if std::mem::take(&mut app.sleep_after_frame) {
