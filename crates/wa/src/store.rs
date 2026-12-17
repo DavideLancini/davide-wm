@@ -174,6 +174,8 @@ pub struct Store {
     mutes: HashMap<String, String>,
     /// Message ids seen, per chat whose file was read.
     seen: HashMap<String, HashSet<String>>,
+    /// The ids whose line carries media, per chat whose file was read.
+    with_media: HashMap<String, HashSet<String>>,
     dirty: bool,
     /// Message files appended to since the last `sync`, and whether one of
     /// them is new.
@@ -238,7 +240,7 @@ impl Store {
         };
         let (names, saved, titles, lids, ends, pins, mutes) = (pairs("names"), pairs("saved"), pairs("titles"), pairs("lids"), pairs("ends"), pairs("pins"), pairs("mutes"));
         let pns = lids.iter().map(|(l, p)| (p.clone(), l.clone())).collect();
-        Ok(Store { dir: dir.to_path_buf(), chats, names, saved, titles, lids, pns, ends, pins, mutes, seen: HashMap::new(), dirty: false, unsynced: HashSet::new(), created: false })
+        Ok(Store { dir: dir.to_path_buf(), chats, names, saved, titles, lids, pns, ends, pins, mutes, seen: HashMap::new(), with_media: HashMap::new(), dirty: false, unsynced: HashSet::new(), created: false })
     }
 
     fn file(&self, chat: &str) -> PathBuf {
@@ -385,6 +387,7 @@ impl Store {
                 let _ = self.sync();
                 let _ = std::fs::remove_file(&src);
                 self.seen.remove(&from);
+                self.with_media.remove(&from);
             }
         }
         if let Some(old) = self.chats.remove(&from) {
@@ -500,11 +503,29 @@ impl Store {
         self.seen.get_mut(chat).unwrap()
     }
 
+    fn media_ids(&mut self, chat: &str) -> &mut HashSet<String> {
+        if !self.with_media.contains_key(chat) {
+            let ids = std::fs::read_to_string(self.file(chat)).unwrap_or_default().lines().filter(|l| l.matches('\t').count() >= 7).filter_map(|l| l.split('\t').next().map(unescape)).collect();
+            self.with_media.insert(chat.to_string(), ids);
+        }
+        self.with_media.get_mut(chat).unwrap()
+    }
+
     /// Keeps a message; false when it was already there. The chat's line
-    /// follows if it is the latest.
+    /// follows if it is the latest. A message known without its media gets
+    /// the media added (a second line: the later one of an id wins).
     pub fn add(&mut self, m: &Msg, count_unread: bool) -> std::io::Result<bool> {
         if !self.seen(&m.chat).insert(m.id.clone()) {
+            if !m.media.is_empty() && self.media_ids(&m.chat).insert(m.id.clone()) {
+                let path = self.file(&m.chat);
+                let mut f = std::fs::OpenOptions::new().append(true).open(&path)?;
+                f.write_all(m.line().as_bytes())?;
+                self.unsynced.insert(path);
+            }
             return Ok(false);
+        }
+        if !m.media.is_empty() {
+            self.media_ids(&m.chat).insert(m.id.clone());
         }
         let path = self.file(&m.chat);
         self.created |= !path.exists();
@@ -526,13 +547,24 @@ impl Store {
     /// One message of a chat by its id.
     pub fn find(&self, chat: &str, id: &str) -> Option<Msg> {
         let text = std::fs::read_to_string(self.file(chat)).ok()?;
-        text.lines().filter_map(|l| Msg::parse(chat, l)).find(|m| m.id == id)
+        text.lines().filter_map(|l| Msg::parse(chat, l)).filter(|m| m.id == id).last()
     }
 
     /// The last `n` messages of a chat, oldest first.
     pub fn messages(&self, chat: &str, n: usize) -> Vec<Msg> {
         let text = std::fs::read_to_string(self.file(chat)).unwrap_or_default();
-        let mut all: Vec<Msg> = text.lines().filter_map(|l| Msg::parse(chat, l)).collect();
+        // The later line of an id (the same message with its media) wins.
+        let mut by_id: HashMap<String, usize> = HashMap::new();
+        let mut all: Vec<Msg> = Vec::new();
+        for m in text.lines().filter_map(|l| Msg::parse(chat, l)) {
+            match by_id.get(&m.id) {
+                Some(k) => all[*k] = m,
+                None => {
+                    by_id.insert(m.id.clone(), all.len());
+                    all.push(m);
+                }
+            }
+        }
         all.sort_by_key(|m| m.time);
         let from = all.len().saturating_sub(n);
         all.split_off(from)
@@ -554,6 +586,7 @@ impl Store {
     /// Lets go of the ids kept for chats nobody asked about lately.
     pub fn trim(&mut self) {
         self.seen.clear();
+        self.with_media.clear();
     }
 
     /// Writes the chat list and the names if they changed.
@@ -671,6 +704,23 @@ mod tests {
         let t = Store::open(&d).unwrap();
         assert_eq!(t.chats().into_iter().map(|c| c.id).collect::<Vec<_>>(), [b, c, a]);
         assert_eq!(t.chat(c).unwrap().unread, 1);
+    }
+
+    #[test]
+    fn a_known_message_gets_its_media_later_without_a_duplicate() {
+        let d = dir("upgrade");
+        let chat = "39333@s.whatsapp.net";
+        let mut s = Store::open(&d).unwrap();
+        s.add(&msg("a", chat, 10, "📷", false), false).unwrap();
+        let mut again = msg("a", chat, 10, "📷", false);
+        again.media = "AAAA".into();
+        assert!(!s.add(&again, false).unwrap());
+        assert!(!s.add(&again, false).unwrap());
+        s.sync().unwrap();
+        let m = s.messages(chat, 10);
+        assert_eq!((m.len(), m[0].media.as_str()), (1, "AAAA"));
+        assert_eq!(std::fs::read_to_string(d.join("messages").join(chat)).unwrap().lines().count(), 2);
+        assert_eq!(Store::open(&d).unwrap().find(chat, "a").unwrap().media, "AAAA");
     }
 
     #[test]

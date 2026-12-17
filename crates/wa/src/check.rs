@@ -33,13 +33,16 @@ pub fn report(dir: &Path) -> String {
             orphan += 1;
         }
         let text = std::fs::read_to_string(path).unwrap_or_default();
-        let mut seen = HashSet::new();
+        let mut seen: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
         let (mut n, mut last) = (0usize, 0i64);
         for l in text.lines().filter(|l| !l.is_empty()) {
             match Msg::parse(name, l) {
                 Some(m) => {
-                    if !seen.insert(m.id.clone()) {
-                        duplicate += 1;
+                    // The same message again with its media is not a duplicate.
+                    if let Some(had) = seen.insert(m.id.clone(), !m.media.is_empty()) {
+                        if had || m.media.is_empty() {
+                            duplicate += 1;
+                        }
                     }
                     n += 1;
                     last = last.max(m.time);
