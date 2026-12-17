@@ -730,6 +730,27 @@ impl Program for Wa {
         c.open_wa(open.window);
     }
 
+    /// Messages handed to the back end and not yet sent.
+    fn working(&self) -> bool {
+        !self.sending.is_empty()
+    }
+
+    /// The folder tab and the open chat.
+    fn snapshot(&self, window: usize) -> Option<String> {
+        (window < self.windows.len()).then(|| format!("{}\n{}", self.folder, self.open.as_deref().unwrap_or("")))
+    }
+
+    fn restore(c: &mut Client<Wa>, state: &str) {
+        let (folder, chat) = state.split_once('\n').unwrap_or((state, ""));
+        c.open_wa(true);
+        c.app.set_folder(folder.parse().unwrap_or(0));
+        if !chat.is_empty() {
+            for cmd in c.app.open_chat(chat) {
+                c.wa_send(cmd);
+            }
+        }
+    }
+
     fn configure(c: &mut Client<Wa>, s: &mut State, i: usize, serial: u32) {
         c.wa_configure(s, i, serial);
     }
