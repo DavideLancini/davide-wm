@@ -13,3 +13,5 @@ pub mod net;
 #[cfg(test)]
 mod mock;
 pub mod smtp;
+pub mod oauth;
+pub mod compose;
