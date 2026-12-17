@@ -407,7 +407,8 @@ mod tests {
 
     #[test]
     fn messages_are_described() {
-        let text = proto::Message { conversation: Some("ciao".into()), ..Default::default() };
+        let mut text = proto::Message::default();
+        text.conversation = Some("ciao".into());
         assert_eq!(describe(&text).as_deref(), Some("ciao"));
         assert_eq!(describe(&proto::Message::default()), None);
     }
