@@ -111,3 +111,4 @@ the real clients accept them is what this checks. If something fails, note at wh
 - [ ] Clicking a sticker sends it (the phone shows it, animated if it is); with a reply pending, it answers that message.
 - [ ] Esc or a click outside closes the panel; Recenti shows the sticker just sent next time.
 - [ ] In a secret chat, sending a sticker says it is not possible yet.
+- [ ] After login `~/.local/share/davide-apps/tg/contacts` exists (mode 600) with one line per Telegram contact; it is not rewritten on a restart within a day.

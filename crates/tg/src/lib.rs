@@ -9,6 +9,7 @@
 //! `files` (what was opened).
 
 mod chat;
+mod contacts;
 pub mod secret;
 mod secret_link;
 mod session;
@@ -514,6 +515,8 @@ async fn account(link: &Link, hash: &str, cmds: &mut UnboundedReceiver<Cmd>, upd
     // The list first: it caches the peers the updates refer to.
     link.chats().await;
     link.folders().await;
+    let sharing = link.clone();
+    tokio::spawn(async move { sharing.share_contacts().await });
     let mut stream = match client.stream_updates(updates, UpdatesConfiguration { catch_up: false }).await {
         Ok(s) => Some(s),
         Err(e) => {
@@ -567,6 +570,15 @@ impl Link {
                 }
                 Ok(None) => break,
                 Err(e) => return self.out.send(Event::Error(describe(&e))),
+            }
+        }
+        // People tg has no name for get the one the address book has.
+        if chats.iter().any(|c| c.name.is_empty() && c.kind == Kind::User) {
+            let names = contacts::names(&self.dir);
+            for c in chats.iter_mut().filter(|c| c.name.is_empty() && c.kind == Kind::User) {
+                if let Some(n) = names.get(&c.id.bot_api_dialog_id_unchecked()) {
+                    c.name = n.clone();
+                }
             }
         }
         chats.extend(self.secret_list());
