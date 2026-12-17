@@ -538,8 +538,13 @@ impl Store {
             c.time = m.time;
             c.last = if c.group && !sender.is_empty() { format!("{sender}: {}", m.text) } else { m.text.clone() };
         }
-        if count_unread && !m.mine {
-            c.unread += 1;
+        if count_unread {
+            // Writing in a chat, here or on the phone, is reading it.
+            if m.mine {
+                c.unread = 0;
+            } else {
+                c.unread += 1;
+            }
         }
         Ok(true)
     }
@@ -704,6 +709,21 @@ mod tests {
         let t = Store::open(&d).unwrap();
         assert_eq!(t.chats().into_iter().map(|c| c.id).collect::<Vec<_>>(), [b, c, a]);
         assert_eq!(t.chat(c).unwrap().unread, 1);
+    }
+
+    #[test]
+    fn a_message_of_ours_reads_the_chat() {
+        let d = dir("mine");
+        let chat = "39333@s.whatsapp.net";
+        let mut s = Store::open(&d).unwrap();
+        s.add(&msg("a", chat, 10, "ciao", false), true).unwrap();
+        s.add(&msg("b", chat, 11, "ancora", false), true).unwrap();
+        assert_eq!(s.chat(chat).unwrap().unread, 2);
+        s.add(&msg("c", chat, 12, "risposto dal telefono", true), true).unwrap();
+        assert_eq!(s.chat(chat).unwrap().unread, 0);
+        // History does not change the count by itself.
+        s.add(&msg("d", chat, 5, "vecchio", false), false).unwrap();
+        assert_eq!(s.chat(chat).unwrap().unread, 0);
     }
 
     #[test]

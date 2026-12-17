@@ -985,6 +985,11 @@ impl Client<Wa> {
                 Event::Message(m) => {
                     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
                     t.announce(&m, now);
+                    if m.mine {
+                        if let Some(k) = t.notified.iter().position(|c| *c == m.chat) {
+                            t.notices.push(Notice::Withdraw(k as u64));
+                        }
+                    }
                     t.learn(std::slice::from_ref(&m));
                     if t.open.as_deref() == Some(m.chat.as_str()) {
                         if t.scroll > 0 {
