@@ -574,7 +574,7 @@ impl Client<Wa> {
             self.wa_send(Cmd::LogOut);
             return;
         }
-        if self.app.step == Step::Stopped && matches!(sym, key::RETURN | key::KP_ENTER) {
+        if matches!(self.app.step, Step::Stopped | Step::LoggedOut) && matches!(sym, key::RETURN | key::KP_ENTER) {
             // Asked for by the person, once: a new connection.
             self.app.backend = None;
             self.app.step = Step::Starting;

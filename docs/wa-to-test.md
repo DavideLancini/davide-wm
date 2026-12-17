@@ -13,7 +13,7 @@ Needs the phone. The first time takes the QR code; everything after is on this d
 9. Close the window, wait 30 s, open it again: no QR, the chats are there at once.
 10. Indicator: no triangle at the end of the search field when all is well. In orange it says something is limited (a message held back by the governor, "invio in corso da N s" if a send is slow), in red that something is wrong; the words are in the header's second line (offline, a number suspended with a countdown, a message that was not sent). Try: switch the network off and send, the text must come back in the composer with the reason.
 11. Send many messages quickly (hold Enter with text): after about 20 in a minute the window says to wait; nothing is sent in a burst.
-12. Ctrl+Shift+L unlinks the device (the phone's list loses it).
+12. Ctrl+Shift+L unlinks the device (the phone's list loses it): the window says "Scollegato", Enter gives a new QR, once; the chats stay. The same when the phone removes the device from its list.
 
 13. Names: a person saved in the phone's address book shows with that name (not the number or the name they chose); the same person never appears twice (once as a number, once as a long id). Look at `wa.log`: "store: N chats, M of them with only a number".
 14. History: scroll to the top of a chat (wheel or Page Up): more stored messages appear; at the very top the window says "cronologia dal telefono" (orange) and, if the phone answers, older ones appear. For the whole history the phone must send it at pairing: Ctrl+Shift+L, close, open again and scan the QR once more (the chats already here stay); the log shows each chunk ("history sync: type …, N conversations, M messages").

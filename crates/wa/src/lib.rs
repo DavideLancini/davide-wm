@@ -66,6 +66,32 @@ fn import_names(store: &Mutex<Store>, path: &std::path::Path, seen: &mut Option<
 /// How often the address book's file is looked at.
 const NAMES_EVERY: Duration = Duration::from_secs(180);
 
+/// This device was unlinked from here: the end of the library's loop is a
+/// logout, not a connection that dropped.
+static LOGGED_OUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Did the loop end because the server (or the phone) unlinked this device?
+fn signed_out(reason: &RunCompletionReason) -> bool {
+    match reason {
+        RunCompletionReason::AutoReconnectDisabled { protocol_error: Some(ProtocolTerminalReason::ConnectFailure(f)), .. } => f.is_logged_out(),
+        RunCompletionReason::AutoReconnectDisabled { protocol_error: Some(ProtocolTerminalReason::Conflict(ConflictKind::DeviceRemoved)), .. } => true,
+        _ => false,
+    }
+}
+
+/// Deletes the library's session (its keys, `whatsapp.db` and what SQLite
+/// keeps beside it) so that the next start is a new device with a QR code.
+/// What is ours (`chats`, `names`, `messages/`...) is not touched.
+fn wipe_session(dir: &std::path::Path) {
+    for f in ["whatsapp.db", "whatsapp.db-wal", "whatsapp.db-shm", "whatsapp.db-journal"] {
+        match std::fs::remove_file(dir.join(f)) {
+            Ok(()) => note!("session: {f} deleted"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => note!("session: {f} not deleted: {e}"),
+        }
+    }
+}
+
 /// How long one request for older messages is waited for before another is
 /// made.
 const ASKING_FOR: Duration = Duration::from_secs(60);
@@ -714,8 +740,16 @@ async fn run(dir: PathBuf, mut cmds: UnboundedReceiver<Cmd>, out: Out) {
     // answering. Each command is a task of its own.
     loop {
         tokio::select! {
-            _ = &mut main => {
-                note!("the library's loop ended");
+            reason = &mut main => {
+                note!("the library's loop ended: {reason:?}");
+                if LOGGED_OUT.swap(false, std::sync::atomic::Ordering::SeqCst) || signed_out(&reason) {
+                    // The library keeps its keys after a logout: the server
+                    // would refuse them at every start. A new pairing needs a
+                    // new session; the chats and messages are ours and stay.
+                    drop(client);
+                    wipe_session(&dir);
+                    return out.send(Event::LoggedOut);
+                }
                 return out.send(Event::Stopped);
             }
             _ = names_tick.tick() => {
@@ -870,6 +904,7 @@ async fn handle(cmd: Cmd, client: Arc<Client>, store: Arc<Mutex<Store>>, gov: Ar
         }
         Cmd::LogOut => {
             note!("logout: start");
+            LOGGED_OUT.store(true, std::sync::atomic::Ordering::SeqCst);
             let r = client.logout().await;
             note!("logout: {r:?}");
         }
@@ -950,6 +985,66 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(300));
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_logout_deletes_the_session_and_keeps_our_store() {
+        let dir = std::env::temp_dir().join(format!("wa-wipe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("messages")).unwrap();
+        for f in ["whatsapp.db", "whatsapp.db-wal", "whatsapp.db-shm", "chats", "names"] {
+            std::fs::write(dir.join(f), "x").unwrap();
+        }
+        wipe_session(&dir);
+        for f in ["whatsapp.db", "whatsapp.db-wal", "whatsapp.db-shm"] {
+            assert!(!dir.join(f).exists(), "{f}");
+        }
+        for f in ["chats", "names", "messages"] {
+            assert!(dir.join(f).exists(), "{f}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn only_an_unlink_is_a_logout() {
+        use whatsapp_rust::wacore::types::events::ConnectFailureReason;
+        let ended = |p| RunCompletionReason::AutoReconnectDisabled { connection: None, connect_error: None, protocol_error: p };
+        assert!(signed_out(&ended(Some(ProtocolTerminalReason::ConnectFailure(ConnectFailureReason::LoggedOut)))));
+        assert!(signed_out(&ended(Some(ProtocolTerminalReason::Conflict(ConflictKind::DeviceRemoved)))));
+        assert!(!signed_out(&ended(Some(ProtocolTerminalReason::Conflict(ConflictKind::Replaced)))));
+        assert!(!signed_out(&ended(Some(ProtocolTerminalReason::ConnectFailure(ConnectFailureReason::ClientOutdated)))));
+        assert!(!signed_out(&ended(None)));
+        assert!(!signed_out(&RunCompletionReason::Stopped));
+    }
+
+    /// After a logout the next start has no session left: a QR code to scan,
+    /// as a first run. Needs the network; touches no account (a fresh store).
+    #[test]
+    #[ignore]
+    fn after_a_logout_the_next_start_gets_a_qr_code() {
+        let dir = std::env::temp_dir().join(format!("wa-logout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let first = WhatsApp::start(dir.clone()).unwrap();
+        std::thread::sleep(Duration::from_secs(5));
+        first.send(Cmd::LogOut);
+        let end = Instant::now() + Duration::from_secs(20);
+        let mut out = false;
+        while !out && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(200));
+            out = first.take().iter().any(|e| matches!(e, Event::LoggedOut));
+        }
+        assert!(out, "no LoggedOut after the logout");
+        assert!(!dir.join("whatsapp.db").exists());
+        drop(first);
+        let wa = WhatsApp::start(dir.clone()).unwrap();
+        let end = Instant::now() + Duration::from_secs(30);
+        let mut qr = false;
+        while !qr && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(200));
+            qr = wa.take().iter().any(|e| matches!(e, Event::Qr(_)));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+        assert!(qr, "no QR code after the logout");
     }
 
     #[test]
