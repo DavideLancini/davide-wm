@@ -26,6 +26,9 @@ Sending was checked on the real account on 2026-12-17 (the log showed verdict No
 
 17. Pinned chats lead the list with the pin; silenced ones show the bell; the Archiviate folder holds the archived. If they are missing (they came with the first pairing and were not applied then), Ctrl+Shift+R asks the phone again: a few seconds later they appear, and so do the saved names. Right button on a chat: Segna come letta/non letta, Fissa/Non fissare, Silenzia/Attiva le notifiche, Archivia/Estrai (Ctrl+U/P/M/E): the phone follows (tell me if it does not).
 
+18. Media: a photo shows its preview; click: it downloads (header: scarico il file…) and opens in your image viewer, and the bubble shows the whole picture. A voice note: the button plays and pauses, a click on the waveform seeks. A video shows its poster, play button and length; a GIF says GIF; a click opens your video player. A document shows its name and size; a click opens it; right button: Salva con nome… (the chooser), Mostra nella cartella (the file manager opens on `media/<chat>_<id>/` with it selected), Copia percorso. Stickers in view show as pictures. Files are in `~/.local/share/davide-apps/wa/media/`.
+19. Selecting: drag over text (also across messages; above or below the view it scrolls), double click a word, triple click a message, Shift+click extends, Ctrl+C copies, Esc clears.
+
 If something does not work, `~/.local/share/davide-apps/wa/wa.log` says what was asked, what the governor and the library answered and how long it took (no message texts).
 
 Known gaps: media (shown as 📷 Foto, 🎤 Messaggio vocale…), replies, reactions, voice, calls, group members, notifications, the profile pictures.

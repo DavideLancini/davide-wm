@@ -40,6 +40,15 @@ pub struct Info {
     pub caption: String,
 }
 
+/// A JPEG as RGBA, at most `max` pixels on a side (halved until it is).
+pub fn jpeg_rgba(data: &[u8], max: usize) -> Option<(u32, u32, Vec<u8>)> {
+    let mut img = jpeg::decode(data).ok()?;
+    while img.width > max || img.height > max {
+        img = jpeg::halve(&img);
+    }
+    Some((img.width as u32, img.height as u32, img.pixels))
+}
+
 /// The descriptor to store for `m`'s media, if it has one: the media message
 /// alone, protobuf in base64.
 pub fn extract(m: &proto::Message) -> String {

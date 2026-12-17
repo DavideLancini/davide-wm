@@ -103,6 +103,78 @@ fn wipe_session(dir: &std::path::Path) {
     }
 }
 
+/// What the commands share: the time of the last request for older messages,
+/// the data directory and the two places for downloads.
+struct Shared {
+    asking: Mutex<Option<Instant>>,
+    dir: PathBuf,
+    downloads: tokio::sync::Semaphore,
+}
+
+/// The most of the cache (`media/`) kept; the oldest folders go first.
+const CACHE_LIMIT: u64 = 2 << 30;
+/// A file larger than this is not fetched.
+const FILE_LIMIT: u64 = 200 << 20;
+
+/// Where a message's file lives: `media/<chat>_<id>/<name>`, the file's own
+/// name when it has one.
+pub fn media_path(dir: &std::path::Path, chat: &str, id: &str, info: &media::Info) -> PathBuf {
+    let clean = |s: &str| -> String { s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' }).collect() };
+    dir.join("media").join(format!("{}_{}", clean(chat), clean(id))).join(media::file_name(info, id))
+}
+
+/// Deletes the oldest folders of `media/` until it fits the limit.
+fn prune_media(dir: &std::path::Path) {
+    let root = dir.join("media");
+    let size = |p: &std::path::Path| -> u64 { std::fs::read_dir(p).map_or(0, |d| d.flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum()) };
+    let mut all: Vec<(std::time::SystemTime, PathBuf, u64)> = std::fs::read_dir(&root).map_or_else(|_| Vec::new(), |d| d.flatten().filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path(), size(&e.path())))).collect());
+    let mut total: u64 = all.iter().map(|a| a.2).sum();
+    all.sort();
+    for (_, p, n) in all {
+        if total <= CACHE_LIMIT {
+            break;
+        }
+        let _ = std::fs::remove_dir_all(&p);
+        total -= n;
+        note!("media: {} bytes removed to keep the cache under its limit", n);
+    }
+}
+
+/// The file of a message, downloaded and decrypted if it is not on the disk.
+async fn fetch_media(client: &Client, store: &Mutex<Store>, gov: &Mutex<Governor>, shared: &Shared, out: &Out, chat: &str, id: &str) -> Result<PathBuf, String> {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let msg = store.lock().unwrap().find(chat, id).ok_or("messaggio non trovato")?;
+    let info = media::info(&msg.media).ok_or("il messaggio non ha un file")?;
+    let path = media_path(&shared.dir, chat, id, &info);
+    if path.exists() {
+        return Ok(path);
+    }
+    if info.size > FILE_LIMIT {
+        return Err(format!("il file è troppo grande ({} MB)", info.size >> 20));
+    }
+    allow(gov, Kind::Media, true, out).await?;
+    let _slot = shared.downloads.acquire().await.map_err(|e| e.to_string())?;
+    let m = media::message(&msg.media).ok_or("descrittore illeggibile")?;
+    let limits = whatsapp_rust::download::DownloadLimits::default();
+    let data = match info.kind {
+        media::Kind::Image => call("download", chat, client.download(&*m.image_message, limits)).await,
+        media::Kind::Video | media::Kind::Gif => call("download", chat, client.download(&*m.video_message, limits)).await,
+        media::Kind::Voice | media::Kind::Audio => call("download", chat, client.download(&*m.audio_message, limits)).await,
+        media::Kind::Document => call("download", chat, client.download(&*m.document_message, limits)).await,
+        media::Kind::Sticker => call("download", chat, client.download(&*m.sticker_message, limits)).await,
+    }?;
+    note!("media: {} bytes of a {:?} for {chat}", data.len(), info.kind);
+    let folder = path.parent().ok_or("percorso non valido")?;
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(folder).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("part");
+    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp).map_err(|e| e.to_string())?;
+    f.write_all(&data).and_then(|()| f.sync_all()).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+    prune_media(&shared.dir);
+    Ok(path)
+}
+
 /// How long one request for older messages is waited for before another is
 /// made.
 const ASKING_FOR: Duration = Duration::from_secs(60);
@@ -170,6 +242,8 @@ pub enum Cmd {
     Read(String),
     /// "typing…" in this chat.
     Typing(String),
+    /// The file of a message is wanted (it is downloaded if it is not here).
+    Fetch { chat: String, id: String },
     /// Pin, silence, archive or mark a chat: the phone's list changes too.
     Chat { chat: String, act: ChatAct },
     /// Ask the server for the chat flags and the contacts' names again (a
@@ -188,6 +262,7 @@ impl Cmd {
             Cmd::Older { chat, have } => format!("Older {chat} ({have} shown)"),
             Cmd::Read(c) => format!("Read {c}"),
             Cmd::Typing(c) => format!("Typing {c}"),
+            Cmd::Fetch { chat, id } => format!("Fetch {chat} {id}"),
             Cmd::Chat { chat, act } => format!("Chat {chat} {act:?}"),
             Cmd::Resync => "Resync".into(),
             Cmd::LogOut => "LogOut".into(),
@@ -241,6 +316,10 @@ pub enum Event {
     SendFailed { chat: String, text: String, reason: String },
     /// A message left (it shows in the chat as a message of ours).
     Sent,
+    /// A message's file is on the disk.
+    Media { chat: String, id: String, path: PathBuf },
+    /// It could not be fetched.
+    MediaFailed { chat: String, id: String, reason: String },
     /// A chat has older messages than the window shows: the phone sent more.
     Fresh(String),
     /// Something the person should know: a call refused by the governor, a
@@ -943,7 +1022,7 @@ async fn run(dir: PathBuf, mut cmds: UnboundedReceiver<Cmd>, out: Out) {
         flush(&mut s);
         out.send(Event::Chats(s.chats()));
     }
-    let asking = Arc::new(Mutex::new(None));
+    let shared = Arc::new(Shared { asking: Mutex::new(None), dir: dir.clone(), downloads: tokio::sync::Semaphore::new(2) });
     let main = bot.run();
     tokio::pin!(main);
     note!("running");
@@ -976,7 +1055,7 @@ async fn run(dir: PathBuf, mut cmds: UnboundedReceiver<Cmd>, out: Out) {
                     let _ = client.shutdown().await;
                     return;
                 };
-                tokio::spawn(handle(cmd, client.clone(), store.clone(), gov.clone(), asking.clone(), out.clone()));
+                tokio::spawn(handle(cmd, client.clone(), store.clone(), gov.clone(), shared.clone(), out.clone()));
             }
         }
     }
@@ -1006,7 +1085,7 @@ async fn call<T, E: std::fmt::Display + std::fmt::Debug>(what: &str, chat: &str,
 }
 
 /// One command, away from the loop.
-async fn handle(cmd: Cmd, client: Arc<Client>, store: Arc<Mutex<Store>>, gov: Arc<Mutex<Governor>>, asking: Arc<Mutex<Option<Instant>>>, out: Arc<Out>) {
+async fn handle(cmd: Cmd, client: Arc<Client>, store: Arc<Mutex<Store>>, gov: Arc<Mutex<Governor>>, shared: Arc<Shared>, out: Arc<Out>) {
     match cmd {
         Cmd::Send { chat, text } => {
             let fail = |reason: String| {
@@ -1078,7 +1157,7 @@ async fn handle(cmd: Cmd, client: Arc<Client>, store: Arc<Mutex<Store>>, gov: Ar
                 note!("older {chat}: not asked: {reason}");
                 return out.send(Event::Notice(format!("cronologia: {reason}")));
             }
-            if asking.lock().unwrap().replace(Instant::now()).is_some_and(|t| t.elapsed() < ASKING_FOR) {
+            if shared.asking.lock().unwrap().replace(Instant::now()).is_some_and(|t| t.elapsed() < ASKING_FOR) {
                 note!("older {chat}: another request is still out");
                 return;
             }
@@ -1088,6 +1167,10 @@ async fn handle(cmd: Cmd, client: Arc<Client>, store: Arc<Mutex<Store>>, gov: Ar
                 out.send(Event::Notice(format!("cronologia: {e}")));
             }
         }
+        Cmd::Fetch { chat, id } => match fetch_media(&client, &store, &gov, &shared, &out, &chat, &id).await {
+            Ok(path) => out.send(Event::Media { chat, id, path }),
+            Err(e) => out.send(Event::MediaFailed { chat, id, reason: e }),
+        },
         Cmd::Read(chat) => {
             // Receipts for what the other side wrote last, not for the whole
             // chat: one call, and only when the person is looking.

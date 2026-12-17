@@ -523,6 +523,12 @@ impl Store {
         Ok(true)
     }
 
+    /// One message of a chat by its id.
+    pub fn find(&self, chat: &str, id: &str) -> Option<Msg> {
+        let text = std::fs::read_to_string(self.file(chat)).ok()?;
+        text.lines().filter_map(|l| Msg::parse(chat, l)).find(|m| m.id == id)
+    }
+
     /// The last `n` messages of a chat, oldest first.
     pub fn messages(&self, chat: &str, n: usize) -> Vec<Msg> {
         let text = std::fs::read_to_string(self.file(chat)).unwrap_or_default();

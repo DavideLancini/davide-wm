@@ -13,11 +13,16 @@ pub fn check_report() -> String {
     ::wa::check::report(&::wa::dir())
 }
 
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use ::wa::media::{self, Info, Kind};
 use ::wa::{note, Chat, ChatAct, Cmd, Event, Msg as Message};
+use files::png::Image;
 use wire::*;
 
+use crate::audio::{PlayEvent, Player};
 use crate::canvas::Canvas;
 use crate::client::{Client, PasteKind, Program, State};
 use crate::glyphs::Glyphs;
@@ -93,9 +98,64 @@ pub struct Open {
     pub window: bool,
 }
 
+/// What the file chooser is wanted for.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Want {
+    /// Files to send to the open chat.
+    Send,
+    /// A destination for a message's file: the message, the name to offer.
+    Save { id: String, name: String },
+}
+
+/// A range of text across the messages: where it began and where it is now,
+/// each a message (by id) and a byte of what it shows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Sel {
+    pub anchor: (String, usize),
+    pub head: (String, usize),
+}
+
+/// What a click or a right click found.
+struct Hit {
+    msg: usize,
+    /// The byte of the message's text there, on a row of text.
+    byte: Option<usize>,
+    kind: HitKind,
+}
+
+enum HitKind {
+    Pic,
+    /// The lines of a document's card.
+    Card,
+    /// A voice note: its play button, or where in it (0 to 1).
+    Voice { play: bool, frac: f64 },
+    Text,
+}
+
+/// The word of `text` around byte `at`, as a range.
+fn word_at(text: &str, at: usize) -> (usize, usize) {
+    let class = |c: char| if c.is_alphanumeric() || c == '_' { 0 } else if c.is_whitespace() { 1 } else { 2 };
+    let at = at.min(text.len());
+    let (before, after) = text.split_at(at);
+    let Some(here) = after.chars().next().or_else(|| before.chars().next_back()) else { return (0, 0) };
+    let k = class(here);
+    let start = before.char_indices().rev().take_while(|(_, c)| class(*c) == k).last().map_or(at, |(i, _)| i);
+    let end = after.char_indices().find(|(_, c)| class(*c) != k).map_or(text.len(), |(i, _)| at + i);
+    (start, end)
+}
+
 /// What can be done to a chat from its entry; the labels are tg's.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Act {
+    // A message.
+    Open,
+    Save,
+    Show,
+    CopyPath,
+    Copy,
+    CopyImage,
+    Select,
+    // A chat.
     MarkRead,
     MarkUnread,
     Pin,
@@ -109,6 +169,13 @@ pub enum Act {
 impl Act {
     pub fn label(self) -> &'static str {
         match self {
+            Act::Open => "Apri",
+            Act::Save => "Salva con nome…",
+            Act::Show => "Mostra nella cartella",
+            Act::CopyPath => "Copia percorso",
+            Act::Copy => "Copia",
+            Act::CopyImage => "Copia immagine",
+            Act::Select => "Seleziona",
             Act::MarkRead => "Segna come letta",
             Act::MarkUnread => "Segna come non letta",
             Act::Pin => "Fissa in alto",
@@ -122,6 +189,8 @@ impl Act {
 
     pub fn key(self) -> &'static str {
         match self {
+            Act::Open | Act::Save | Act::Show | Act::CopyPath | Act::CopyImage | Act::Select => "",
+            Act::Copy => "Ctrl+C",
             Act::MarkRead | Act::MarkUnread => "Ctrl+U",
             Act::Pin | Act::Unpin => "Ctrl+P",
             Act::Mute | Act::Unmute => "Ctrl+M",
@@ -131,6 +200,7 @@ impl Act {
 
     fn cmd(self, chat: String) -> Cmd {
         let act = match self {
+            Act::Open | Act::Save | Act::Show | Act::CopyPath | Act::Copy | Act::CopyImage | Act::Select => return Cmd::Open(chat),
             Act::MarkRead => ChatAct::Read(true),
             Act::MarkUnread => ChatAct::Read(false),
             Act::Pin => ChatAct::Pin(true),
@@ -147,9 +217,78 @@ impl Act {
 /// The right button's menu, over a chat's entry.
 pub struct Menu {
     pub chat: String,
+    /// The message it is over, if it is a message's.
+    pub msg: Option<String>,
     pub at: (i32, i32),
     pub acts: Vec<Act>,
     pub hover: Option<usize>,
+}
+
+/// What a media message shows: what it is, and the picture to draw (the
+/// small preview the message carries, the whole one once fetched).
+#[derive(Clone)]
+pub struct Shown {
+    pub info: Info,
+    pub pic: Option<Rc<Image>>,
+}
+
+/// The text a message shows: what is written, or the caption of its media.
+pub fn body(m: &Message, shown: Option<&Shown>) -> String {
+    match shown {
+        Some(s) => s.info.caption.clone(),
+        None => m.text.clone(),
+    }
+}
+
+/// `m:ss`.
+pub fn clock(secs: f64) -> String {
+    let s = secs.max(0.0) as u64;
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
+/// A voice note's levels as `n` bars of text.
+pub fn wave_text(levels: &[u8], n: usize) -> String {
+    const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    (0..n)
+        .map(|i| {
+            if levels.is_empty() {
+                return BARS[1];
+            }
+            let (a, b) = (i * levels.len() / n, ((i + 1) * levels.len() / n).max(i * levels.len() / n + 1).min(levels.len()));
+            let top = levels[a..b].iter().copied().max().unwrap_or(0) as usize;
+            BARS[(top * 7 / 100).min(7)]
+        })
+        .collect()
+}
+
+/// A size and a kind of file, as a line.
+pub fn size_label(bytes: u64, mime: &str) -> String {
+    let size = if bytes >= 10 << 20 { format!("{} MB", bytes >> 20) } else if bytes >= 1 << 20 { format!("{:.1} MB", bytes as f64 / (1 << 20) as f64) } else if bytes >= 1 << 10 { format!("{} kB", bytes >> 10) } else { format!("{bytes} B") };
+    let kind = mime.rsplit('/').next().unwrap_or("").trim();
+    if kind.is_empty() { size } else { format!("{size} · {kind}") }
+}
+
+/// What is to happen to a file once it is downloaded.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Follow {
+    Open,
+    Show,
+    CopyPath,
+    CopyImage,
+    Play,
+    /// Offered a place to be saved to.
+    Save,
+    /// Only to be had (the picture is shown larger).
+    View,
+}
+
+/// The voice note that plays.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Playing {
+    pub id: String,
+    pub total: f64,
+    pub pos: f64,
+    pub paused: bool,
 }
 
 /// What wa asks the bus to show.
@@ -205,6 +344,21 @@ pub struct Wa {
     active: bool,
     typing: Option<Instant>,
     menu: Option<Menu>,
+    /// The media of the messages shown, by message id.
+    media: HashMap<String, Shown>,
+    /// Files downloaded, by message id.
+    files: HashMap<String, std::path::PathBuf>,
+    /// Downloads asked for and not done, and what each is for.
+    follow: HashMap<String, Follow>,
+    fetching: HashSet<String>,
+    playing: Option<Playing>,
+    player: Option<Player>,
+    sel: Option<Sel>,
+    /// The button is down on text: moving extends the selection.
+    selecting: bool,
+    chooser: Option<Want>,
+    /// A line in the header for what is going on ("scarico il file…").
+    note: Option<String>,
     notices: Vec<Notice>,
     /// The chats with a notification, by key (their place here).
     notified: Vec<String>,
@@ -212,7 +366,7 @@ pub struct Wa {
 
 impl Default for Wa {
     fn default() -> Wa {
-        Wa { windows: Vec::new(), backend: None, step: Step::Starting, notice: None, failure: None, drafts: Vec::new(), held: None, ban: None, sending: Vec::new(), chats: Vec::new(), open: None, msgs: Vec::new(), list_top: 0, folder: 0, filter: Editor::new(), picked: 0, focus: Focus::Filter, scroll: 0, asked: None, composer: Editor::new(), active: false, typing: None, menu: None, notices: Vec::new(), notified: Vec::new() }
+        Wa { windows: Vec::new(), backend: None, step: Step::Starting, notice: None, failure: None, drafts: Vec::new(), held: None, ban: None, sending: Vec::new(), chats: Vec::new(), open: None, msgs: Vec::new(), list_top: 0, folder: 0, filter: Editor::new(), picked: 0, focus: Focus::Filter, scroll: 0, asked: None, composer: Editor::new(), active: false, typing: None, menu: None, media: HashMap::new(), files: HashMap::new(), follow: HashMap::new(), fetching: HashSet::new(), playing: None, player: None, sel: None, selecting: false, chooser: None, note: None, notices: Vec::new(), notified: Vec::new() }
     }
 }
 
@@ -222,6 +376,78 @@ pub(crate) fn name_of(jid: &str) -> String {
 }
 
 impl Wa {
+    pub fn take_chooser(&mut self) -> Option<Want> {
+        self.chooser.take()
+    }
+
+    /// A line in the header; empty takes it away.
+    pub fn say(&mut self, line: &str) {
+        self.note = (!line.is_empty()).then(|| line.to_string());
+    }
+
+    /// The text of message `id` as shown, if it is loaded.
+    fn text_of(&self, id: &str) -> Option<String> {
+        self.msgs.iter().find(|m| m.id == id).map(|m| body(m, self.media.get(&m.id)))
+    }
+
+    /// The selected bytes of each message's text, by id, in order.
+    pub fn sel_spans(&self) -> HashMap<String, (usize, usize)> {
+        self.sel_list().into_iter().map(|(m, s)| (m.id.clone(), s)).collect()
+    }
+
+    fn sel_list(&self) -> Vec<(&Message, (usize, usize))> {
+        let Some(sel) = &self.sel else { return Vec::new() };
+        let at = |id: &str| self.msgs.iter().position(|m| m.id == id);
+        let (Some(a), Some(b)) = (at(&sel.anchor.0), at(&sel.head.0)) else { return Vec::new() };
+        let ((i, from), (j, to)) = if (a, sel.anchor.1) <= (b, sel.head.1) { ((a, sel.anchor.1), (b, sel.head.1)) } else { ((b, sel.head.1), (a, sel.anchor.1)) };
+        (i..=j)
+            .map(|k| {
+                let m = &self.msgs[k];
+                let len = body(m, self.media.get(&m.id)).len();
+                (m, (if k == i { from.min(len) } else { 0 }, if k == j { to.min(len) } else { len }))
+            })
+            .collect()
+    }
+
+    /// The selected text: inside one message as it is, across several each
+    /// with a line of its sender and time.
+    pub fn sel_text(&self) -> Option<String> {
+        let list = self.sel_list();
+        let text = |m: &Message, (a, b): (usize, usize)| body(m, self.media.get(&m.id)).get(a..b).unwrap_or("").to_string();
+        match list[..] {
+            [] => None,
+            [(m, s)] => Some(text(m, s)).filter(|t| !t.is_empty()),
+            _ => {
+                let parts: Vec<String> = list
+                    .into_iter()
+                    .filter_map(|(m, s)| {
+                        let t = text(m, s);
+                        let who = if m.mine { "Tu".to_string() } else if m.name.is_empty() { name_of(&m.from) } else { m.name.clone() };
+                        (!t.is_empty()).then(|| format!("{who}, {}\n{t}", crate::chatui::hm(m.time)))
+                    })
+                    .collect();
+                Some(parts.join("\n\n")).filter(|t| !t.is_empty())
+            }
+        }
+    }
+
+    /// What can be done to message `id`.
+    fn message_acts(&self, id: &str) -> Vec<Act> {
+        let Some(m) = self.msgs.iter().find(|m| m.id == id) else { return Vec::new() };
+        let mut acts = Vec::new();
+        if let Some(s) = self.media.get(id) {
+            acts.extend([Act::Open, Act::Save, Act::Show, Act::CopyPath]);
+            if matches!(s.info.kind, Kind::Image | Kind::Sticker) {
+                acts.push(Act::CopyImage);
+            }
+        }
+        if !body(m, self.media.get(id)).is_empty() {
+            acts.push(Act::Copy);
+        }
+        acts.push(Act::Select);
+        acts
+    }
+
     /// What can be done to `chat` now.
     fn chat_acts(&self, chat: &str) -> Vec<Act> {
         let Some(c) = self.chats.iter().find(|c| c.id == chat) else { return Vec::new() };
@@ -236,6 +462,30 @@ impl Wa {
     /// The chat the shortcuts act on: the open one, else the highlighted.
     fn target_chat(&self) -> Option<String> {
         self.open.clone().or_else(|| self.visible().get(self.picked).map(|c| c.id.clone()))
+    }
+
+    /// The picture of a downloaded message, shown instead of its preview.
+    fn show_file(&mut self, id: &str, path: &std::path::Path) {
+        let Some(shown) = self.media.get_mut(id) else { return };
+        let Ok(data) = std::fs::read(path) else { return };
+        let pic = match shown.info.kind {
+            Kind::Image => media::jpeg_rgba(&data, 1280).map(|(w, h, rgba)| Image::new(w, h, rgba)).or_else(|| files::png::decode(&data).ok()),
+            Kind::Sticker => crate::webp::decode(&data, 256),
+            _ => None,
+        };
+        if let Some(p) = pic {
+            shown.pic = Some(Rc::new(p));
+        }
+    }
+
+    /// Learns what the media of `msgs` are, from their descriptors (once each).
+    fn learn(&mut self, msgs: &[Message]) {
+        let fresh: Vec<&Message> = msgs.iter().filter(|m| !m.media.is_empty() && !self.media.contains_key(&m.id)).collect();
+        for m in fresh {
+            let Some(info) = media::info(&m.media) else { continue };
+            let pic = (!info.thumb.is_empty()).then(|| media::jpeg_rgba(&info.thumb, 512)).flatten().map(|(w, h, rgba)| Rc::new(Image::new(w, h, rgba)));
+            self.media.insert(m.id.clone(), Shown { info, pic });
+        }
     }
 
     pub fn take_notices(&mut self) -> Vec<Notice> {
@@ -459,10 +709,13 @@ impl Program for Wa {
     }
 
     fn fds(&self) -> Vec<std::os::fd::RawFd> {
-        self.backend.as_ref().map(::wa::WhatsApp::fd).into_iter().collect()
+        self.backend.as_ref().map(::wa::WhatsApp::fd).into_iter().chain(self.player.as_ref().map(Player::fd)).collect()
     }
 
-    fn fd_ready(c: &mut Client<Wa>, s: &mut State, _fd: std::os::fd::RawFd) {
+    fn fd_ready(c: &mut Client<Wa>, s: &mut State, fd: std::os::fd::RawFd) {
+        if c.app.player.as_ref().is_some_and(|p| p.fd() == fd) {
+            return c.wa_sound(s);
+        }
         c.wa_ready(s);
     }
 
@@ -587,6 +840,29 @@ impl Client<Wa> {
         }
     }
 
+    /// What was waited for a file: opens, plays or copies it.
+    fn wa_follow_file(&mut self, id: &str, path: &std::path::Path, f: Follow) {
+        let shown = crate::client::quote(&path.to_string_lossy());
+        match f {
+            Follow::Open => self.spawn(&format!("xdg-open {shown}")),
+            Follow::Show => self.spawn(&format!("davide-wm msg files {shown}")),
+            Follow::CopyPath => self.set_text_clipboard(path.to_string_lossy().into_owned()),
+            Follow::CopyImage => {
+                let img = self.app.media.get(id).and_then(|s| s.pic.clone());
+                if let Some(img) = img {
+                    let png = files::png::encode(img.width, img.height, &img.rgba, &[]);
+                    self.set_blob_clipboard(&["image/png"], png);
+                }
+            }
+            Follow::Play => self.wa_play(id, path),
+            Follow::Save => {
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                self.app.chooser = Some(Want::Save { id: id.to_string(), name });
+            }
+            Follow::View => {}
+        }
+    }
+
     /// A notification was clicked: the window, on that chat.
     pub(crate) fn wa_notice(&mut self, s: &mut State, key: u64) {
         let Some(chat) = self.app.notified.get(key as usize).cloned() else { return };
@@ -607,6 +883,7 @@ impl Client<Wa> {
         self.app.expire(Instant::now());
         let mut reads = Vec::new();
         let mut more = Vec::new();
+        let mut follows = Vec::new();
         for e in events {
             let t = &mut self.app;
             match e {
@@ -666,6 +943,21 @@ impl Client<Wa> {
                         t.drafts.push((chat, text));
                     }
                 }
+                Event::Media { chat: _, id, path } => {
+                    t.fetching.remove(&id);
+                    t.note = None;
+                    t.files.insert(id.clone(), path.clone());
+                    t.show_file(&id, &path);
+                    if let Some(f) = t.follow.remove(&id) {
+                        follows.push((id, path, f));
+                    }
+                }
+                Event::MediaFailed { id, reason, .. } => {
+                    t.fetching.remove(&id);
+                    t.follow.remove(&id);
+                    t.note = None;
+                    t.failure = Some((reason, Instant::now() + FAILURE_SHOWN));
+                }
                 Event::Chats(list) => {
                     t.chats = list;
                     if !matches!(t.step, Step::Offline | Step::LoggedOut) {
@@ -678,6 +970,7 @@ impl Client<Wa> {
                         if t.msgs.is_empty() {
                             t.scroll = 0;
                         }
+                        t.learn(&msgs);
                         t.msgs = msgs;
                         // A chat the phone never sent messages for: ask it, once.
                         if t.msgs.is_empty() && t.asked.is_none() {
@@ -692,6 +985,7 @@ impl Client<Wa> {
                 Event::Message(m) => {
                     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
                     t.announce(&m, now);
+                    t.learn(std::slice::from_ref(&m));
                     if t.open.as_deref() == Some(m.chat.as_str()) {
                         if t.scroll > 0 {
                             t.scroll += 1;
@@ -711,10 +1005,14 @@ impl Client<Wa> {
         for cmd in more {
             self.wa_send(cmd);
         }
+        for (id, path, f) in follows {
+            self.wa_follow_file(&id, &path, f);
+        }
         self.arm();
         if let Some(i) = (!self.app.windows.is_empty()).then_some(0) {
             self.wa_resize_editor(i);
             self.wa_follow(i);
+            self.wa_stickers(i);
             self.wa_damage(s, i);
         }
     }
@@ -756,10 +1054,15 @@ impl Client<Wa> {
         let rows = (self.wa_layout(i).view.3 / self.cell().1).max(1) as usize;
         let t = &mut self.app;
         let mut cmds = Vec::new();
+        let mut copy = None;
         let mut older = false;
         // Ctrl+Tab: the next folder (Ctrl+Shift+Tab: the one before).
         if t.menu.is_some() && sym == key::ESCAPE {
             t.menu = None;
+        } else if sym == key::ESCAPE && t.sel.is_some() {
+            t.sel = None;
+        } else if ctrl && !shift && base == Some(0x63) && t.sel.is_some() && t.composer.selection().is_none() {
+            copy = t.sel_text();
         } else if ctrl && matches!(base, Some(0x70 | 0x6d | 0x65 | 0x75)) {
             if let Some(chat) = t.target_chat() {
                 let acts = t.chat_acts(&chat);
@@ -848,6 +1151,9 @@ impl Client<Wa> {
         for cmd in cmds {
             self.wa_send(cmd);
         }
+        if let Some(text) = copy {
+            self.set_text_clipboard(text);
+        }
         if older {
             self.wa_older(i);
         }
@@ -864,7 +1170,7 @@ impl Client<Wa> {
         let t = &self.app;
         let Some(chat) = t.open.clone() else { return };
         let group = t.chats.iter().find(|c| c.id == chat).is_some_and(|c| c.group);
-        let all = draw::rows(&t.msgs, group, (l.view.2 / cw).max(1) as usize, (cw, ch)).len();
+        let all = draw::rows(&t.msgs, &t.media, group, (l.view.2 / cw).max(1) as usize, (cw, ch)).len();
         let view = (l.view.3 / ch).max(1) as usize;
         let max = all.saturating_sub(view);
         let t = &mut self.app;
@@ -908,7 +1214,13 @@ impl Client<Wa> {
                 let chat = self.app.visible().get(k).map(|c| c.id.clone());
                 if let Some(chat) = chat {
                     let acts = self.app.chat_acts(&chat);
-                    self.app.menu = Some(Menu { chat, at: (x as i32, y as i32), acts, hover: None });
+                    self.app.menu = Some(Menu { chat, msg: None, at: (x as i32, y as i32), acts, hover: None });
+                }
+            } else if let (Some(chat), Some(hit)) = (self.app.open.clone(), self.wa_hit(i, x, y)) {
+                let id = self.app.msgs[hit.msg].id.clone();
+                let acts = self.app.message_acts(&id);
+                if !acts.is_empty() {
+                    self.app.menu = Some(Menu { chat, msg: Some(id), at: (x as i32, y as i32), acts, hover: None });
                 }
             }
             return self.wa_damage(s, i);
@@ -921,12 +1233,28 @@ impl Client<Wa> {
             let cell = self.cell();
             let m = self.app.menu.take().unwrap();
             if let Some(k) = draw::menu_item(&m, size, cell, x, y) {
-                self.wa_send(m.acts[k].cmd(m.chat));
+                match m.msg {
+                    Some(id) => self.wa_message_act(m.acts[k], &id),
+                    None => self.wa_send(m.acts[k].cmd(m.chat)),
+                }
             }
             return self.wa_damage(s, i);
         }
         if !pressed {
+            self.app.selecting = false;
+            if self.app.sel.as_ref().is_some_and(|s| s.anchor == s.head) {
+                self.app.sel = None;
+            }
             return self.wa_editor().release();
+        }
+        if pressed && matches!(self.app.step, Step::Ready | Step::Offline) {
+            if let Some(hit) = self.wa_hit(i, x, y) {
+                self.wa_click(i, hit, s.mods() & mods::SHIFT != 0);
+                return self.wa_damage(s, i);
+            }
+            if self.app.sel.is_some() && !crate::chatui::contains(self.wa_layout(i).view, x, y) {
+                self.app.sel = None;
+            }
         }
         let l = self.wa_layout(i);
         let browsing = matches!(self.app.step, Step::Ready | Step::Offline);
@@ -982,6 +1310,24 @@ impl Client<Wa> {
     }
 
     pub(crate) fn wa_motion(&mut self, s: &mut State, i: usize) {
+        if self.app.selecting && self.mouse.buttons & 1 != 0 {
+            let (x, y) = self.mouse.pos;
+            let l = self.wa_layout(i);
+            // Dragging above or below the view scrolls it.
+            if y < l.view.1 as f64 {
+                self.app.scroll += 1;
+                self.wa_older(i);
+            } else if y > (l.view.1 + l.view.3) as f64 {
+                self.app.scroll = self.app.scroll.saturating_sub(1);
+            }
+            let y = y.clamp(l.view.1 as f64 + 1.0, (l.view.1 + l.view.3) as f64 - 1.0);
+            if let Some(hit) = self.wa_hit(i, x, y) {
+                if let (Some(b), Some(sel)) = (hit.byte, self.app.sel.as_mut()) {
+                    sel.head = (self.app.msgs[hit.msg].id.clone(), b);
+                }
+            }
+            return self.wa_damage(s, i);
+        }
         if let Some(m) = &self.app.menu {
             let (x, y) = self.mouse.pos;
             let hover = draw::menu_item(m, self.app.windows[i].size, self.cell(), x, y);
@@ -1004,6 +1350,253 @@ impl Client<Wa> {
         }
     }
 
+    /// The row of the messages under (x, y), and what is there.
+    fn wa_hit(&self, i: usize, x: f64, y: f64) -> Option<Hit> {
+        let l = self.wa_layout(i);
+        if !crate::chatui::contains(l.view, x, y) {
+            return None;
+        }
+        let (cw, ch) = self.cell();
+        let t = &self.app;
+        let chat = t.chats.iter().find(|c| Some(&c.id) == t.open.as_ref())?;
+        let all = draw::rows(&t.msgs, &t.media, chat.group, (l.view.2 / cw).max(1) as usize, (cw, ch));
+        let view = (l.view.3 / ch).max(0) as usize;
+        let first = draw::first_row(all.len(), view, t.scroll);
+        let end = all.len().min(first + view);
+        let back = ((l.view.1 + l.view.3) as f64 - y) / ch as f64;
+        let k = end.checked_sub(back.ceil().max(1.0) as usize)?;
+        let r = all.get(k)?;
+        if r.day {
+            return None;
+        }
+        let left = l.view.0 + r.left as i32 * cw;
+        if x < left as f64 || x >= (left + r.width as i32 * cw) as f64 {
+            return None;
+        }
+        let col = (((x - (left + cw) as f64) / cw as f64).floor().max(0.0)) as usize;
+        let kind = if r.pic.is_some() {
+            HitKind::Pic
+        } else if let Some((wave, ws)) = r.voice {
+            HitKind::Voice { play: col < ws, frac: (col.saturating_sub(ws) as f64 / wave.max(1) as f64).min(1.0) }
+        } else if r.start.is_none() && !r.text.is_empty() && t.media.contains_key(&t.msgs[r.msg].id) {
+            HitKind::Card
+        } else {
+            HitKind::Text
+        };
+        let byte = r.start.map(|s| {
+            let mut used = 0;
+            let mut at = r.text.len();
+            for (b, c) in r.text.char_indices() {
+                let w = crate::textedit::cells(&c.to_string());
+                if used + w > col {
+                    at = b;
+                    break;
+                }
+                used += w;
+            }
+            s + at
+        });
+        Some(Hit { msg: r.msg, byte, kind })
+    }
+
+    /// A left click on a message: its media, or the start of a selection.
+    fn wa_click(&mut self, i: usize, hit: Hit, shift: bool) {
+        let id = self.app.msgs[hit.msg].id.clone();
+        match hit.kind {
+            HitKind::Pic | HitKind::Card => {
+                self.app.sel = None;
+                let kind = self.app.media.get(&id).map(|s| s.info.kind);
+                self.wa_want(&id, if kind == Some(Kind::Sticker) { Follow::View } else { Follow::Open });
+            }
+            HitKind::Voice { play, frac } => {
+                self.app.sel = None;
+                match self.app.playing.clone() {
+                    Some(p) if p.id == id && !play => {
+                        let to = frac * p.total;
+                        if let Some(pl) = self.app.player.as_mut() {
+                            pl.seek(to);
+                        }
+                    }
+                    Some(p) if p.id == id => self.wa_pause(),
+                    _ => self.wa_want(&id, Follow::Play),
+                }
+            }
+            HitKind::Text => {
+                let Some(b) = hit.byte else { return };
+                let now = Instant::now();
+                let n = match self.mouse.clicks {
+                    (c, Some(t)) if c >= 1 && now.duration_since(t) < Duration::from_millis(400) => (c + 1).min(3),
+                    _ => 1,
+                };
+                self.mouse.clicks = (n, Some(now));
+                let text = self.app.text_of(&id).unwrap_or_default();
+                let sel = &mut self.app.sel;
+                match (n, shift, sel.clone()) {
+                    (_, true, Some(old)) => *sel = Some(Sel { anchor: old.anchor, head: (id, b) }),
+                    (2, ..) => {
+                        let (a, z) = word_at(&text, b);
+                        *sel = Some(Sel { anchor: (id.clone(), a), head: (id, z) });
+                    }
+                    (3, ..) => *sel = Some(Sel { anchor: (id.clone(), 0), head: (id, text.len()) }),
+                    _ => {
+                        *sel = Some(Sel { anchor: (id.clone(), b), head: (id, b) });
+                    }
+                }
+                self.app.selecting = n == 1;
+                self.wa_focus_messages(i);
+            }
+        }
+    }
+
+    /// Clicking a message takes the keys off the search field.
+    fn wa_focus_messages(&mut self, _i: usize) {
+        if self.app.open.is_some() {
+            self.app.focus = Focus::Composer;
+        }
+    }
+
+    /// The file of a message, to do `f` with when it is here.
+    fn wa_want(&mut self, id: &str, f: Follow) {
+        if let Some(path) = self.app.files.get(id).filter(|p| p.exists()).cloned() {
+            return self.wa_follow_file(id, &path, f);
+        }
+        if self.app.fetching.contains(id) {
+            self.app.follow.insert(id.to_string(), f);
+            return;
+        }
+        let Some(chat) = self.app.open.clone() else { return };
+        self.app.follow.insert(id.to_string(), f);
+        self.app.fetching.insert(id.to_string());
+        self.app.say("scarico il file…");
+        self.wa_send(Cmd::Fetch { chat, id: id.to_string() });
+    }
+
+    /// An act chosen in a message's menu.
+    fn wa_message_act(&mut self, act: Act, id: &str) {
+        match act {
+            Act::Open => self.wa_want(id, Follow::Open),
+            Act::Save => self.wa_want(id, Follow::Save),
+            Act::Show => self.wa_want(id, Follow::Show),
+            Act::CopyPath => self.wa_want(id, Follow::CopyPath),
+            Act::CopyImage => self.wa_want(id, Follow::CopyImage),
+            Act::Copy => {
+                let text = self.app.sel_text().filter(|_| self.app.sel_list().iter().any(|(m, _)| m.id == id)).or_else(|| self.app.text_of(id));
+                if let Some(t) = text {
+                    self.set_text_clipboard(t);
+                }
+            }
+            Act::Select => {
+                let len = self.app.text_of(id).map_or(0, |t| t.len());
+                self.app.sel = Some(Sel { anchor: (id.to_string(), 0), head: (id.to_string(), len) });
+            }
+            _ => {}
+        }
+    }
+
+    fn wa_pause(&mut self) {
+        let Some(p) = self.app.playing.as_mut() else { return };
+        p.paused = !p.paused;
+        let paused = p.paused;
+        if let Some(pl) = self.app.player.as_mut() {
+            if paused {
+                pl.pause();
+            } else {
+                pl.resume();
+            }
+        }
+    }
+
+    /// Plays the voice note at `path`.
+    fn wa_play(&mut self, id: &str, path: &std::path::Path) {
+        if self.app.player.is_none() {
+            match Player::new() {
+                Ok(p) => self.app.player = Some(p),
+                Err(e) => {
+                    self.app.failure = Some((format!("audio: {e}"), Instant::now() + FAILURE_SHOWN));
+                    return;
+                }
+            }
+        }
+        if let Some(p) = self.app.player.as_mut() {
+            p.play(path.to_path_buf());
+        }
+        self.app.playing = Some(Playing { id: id.to_string(), total: 0.0, pos: 0.0, paused: false });
+        note!("window: playing a voice note");
+    }
+
+    /// The player's news.
+    pub(crate) fn wa_sound(&mut self, s: &mut State) {
+        let events = self.app.player.as_ref().map(Player::take).unwrap_or_default();
+        for e in events {
+            match e {
+                PlayEvent::Started { total } => {
+                    if let Some(p) = self.app.playing.as_mut() {
+                        p.total = total;
+                    }
+                }
+                PlayEvent::Position(t) => {
+                    if let Some(p) = self.app.playing.as_mut() {
+                        p.pos = t;
+                    }
+                }
+                PlayEvent::Paused(b) => {
+                    if let Some(p) = self.app.playing.as_mut() {
+                        p.paused = b;
+                    }
+                }
+                PlayEvent::Ended => self.app.playing = None,
+                PlayEvent::Failed(e) => {
+                    note!("window: the player failed: {e}");
+                    self.app.playing = None;
+                    self.app.failure = Some((format!("audio: {e}"), Instant::now() + FAILURE_SHOWN));
+                }
+            }
+        }
+        if let Some(i) = (!self.app.windows.is_empty()).then_some(0) {
+            self.wa_damage(s, i);
+        }
+    }
+
+    /// Stickers in view are fetched (two at a time at most): they are pictures
+    /// and a sticker without one is blank.
+    fn wa_stickers(&mut self, i: usize) {
+        let l = self.wa_layout(i);
+        let (cw, ch) = self.cell();
+        let t = &self.app;
+        let Some(chat) = t.chats.iter().find(|c| Some(&c.id) == t.open.as_ref()) else { return };
+        let all = draw::rows(&t.msgs, &t.media, chat.group, (l.view.2 / cw).max(1) as usize, (cw, ch));
+        let view = (l.view.3 / ch).max(0) as usize;
+        let first = draw::first_row(all.len(), view, t.scroll);
+        let mut ids: Vec<String> = all.iter().skip(first).take(view).filter(|r| r.pic.is_some()).map(|r| t.msgs[r.msg].id.clone()).collect();
+        ids.dedup();
+        let want: Vec<String> = ids.into_iter().filter(|id| t.media.get(id).is_some_and(|s| s.info.kind == Kind::Sticker) && !t.files.contains_key(id) && !t.fetching.contains(id) && !t.follow.contains_key(id)).take(2usize.saturating_sub(t.fetching.len())).collect();
+        for id in want {
+            self.wa_want(&id, Follow::View);
+        }
+    }
+
+    /// A file saved where the person chose.
+    pub(crate) fn wa_saved(&mut self, s: &mut State, id: &str, to: std::path::PathBuf) {
+        if let Some(from) = self.app.files.get(id) {
+            match std::fs::copy(from, &to) {
+                Ok(_) => self.app.say(&format!("salvato in {}", to.display())),
+                Err(e) => self.app.failure = Some((format!("non salvato: {e}"), Instant::now() + FAILURE_SHOWN)),
+            }
+        }
+        if let Some(i) = (!self.app.windows.is_empty()).then_some(0) {
+            self.wa_damage(s, i);
+        }
+    }
+
+    /// Files chosen, dropped or pasted: sent to the open chat.
+    pub(crate) fn wa_attached(&mut self, s: &mut State, files: Vec<std::path::PathBuf>) {
+        note!("window: {} files to send", files.len());
+        self.app.failure = Some(("invio di file: non ancora".into(), Instant::now() + Duration::from_secs(5)));
+        if let Some(i) = (!self.app.windows.is_empty()).then_some(0) {
+            self.wa_damage(s, i);
+        }
+    }
+
     pub(crate) fn wa_wheel(&mut self, s: &mut State, i: usize, steps: i32) {
         let (x, y) = self.mouse.pos;
         let l = self.wa_layout(i);
@@ -1014,6 +1607,7 @@ impl Client<Wa> {
             let t = &mut self.app;
             t.scroll = (t.scroll as isize - steps as isize * 3).max(0) as usize;
             self.wa_older(i);
+            self.wa_stickers(i);
         } else {
             return;
         }
@@ -1065,6 +1659,20 @@ mod tests {
     }
 
     #[test]
+    fn a_selection_copies_as_tg_does() {
+        let now = 1_764_590_400;
+        let mut w = Wa::default();
+        w.msgs = vec![msg("a", "c", "x@s.whatsapp.net", "Anna", now, "ciao a tutti", false), msg("b", "c", "", "", now + 60, "tutto bene", true)];
+        w.sel = Some(Sel { anchor: ("a".into(), 5), head: ("a".into(), 6) });
+        assert_eq!(w.sel_text().as_deref(), Some("a"));
+        w.sel = Some(Sel { anchor: ("a".into(), 5), head: ("b".into(), 5) });
+        let t = w.sel_text().unwrap();
+        assert!(t.starts_with("Anna, ") && t.contains("\na tutti\n\nTu, ") && t.ends_with("\ntutto"), "{t}");
+        assert_eq!(word_at("ciao a tutti", 1), (0, 4));
+        assert_eq!(word_at("ciao a tutti", 8), (7, 12));
+    }
+
+    #[test]
     fn the_indicator_says_what_is_held_back() {
         let now = Instant::now();
         let mut w = Wa::default();
@@ -1112,17 +1720,52 @@ mod tests {
             msg("3", group, "39333000@s.whatsapp.net", "", now - 3650, "Io ci sono 👍", true),
             msg("4", group, "39333111@s.whatsapp.net", "Anna", now - 3600, "Anch'io", false),
         ];
-        let shots = [("wa-qr", Step::Qr("2@abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ,kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk,yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy,1".into())), ("wa-chats", Step::Ready), ("wa-group", Step::Ready), ("wa-limit", Step::Ready), ("wa-fault", Step::Ready), ("wa-menu", Step::Ready)];
+        let shots = [("wa-qr", Step::Qr("2@abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ,kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk,yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy,1".into())), ("wa-chats", Step::Ready), ("wa-group", Step::Ready), ("wa-limit", Step::Ready), ("wa-fault", Step::Ready), ("wa-menu", Step::Ready), ("wa-media", Step::Ready)];
         let mut gpu = render::Renderer::new("/dev/dri/renderD128").ok();
         let mut shapes = ui::Shapes::new();
         for (name, step) in shots {
             a.app.step = step;
             a.app.chats = chats.clone();
-            a.app.menu = (name == "wa-menu").then(|| Menu { chat: "1203@g.us".into(), at: (260, 150), acts: a.app.chat_acts("1203@g.us"), hover: Some(1) });
+            a.app.menu = (name == "wa-menu").then(|| Menu { chat: "1203@g.us".into(), msg: None, at: (260, 150), acts: a.app.chat_acts("1203@g.us"), hover: Some(1) });
             let now = Instant::now();
             a.app.held = (name == "wa-limit").then(|| Held { what: "messaggi".into(), refused: true, ready: now + Duration::from_secs(40), shown: now + Duration::from_secs(40) });
             a.app.failure = (name == "wa-fault").then(|| ("limite messaggi: riprova tra 41 s".to_string(), now + Duration::from_secs(30)));
-            if name.starts_with("wa-") && name != "wa-qr" && name != "wa-chats" {
+            if name == "wa-media" {
+                let t0 = 1_764_590_400i64;
+                a.app.open = Some(group.into());
+                a.app.focus = Focus::Composer;
+                let photo = |w: u32, h: u32, hue: u8| {
+                    let mut rgba = Vec::new();
+                    for y in 0..h {
+                        for x in 0..w {
+                            rgba.extend_from_slice(&[(x * 255 / w) as u8, (y * 255 / h) as u8, hue, 255]);
+                        }
+                    }
+                    Rc::new(Image::new(w, h, rgba))
+                };
+                let info = |kind, size, mime: &str, name: &str, seconds, width, height, caption: &str| Info { kind, size, mime: mime.into(), name: name.into(), seconds, width, height, thumb: Vec::new(), waveform: (0..40).map(|i| ((i * 37) % 100) as u8).collect(), animated: false, caption: caption.into() };
+                let mut ms = vec![
+                    msg("m1", group, "39333111@s.whatsapp.net", "Anna", t0 - 900, "", false),
+                    msg("m2", group, "39333444@s.whatsapp.net", "Marco", t0 - 800, "", false),
+                    msg("m3", group, "39333000@s.whatsapp.net", "", t0 - 700, "", true),
+                    msg("m4", group, "39333111@s.whatsapp.net", "Anna", t0 - 600, "", false),
+                    msg("m5", group, "39333444@s.whatsapp.net", "Marco", t0 - 500, "una gif", false),
+                    msg("m6", group, "39333000@s.whatsapp.net", "", t0 - 400, "ok, selezionato questo testo", true),
+                ];
+                for (m, id) in ms.iter_mut().zip(["m1", "m2", "m3", "m4", "m5", "m6"]) {
+                    m.id = id.into();
+                }
+                a.app.media.insert("m1".into(), Shown { info: info(Kind::Image, 245_000, "image/jpeg", "", 0, 1280, 720, "Il tramonto di ieri"), pic: Some(photo(160, 90, 90)) });
+                a.app.media.insert("m2".into(), Shown { info: info(Kind::Video, 4_500_000, "video/mp4", "", 23, 720, 1280, ""), pic: Some(photo(90, 160, 200)) });
+                a.app.media.insert("m3".into(), Shown { info: info(Kind::Voice, 31_000, "audio/ogg", "", 23, 0, 0, ""), pic: None });
+                a.app.media.insert("m4".into(), Shown { info: info(Kind::Document, 1_300_000, "application/pdf", "relazione-finale.pdf", 0, 0, 0, ""), pic: None });
+                a.app.media.insert("m5".into(), Shown { info: info(Kind::Gif, 800_000, "video/mp4", "", 3, 320, 240, "una gif"), pic: Some(photo(80, 60, 30)) });
+                a.app.msgs = ms;
+                a.app.playing = Some(Playing { id: "m3".into(), total: 23.0, pos: 9.0, paused: false });
+                a.app.sel = Some(Sel { anchor: ("m6".into(), 3), head: ("m6".into(), 14) });
+                a.app.note = Some("scarico il file…".into());
+            }
+            if name.starts_with("wa-") && !["wa-qr", "wa-chats", "wa-media"].contains(&name) {
                 a.app.open = Some(group.into());
                 a.app.msgs = msgs.clone();
                 a.app.focus = Focus::Composer;

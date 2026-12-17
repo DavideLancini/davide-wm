@@ -4,7 +4,7 @@
 
 use ::wa::{Chat, Msg};
 
-use super::{Focus, Level, Menu, Step, Wa};
+use super::{Focus, Level, Menu, Shown, Step, Wa};
 use crate::canvas::{corner, Canvas, Color};
 use crate::chatui::*;
 use crate::glyphs::Glyphs;
@@ -76,7 +76,12 @@ fn person(key: &str) -> Color {
 /// One text row of the messages' view.
 pub struct Row {
     pub mine: bool,
+    /// The message this row belongs to (an index of the messages shown).
+    pub msg: usize,
     pub text: String,
+    /// Where `text` starts in the message's own text, for selecting it; none
+    /// for what the window made up (a card's lines).
+    pub start: Option<usize>,
     /// The sender's name, on its own row over a group message.
     pub name: Option<(String, Color)>,
     /// The sender (a group's incoming message): the picture beside the
@@ -89,54 +94,117 @@ pub struct Row {
     pub width: usize,
     pub time: Option<String>,
     pub day: bool,
+    /// A row of a picture: which row of its block, how many rows, its size in pixels.
+    pub pic: Option<(usize, usize, i32, i32)>,
+    /// A voice note's row: how many cells of the waveform, where the text's wave starts.
+    pub voice: Option<(usize, usize)>,
+}
+
+/// The size a picture is shown at: its own shape, within a box that fits the view.
+pub fn pic_size(s: &Shown, cols: usize, (cw, ch): (i32, i32)) -> (i32, i32) {
+    use ::wa::media::Kind;
+    let (sw, sh) = match (&s.pic, s.info.width, s.info.height) {
+        (Some(p), _, _) => (p.width as i32, p.height as i32),
+        (None, w, h) if w > 0 && h > 0 => (w as i32, h as i32),
+        _ => (4, 3),
+    };
+    let sticker = s.info.kind == Kind::Sticker;
+    let max_w = (if sticker { 12 } else { 28 }).min(cols.saturating_sub(4).max(6)) as i32 * cw;
+    let max_h = (if sticker { 7 } else { 14 }) * ch;
+    let scale = (max_w as f64 / sw as f64).min(max_h as f64 / sh as f64);
+    let (w, h) = ((sw as f64 * scale) as i32, (sh as f64 * scale) as i32);
+    (w.max(4 * cw), h.max(2 * ch))
 }
 
 /// The messages as text rows, oldest first, for a view `cols` cells wide.
-pub fn rows(msgs: &[Msg], group: bool, cols: usize, (cw, _): (i32, i32)) -> Vec<Row> {
+pub fn rows(msgs: &[Msg], media: &std::collections::HashMap<String, Shown>, group: bool, cols: usize, cell @ (cw, ch): (i32, i32)) -> Vec<Row> {
+    use ::wa::media::Kind;
     let gutter = if group { ((AVATAR_MSG + 8 + cw - 1) / cw) as usize } else { 0 };
     let maxw = cols.saturating_sub(gutter + 3).clamp(8, BUBBLE_COLS);
     let mut out = Vec::new();
     let mut day = None;
-    for m in msgs {
+    for (mi, m) in msgs.iter().enumerate() {
         let (y, mo, d, _, _) = local(m.time);
         if day != Some((y, mo, d)) {
             day = Some((y, mo, d));
             let text = format!("{d} {} {y}", MONTHS[(mo as usize).clamp(1, 12) - 1]);
             let width = cells(&text) + 2;
-            out.push(Row { mine: false, left: cols.saturating_sub(width) / 2, width, text, name: None, sender: None, first: true, last: true, time: None, day: true });
+            out.push(Row { mine: false, msg: mi, left: cols.saturating_sub(width) / 2, width, text, start: None, name: None, sender: None, first: true, last: true, time: None, day: true, pic: None, voice: None });
         }
         let name = (group && !m.mine).then(|| {
             let n = if m.name.is_empty() { super::name_of(&m.from) } else { m.name.clone() };
             (n, person(&m.from))
         });
-        let lines: Vec<String> = wrap(&m.text, maxw.saturating_sub(2)).iter().map(|l| m.text[l.start..l.end].trim_end_matches('\n').to_string()).collect();
+        let shown = media.get(&m.id);
+        let body = super::body(m, shown);
+        let lines: Vec<(String, usize)> = wrap(&body, maxw.saturating_sub(2)).iter().map(|l| (body[l.start..l.end].trim_end_matches('\n').to_string(), l.start)).collect();
+        // What goes above the text: a picture, or a card of one or two lines.
+        let mut card: Vec<(String, Option<(usize, usize)>)> = Vec::new();
+        let mut pic = None;
+        let mut card_w = 0;
+        if let Some(s) = shown {
+            match s.info.kind {
+                Kind::Image | Kind::Video | Kind::Gif | Kind::Sticker => {
+                    let (pw, ph) = pic_size(s, cols, cell);
+                    let n = ((ph + ch - 1) / ch) as usize;
+                    pic = Some((n, pw, ph));
+                    card_w = ((pw + cw - 1) / cw) as usize;
+                }
+                Kind::Voice | Kind::Audio => {
+                    let wave = 22usize.min(maxw.saturating_sub(14)).max(8);
+                    let bars = super::wave_text(&s.info.waveform, wave);
+                    let label = if s.info.kind == Kind::Voice { "" } else { "🎵 " };
+                    card.push((format!("{label}▶ {bars} {}", super::clock(s.info.seconds as f64)), Some((wave, 2 + cells(label)))));
+                    card_w = cells(&card[0].0);
+                }
+                Kind::Document => {
+                    let name = if s.info.name.is_empty() { "documento".to_string() } else { s.info.name.clone() };
+                    card.push((format!("📄 {name}"), None));
+                    card.push((super::size_label(s.info.size, &s.info.mime), None));
+                    card_w = card.iter().map(|c| cells(&c.0)).max().unwrap_or(0).min(maxw.saturating_sub(2));
+                }
+            }
+        }
         let time = hm(m.time);
-        let widest = lines.iter().map(|l| cells(l)).max().unwrap_or(0);
+        let widest = lines.iter().map(|l| cells(&l.0)).max().unwrap_or(0);
         let named = name.as_ref().map_or(0, |(n, _)| cells(n));
-        let tail = lines.last().map_or(0, |l| cells(l)) + cells(&time) + 1;
-        let inner = widest.max(named).max(tail);
+        let tail = lines.last().map_or(0, |l| cells(&l.0)) + cells(&time) + 1;
+        let inner = widest.max(named).max(tail).max(card_w).max(cells(&time) + 1);
         let width = inner + 2;
         let left = if m.mine { cols.saturating_sub(width) } else { gutter };
         let sender = (group && !m.mine).then(|| (if m.name.is_empty() { super::name_of(&m.from) } else { m.name.clone() }, m.from.clone()));
-        let n = lines.len();
+        let plain = |text: String, start: Option<usize>, first: bool, last: bool| Row { mine: m.mine, msg: mi, text, start, name: None, sender: None, first, last, left, width, time: None, day: false, pic: None, voice: None };
         let named_row = name.is_some();
         if let Some(nm) = name {
-            out.push(Row { mine: m.mine, text: String::new(), name: Some(nm), sender: None, first: true, last: false, left, width, time: None, day: false });
+            let mut r = plain(String::new(), None, true, false);
+            r.name = Some(nm);
+            out.push(r);
         }
-        for (i, l) in lines.into_iter().enumerate() {
+        let mut first = !named_row;
+        if let Some((n, pw, ph)) = pic {
+            for k in 0..n {
+                let mut r = plain(String::new(), None, first, false);
+                r.pic = Some((k, n, pw, ph));
+                out.push(r);
+                first = false;
+            }
+        }
+        for (text, wave) in card {
+            let mut r = plain(text, None, first, false);
+            r.voice = wave;
+            out.push(r);
+            first = false;
+        }
+        // The text, or an empty line to carry the time.
+        let lines = if lines.is_empty() { vec![(String::new(), 0)] } else { lines };
+        let n = lines.len();
+        for (i, (l, start)) in lines.into_iter().enumerate() {
             let last = i + 1 == n;
-            out.push(Row {
-                mine: m.mine,
-                text: l,
-                name: None,
-                sender: if last { sender.clone() } else { None },
-                first: i == 0 && !named_row,
-                last,
-                left,
-                width,
-                time: last.then(|| time.clone()),
-                day: false,
-            });
+            let mut r = plain(l, (!body.is_empty()).then_some(start), first, last);
+            r.sender = if last { sender.clone() } else { None };
+            r.time = last.then(|| time.clone());
+            out.push(r);
+            first = false;
         }
     }
     out
@@ -341,6 +409,7 @@ fn draw_body(c: &mut Canvas, g: &mut Glyphs, wa: &Wa, size: (i32, i32), focused:
     let status = open.map_or_else(String::new, |c| if c.group { "gruppo".to_string() } else { super::name_of(&c.id) });
     let (line, color) = match &alert {
         Some((colour, text)) => (text.clone(), *colour),
+        None if wa.note.is_some() => (wa.note.clone().unwrap_or_default(), theme::DIM),
         None if !hint.is_empty() => (hint.to_string(), theme::DIM),
         None => (status, theme::DIM),
     };
@@ -357,7 +426,8 @@ fn draw_body(c: &mut Canvas, g: &mut Glyphs, wa: &Wa, size: (i32, i32), focused:
     // The messages, from the bottom.
     let (vx, vy, vw, vh) = l.view;
     let cols = (vw / cw).max(1) as usize;
-    let all = rows(&wa.msgs, chat.group, cols, g.cell);
+    let all = rows(&wa.msgs, &wa.media, chat.group, cols, g.cell);
+    let spans = wa.sel_spans();
     let view = (vh / ch).max(0) as usize;
     let first = first_row(all.len(), view, wa.scroll);
     for (k, r) in all.iter().enumerate().skip(first).take(view) {
@@ -376,7 +446,43 @@ fn draw_body(c: &mut Canvas, g: &mut Glyphs, wa: &Wa, size: (i32, i32), focused:
         if let Some((n, col)) = &r.name {
             g.draw_text(c, (x + cw, y), n, r.width.saturating_sub(2), *col, true);
         }
-        g.draw_text(c, (x + cw, y), &r.text, r.width.saturating_sub(2), theme::FG, false);
+        let msg = &wa.msgs[r.msg];
+        if let (Some(start), Some((a, b))) = (r.start, spans.get(&msg.id)) {
+            let (lo, hi) = ((*a).max(start), (*b).min(start + r.text.len()));
+            if lo < hi || (*a <= start && *b >= start + r.text.len() && r.text.is_empty()) {
+                let c0 = cells(r.text.get(..lo - start).unwrap_or(""));
+                let c1 = cells(r.text.get(..hi - start).unwrap_or(&r.text)).max(c0 + 1);
+                c.fill(x + cw + c0 as i32 * cw, y, (c1 - c0) as i32 * cw, ch, theme::BUBBLE_SELECTED);
+            }
+        }
+        if let Some((k, n, pw, ph)) = r.pic {
+            let top = y - k as i32 * ch;
+            let img = wa.media.get(&msg.id).and_then(|s| s.pic.as_ref());
+            let clip = (x + cw, y.max(vy), pw, (y + ch).min(vy + vh) - y.max(vy));
+            match img {
+                Some(img) => c.image_in(x + cw, top, pw, ph, img, clip),
+                None => {
+                    c.fill(x + cw, y, pw, ch, theme::PILL);
+                    if k == n / 2 {
+                        let label = wa.media.get(&msg.id).map_or("", |s| if s.info.kind == ::wa::media::Kind::Image { "📷" } else { "🎬" });
+                        g.draw_text(c, (x + cw + pw / 2 - cw, y), label, 2, theme::DIM, false);
+                    }
+                }
+            }
+        } else if let Some((wave, ws)) = r.voice {
+            let playing = wa.playing.as_ref().filter(|p| p.id == msg.id);
+            let text = r.text.replacen('▶', " ", 1);
+            g.draw_text(c, (x + cw, y), &text, r.width.saturating_sub(2), theme::DIM, false);
+            let lit = playing.map_or(0, |p| if p.total > 0.0 { ((p.pos / p.total) * wave as f64) as usize } else { 0 }).min(wave);
+            if lit > 0 {
+                let bars: String = r.text.chars().filter(|ch| ('▁'..='█').contains(ch)).take(lit).collect();
+                g.draw_text(c, (x + cw + ws as i32 * cw, y), &bars, lit, SKIN.accent, false);
+            }
+            let icon = if playing.is_some_and(|p| !p.paused) { '\u{f04c}' } else { '\u{f04b}' };
+            glyph(c, g, icon, (x + cw, y, ch), ch * 2 / 3, SKIN.accent);
+        } else {
+            g.draw_text(c, (x + cw, y), &r.text, r.width.saturating_sub(2), theme::FG, false);
+        }
         if let Some(t) = &r.time {
             let dim = if r.mine { SKIN.dim_out } else { theme::DIM };
             let tw = cells(t);
@@ -384,6 +490,31 @@ fn draw_body(c: &mut Canvas, g: &mut Glyphs, wa: &Wa, size: (i32, i32), focused:
         }
         if let Some((name, key)) = &r.sender {
             avatar(c, g, name, key, (vx, y + 2, AVATAR_MSG));
+        }
+    }
+
+    // What lies over a picture: the play button of a video, "GIF", its length.
+    for (k, r) in all.iter().enumerate().skip(first).take(view) {
+        let Some((0, n, pw, ph)) = r.pic else { continue };
+        let y = vy + vh - (all.len().min(first + view) - k) as i32 * ch;
+        let x = vx + r.left as i32 * cw + cw;
+        let Some(shown) = wa.media.get(&wa.msgs[r.msg].id) else { continue };
+        if y < vy || y + n as i32 * ch > vy + vh {
+            continue;
+        }
+        use ::wa::media::Kind;
+        match shown.info.kind {
+            Kind::Video | Kind::Gif => {
+                let d = 44;
+                let (cx, cy) = (x + pw / 2 - d / 2, y + ph / 2 - d / 2);
+                c.disc(cx, cy, d, None, [0.0, 0.0, 0.0, 0.62]);
+                glyph(c, g, '\u{f04b}', (cx + 2, cy, d), d / 2, [1.0, 1.0, 1.0, 1.0]);
+                let label = if shown.info.kind == Kind::Gif { "GIF".to_string() } else { super::clock(shown.info.seconds as f64) };
+                let w = cells(&label) as i32 * cw + 8;
+                c.fill_round(x + 4, y + 4, w, ch, 6, corner::ALL, [0.0, 0.0, 0.0, 0.6]);
+                g.draw_text(c, (x + 8, y + 4), &label, cells(&label), [1.0, 1.0, 1.0, 1.0], false);
+            }
+            _ => {}
         }
     }
 
