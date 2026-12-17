@@ -131,6 +131,8 @@ pub struct Mail {
     start: bool,
     sending: bool,
     active: bool,
+    /// Where to be once the accounts and the folder's headers are in (after an upgrade of the compositor): account id, folder, message.
+    back: Option<(String, String, u32)>,
 }
 
 impl Default for Mail {
@@ -160,6 +162,7 @@ impl Default for Mail {
             start: false,
             sending: false,
             active: false,
+            back: None,
         }
     }
 }
@@ -279,6 +282,11 @@ impl Mail {
                 self.folders = vec![Vec::new(); a.len()];
                 self.start = !a.is_empty() && self.accounts.is_empty();
                 self.accounts = a;
+                if let Some((id, folder, _)) = &self.back {
+                    if let Some(k) = self.accounts.iter().position(|a| a.id == *id) {
+                        (self.account, self.folder) = (k, folder.clone());
+                    }
+                }
             }
             Event::Folders { account, folders } => {
                 if let Some(a) = self.accounts.iter().position(|a| a.id == account) {
@@ -467,6 +475,26 @@ impl Program for Mail {
 
     fn busy(&self) -> bool {
         !self.windows.is_empty() || self.sending
+    }
+
+    /// An unsent message is work an upgrade must not cut off.
+    fn working(&self) -> bool {
+        self.sending
+    }
+
+    /// The account, the folder and the chosen message.
+    fn snapshot(&self, window: usize) -> Option<String> {
+        (window < self.windows.len()).then(|| format!("{}\n{}\n{}", self.account_id().unwrap_or_default(), self.folder, self.sel.unwrap_or(0)))
+    }
+
+    fn restore(c: &mut Client<Mail>, state: &str) {
+        let mut parts = state.splitn(3, '\n');
+        if let (Some(account), Some(folder), Some(uid)) = (parts.next(), parts.next(), parts.next()) {
+            if !account.is_empty() {
+                c.app.back = Some((account.to_string(), folder.to_string(), uid.parse().unwrap_or(0)));
+            }
+        }
+        c.open_mail();
     }
 
     fn request(c: &mut Client<Mail>, r: Open) {
@@ -732,6 +760,12 @@ impl Client<Mail> {
                 address = Some(url.clone());
             }
             self.app.apply(e);
+        }
+        if self.app.back.as_ref().is_some_and(|(a, f, _)| self.app.account_id().as_ref() == Some(a) && *f == self.app.folder && !self.app.headers.is_empty()) {
+            if let Some((_, _, uid)) = self.app.back.take().filter(|(_, _, u)| self.app.headers.iter().any(|h| h.uid == *u)) {
+                self.app.sel = Some(uid);
+                self.mail_want(uid, true);
+            }
         }
         if std::mem::take(&mut self.app.start) {
             let (a, f) = (self.app.account.min(self.app.accounts.len().saturating_sub(1)), self.app.folder.clone());
