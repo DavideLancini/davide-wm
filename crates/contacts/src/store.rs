@@ -16,7 +16,7 @@ fn escape(s: &str) -> String {
     s.replace('\\', "\\\\").replace('\n', "\\n").replace('\r', "")
 }
 
-fn unescape(s: &str) -> String {
+pub(crate) fn unescape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut it = s.chars();
     while let Some(c) = it.next() {
@@ -24,6 +24,7 @@ fn unescape(s: &str) -> String {
             (_, false) => out.push(c),
             _ => match it.next() {
                 Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
                 Some(o) => out.push(o),
                 None => {}
             },

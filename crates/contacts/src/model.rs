@@ -286,6 +286,13 @@ impl Book {
         self.groups().into_iter().find(|g| self.id_of(g) == id)
     }
 
+    /// Which of name, phones, emails, notes the user set by hand.
+    pub fn overrides(&self, id: &str) -> [bool; 4] {
+        let Some(g) = self.group_of(id) else { return [false; 4] };
+        let ls: Vec<&Local> = g.locals.iter().map(|&j| &self.local[j]).collect();
+        [ls.iter().any(|l| l.name.is_some()), ls.iter().any(|l| l.phones.is_some()), ls.iter().any(|l| l.emails.is_some()), ls.iter().any(|l| l.notes.is_some())]
+    }
+
     /// What the sources alone say of the contact, as the form compares it.
     pub fn base_of(&self, id: &str) -> Option<Fields> {
         self.group_of(id).map(|g| self.base(&g))
