@@ -144,6 +144,7 @@ pub fn draw(c: &mut Canvas, g: &mut Glyphs, app: &Contacts, size: (i32, i32), fo
 
     let (title, tcolor) = match &app.notice {
         Some(n) => (n.clone(), theme::ERROR),
+        None if app.busy => ("Contatti · sincronizzo…".to_string(), theme::DIM),
         None => ("Contatti".to_string(), theme::FG),
     };
     g.draw_text(c, (l.title.0 + PAD, PAD), &title, ((l.plus.0 - l.title.0 - PAD) / cw).max(1) as usize, tcolor, true);
@@ -182,6 +183,9 @@ pub fn draw(c: &mut Canvas, g: &mut Glyphs, app: &Contacts, size: (i32, i32), fo
         g.draw_text(c, (l.list.0 + PAD, l.list.1 + 4), t, usize::MAX, theme::DIM, false);
     }
 
+    let hint = "^N nuovo  ^R sync  ^G Google";
+    g.draw_text(c, (l.list.0 + PAD, h - ch - PAD), hint, ((l.list.2 - 2 * PAD) / cw).max(1) as usize, theme::DIM, false);
+
     // The right side.
     let (hx, _, hw, hh) = l.header;
     c.fill(hx, hh - 1, hw, 1, theme::LINE);
@@ -198,6 +202,23 @@ pub fn draw(c: &mut Canvas, g: &mut Glyphs, app: &Contacts, size: (i32, i32), fo
         }
         button(c, g, l.save, "Salva", true);
         button(c, g, l.cancel, "Annulla", false);
+        return;
+    }
+    if let Mode::Auth(url) = &app.mode {
+        g.draw_text(c, (hx + PAD, PAD), "Collega Google", hroom, theme::FG, true);
+        g.draw_text(c, (hx + PAD, PAD + ch + 4), "Esc: chiudi", hroom, theme::DIM, false);
+        let (bx, by, bw, _) = l.body;
+        let cols = (bw / cw).max(1) as usize;
+        let mut y = by;
+        let say = |c: &mut Canvas, g: &mut Glyphs, y: &mut i32, text: &str, color: Color| {
+            for line in wrap(text, cols) {
+                g.draw_text(c, (bx, *y), &text[line.start..line.end], cols, color, false);
+                *y += ch;
+            }
+            *y += ch / 2;
+        };
+        say(c, g, &mut y, "L'indirizzo è negli appunti: incollalo in un browser, accedi con l'account Google e concedi l'accesso ai contatti. Poi torna qui.", theme::FG);
+        say(c, g, &mut y, url, theme::DIM);
         return;
     }
     let Some(p) = app.current() else {

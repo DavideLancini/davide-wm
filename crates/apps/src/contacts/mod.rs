@@ -7,7 +7,7 @@ mod draw;
 
 use std::time::{Duration, Instant};
 
-use ::contacts::{Cmd, Contact, Event, Fields};
+use ::contacts::{Cmd, Contact, Event, Fields, GoogleState};
 use wire::*;
 
 use crate::canvas::Canvas;
@@ -53,12 +53,15 @@ pub struct Form {
     pub field: usize,
 }
 
+#[allow(clippy::large_enum_variant)]
 pub enum Mode {
     /// The keys type into the search.
     Browse,
     Form(Form),
     /// "Delete this one?" for the chosen contact.
     Confirm,
+    /// Google's sign-in address, to open in a browser.
+    Auth(String),
 }
 
 /// The rail: everything, then what each source gave, then what is the
@@ -70,8 +73,9 @@ pub struct Contacts {
     backend: Option<::contacts::Contacts>,
     notice: Option<String>,
     book: Vec<Contact>,
-    #[allow(dead_code)]
     synced: Vec<(String, i64)>,
+    busy: bool,
+    google: GoogleState,
     source: usize,
     filter: Editor,
     /// The chosen contact.
@@ -84,7 +88,7 @@ pub struct Contacts {
 
 impl Default for Contacts {
     fn default() -> Contacts {
-        Contacts { windows: Vec::new(), backend: None, notice: None, book: Vec::new(), synced: Vec::new(), source: 0, filter: Editor::new(), sel: None, list_top: 0, detail_scroll: 0, mode: Mode::Browse, active: false }
+        Contacts { windows: Vec::new(), backend: None, notice: None, book: Vec::new(), synced: Vec::new(), busy: false, google: GoogleState::NoClient, source: 0, filter: Editor::new(), sel: None, list_top: 0, detail_scroll: 0, mode: Mode::Browse, active: false }
     }
 }
 
@@ -159,6 +163,14 @@ impl Contacts {
             }
             Event::Saved(id) => self.sel = Some(id),
             Event::Notice(n) => self.notice = Some(n),
+            Event::Busy(b) => self.busy = b,
+            Event::Google(g) => {
+                self.google = g;
+                if g != GoogleState::Waiting && matches!(self.mode, Mode::Auth(_)) {
+                    self.mode = Mode::Browse;
+                }
+            }
+            Event::Auth(url) => self.mode = Mode::Auth(url),
         }
     }
 }
@@ -347,8 +359,15 @@ impl Client<Contacts> {
     /// The back end's news.
     pub(crate) fn contacts_ready(&mut self, s: &mut State) {
         let Some(b) = &self.app.backend else { return };
+        let mut address = None;
         for e in b.take() {
+            if let Event::Auth(url) = &e {
+                address = Some(url.clone());
+            }
             self.app.apply(e);
+        }
+        if let Some(url) = address {
+            self.set_text_clipboard(url);
         }
         if !self.app.windows.is_empty() {
             self.contacts_resize_editors(0);
@@ -389,6 +408,10 @@ impl Client<Contacts> {
         let rows = (self.contacts_layout(i).list.3 / self.cell().1).max(1) as isize;
         let t = &mut self.app;
         match &mut t.mode {
+            Mode::Auth(_) => match sym {
+                key::ESCAPE | key::RETURN | key::KP_ENTER => t.mode = Mode::Browse,
+                _ => return,
+            },
             Mode::Confirm => match sym {
                 key::RETURN | key::KP_ENTER => self.contacts_delete(),
                 key::ESCAPE => t.mode = Mode::Browse,
@@ -416,6 +439,12 @@ impl Client<Contacts> {
             Mode::Browse => {
                 if ctrl && base == Some(0x6e) {
                     t.mode = Mode::Form(Contacts::open_form(None));
+                } else if ctrl && base == Some(0x72) {
+                    t.notice = None;
+                    self.contacts_send(Cmd::Sync);
+                } else if ctrl && base == Some(0x67) {
+                    t.notice = None;
+                    self.contacts_send(if shift { Cmd::GoogleDisconnect } else { Cmd::GoogleConnect });
                 } else if ctrl && base == Some(0x64) {
                     if t.current().is_some() {
                         t.mode = Mode::Confirm;
@@ -651,10 +680,11 @@ mod tests {
         a.app.book = people();
         let mut gpu = render::Renderer::new("/dev/dri/renderD128").ok();
         let mut shapes = ui::Shapes::new();
-        for name in ["contacts-list", "contacts-form", "contacts-confirm"] {
+        for name in ["contacts-list", "contacts-form", "contacts-confirm", "contacts-auth"] {
             a.app.mode = match name {
                 "contacts-form" => Mode::Form(Contacts::open_form(a.app.current().cloned().as_ref())),
                 "contacts-confirm" => Mode::Confirm,
+                "contacts-auth" => Mode::Auth("https://accounts.google.com/o/oauth2/v2/auth?client_id=1234567890-abcdefghijklmnop.apps.googleusercontent.com&redirect_uri=http%3A%2F%2F127.0.0.1%3A40123&response_type=code&scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcontacts&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256&state=abc".into()),
                 _ => Mode::Browse,
             };
             a.contacts_configure(&mut s, 0, 1);
