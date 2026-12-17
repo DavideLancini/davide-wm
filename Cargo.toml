@@ -9,6 +9,7 @@ license = "MIT"
 
 [workspace.dependencies]
 apps = { path = "crates/apps" }
+mail = { path = "crates/mail" }
 bar = { path = "crates/bar" }
 libc = "0.2"
 fontdue = "0.9"
