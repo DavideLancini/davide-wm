@@ -303,80 +303,88 @@ async fn run(dir: PathBuf, mut cmds: UnboundedReceiver<Cmd>, out: Out) {
         Err(e) => return out.send(Event::Notice(format!("avvio: {e}"))),
     };
     let client = bot.client();
-    let mut gov = Governor::new();
+    let gov = Arc::new(Mutex::new(Governor::new()));
     let main = bot.run();
     tokio::pin!(main);
+    // The library's own loop runs on this task, polled by `main`: a command
+    // waiting for the server inside this loop would stop it from ever
+    // answering. Each command is a task of its own.
     loop {
         tokio::select! {
             _ = &mut main => return out.send(Event::Stopped),
             cmd = cmds.recv() => {
                 let Some(cmd) = cmd else { let _ = client.shutdown().await; return };
-                match cmd {
-                    Cmd::Send { chat, text } => {
-                        if !allow(&mut gov, Kind::Message, true, &out).await {
-                            continue;
-                        }
-                        match chat.parse::<Jid>() {
-                            Ok(jid) => {
-                                if let Err(e) = client.send_text(jid, text).await {
-                                    out.send(Event::Notice(format!("invio: {e}")));
-                                }
-                            }
-                            Err(e) => out.send(Event::Notice(format!("chat {chat}: {e}"))),
-                        }
-                    }
-                    Cmd::Open(chat) => {
-                        let mut s = store.lock().unwrap();
-                        let msgs = s.messages(&chat, PAGE);
-                        if s.chat(&chat).is_some_and(|c| c.unread > 0) {
-                            s.chat_mut(&chat).unread = 0;
-                            let _ = s.flush();
-                            out.send(Event::Chats(s.chats()));
-                        }
-                        out.send(Event::History { chat, msgs });
-                    }
-                    Cmd::Read(chat) => {
-                        // Receipts for what the other side wrote last, not for
-                        // the whole chat: one call, and only when the person
-                        // is looking.
-                        let (ids, sender): (Vec<String>, Option<String>) = {
-                            let s = store.lock().unwrap();
-                            let m: Vec<Msg> = s.messages(&chat, 20).into_iter().rev().filter(|m| !m.mine).take(5).collect();
-                            (m.iter().map(|m| m.id.clone()).collect(), m.first().map(|m| m.from.clone()))
-                        };
-                        if ids.is_empty() || !allow(&mut gov, Kind::Receipt, false, &out).await {
-                            continue;
-                        }
-                        let (Ok(jid), sender) = (chat.parse::<Jid>(), sender.and_then(|s| s.parse::<Jid>().ok())) else { continue };
-                        let group = chat.ends_with("@g.us");
-                        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
-                        let _ = client.mark_as_read(&jid, if group { sender.as_ref() } else { None }, &refs).await;
-                    }
-                    Cmd::Typing(chat) => {
-                        if !allow(&mut gov, Kind::Typing, false, &out).await {
-                            continue;
-                        }
-                        if let Ok(jid) = chat.parse::<Jid>() {
-                            let _ = client.chatstate().send_composing(&jid).await;
-                        }
-                    }
-                    Cmd::LogOut => {
-                        let _ = client.logout().await;
+                tokio::spawn(handle(cmd, client.clone(), store.clone(), gov.clone(), out.clone()));
+            }
+        }
+    }
+}
+
+/// One command, away from the loop.
+async fn handle(cmd: Cmd, client: Arc<Client>, store: Arc<Mutex<Store>>, gov: Arc<Mutex<Governor>>, out: Arc<Out>) {
+    match cmd {
+        Cmd::Send { chat, text } => {
+            if !allow(&gov, Kind::Message, true, &out).await {
+                return;
+            }
+            match chat.parse::<Jid>() {
+                Ok(jid) => {
+                    if let Err(e) = client.send_text(jid, text).await {
+                        out.send(Event::Notice(format!("invio: {e}")));
                     }
                 }
+                Err(e) => out.send(Event::Notice(format!("chat {chat}: {e}"))),
             }
+        }
+        Cmd::Open(chat) => {
+            let mut s = store.lock().unwrap();
+            let msgs = s.messages(&chat, PAGE);
+            if s.chat(&chat).is_some_and(|c| c.unread > 0) {
+                s.chat_mut(&chat).unread = 0;
+                let _ = s.flush();
+                out.send(Event::Chats(s.chats()));
+            }
+            out.send(Event::History { chat, msgs });
+        }
+        Cmd::Read(chat) => {
+            // Receipts for what the other side wrote last, not for the whole
+            // chat: one call, and only when the person is looking.
+            let (ids, sender): (Vec<String>, Option<String>) = {
+                let s = store.lock().unwrap();
+                let m: Vec<Msg> = s.messages(&chat, 20).into_iter().rev().filter(|m| !m.mine).take(5).collect();
+                (m.iter().map(|m| m.id.clone()).collect(), m.first().map(|m| m.from.clone()))
+            };
+            if ids.is_empty() || !allow(&gov, Kind::Receipt, false, &out).await {
+                return;
+            }
+            let (Ok(jid), sender) = (chat.parse::<Jid>(), sender.and_then(|s| s.parse::<Jid>().ok())) else { return };
+            let group = chat.ends_with("@g.us");
+            let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+            let _ = client.mark_as_read(&jid, if group { sender.as_ref() } else { None }, &refs).await;
+        }
+        Cmd::Typing(chat) => {
+            if !allow(&gov, Kind::Typing, false, &out).await {
+                return;
+            }
+            if let Ok(jid) = chat.parse::<Jid>() {
+                let _ = client.chatstate().send_composing(&jid).await;
+            }
+        }
+        Cmd::LogOut => {
+            let _ = client.logout().await;
         }
     }
 }
 
 /// Asks the governor; waits when it says to (for what the person asked
 /// for), refuses otherwise.
-async fn allow(gov: &mut Governor, kind: Kind, wait: bool, out: &Out) -> bool {
-    match gov.ask(kind, Instant::now()) {
+async fn allow(gov: &Mutex<Governor>, kind: Kind, wait: bool, out: &Out) -> bool {
+    let verdict = gov.lock().unwrap().ask(kind, Instant::now());
+    match verdict {
         Verdict::Now => true,
         Verdict::After(d) if wait => {
             tokio::time::sleep(d).await;
-            let _ = gov.ask(kind, Instant::now());
+            let _ = gov.lock().unwrap().ask(kind, Instant::now());
             true
         }
         Verdict::After(_) => false,
