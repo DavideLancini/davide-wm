@@ -4,9 +4,15 @@
 //! this is the only copy this device has.
 //!
 //! Plain text files, tab separated, readable by the owner only: `chats`
-//! (one line per chat, rewritten whole), `names` (who is who, rewritten) and
-//! `messages/<chat>` (appended). A chat's messages are read when it is
-//! asked for and dropped from memory afterwards.
+//! (one line per chat, rewritten whole), `names` (push names: what people call
+//! themselves), `saved` (the names in the phone's address book), `titles`
+//! (the chat's name from the sync, and the contacts app's), `lids` (which
+//! `@lid` is which phone number) and `messages/<chat>` (appended). A chat's
+//! messages are read when it is asked for and dropped from memory afterwards.
+//!
+//! A name is, in order: saved, title, push name, the number. A person has
+//! one chat, under the phone-number form of the JID once the `@lid` one is
+//! known to be the same.
 
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
@@ -115,7 +121,13 @@ impl Chat {
 pub struct Store {
     dir: PathBuf,
     chats: HashMap<String, Chat>,
+    /// Push names.
     names: HashMap<String, String>,
+    saved: HashMap<String, String>,
+    titles: HashMap<String, String>,
+    /// `@lid` user to phone number, and back.
+    lids: HashMap<String, String>,
+    pns: HashMap<String, String>,
     /// Message ids seen, per chat whose file was read.
     seen: HashMap<String, HashSet<String>>,
     dirty: bool,
@@ -137,14 +149,18 @@ impl Store {
         private_dir(&dir.join("messages"))?;
         let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
         let chats = read("chats").lines().filter_map(Chat::parse).map(|c| (c.id.clone(), c)).collect();
-        let names = read("names")
-            .lines()
-            .filter_map(|l| {
-                let (k, v) = l.split_once('\t')?;
-                Some((unescape(k), unescape(v)))
-            })
-            .collect();
-        Ok(Store { dir: dir.to_path_buf(), chats, names, seen: HashMap::new(), dirty: false })
+        let pairs = |name: &str| -> HashMap<String, String> {
+            read(name)
+                .lines()
+                .filter_map(|l| {
+                    let (k, v) = l.split_once('\t')?;
+                    Some((unescape(k), unescape(v)))
+                })
+                .collect()
+        };
+        let (names, saved, titles, lids) = (pairs("names"), pairs("saved"), pairs("titles"), pairs("lids"));
+        let pns = lids.iter().map(|(l, p)| (p.clone(), l.clone())).collect();
+        Ok(Store { dir: dir.to_path_buf(), chats, names, saved, titles, lids, pns, seen: HashMap::new(), dirty: false })
     }
 
     fn file(&self, chat: &str) -> PathBuf {
@@ -152,20 +168,87 @@ impl Store {
         self.dir.join("messages").join(chat.replace(['/', '\0'], "_"))
     }
 
-    /// A name for a JID: what we were told, else the number.
-    pub fn name_of(&self, jid: &str) -> String {
-        self.names.get(jid).cloned().unwrap_or_else(|| user_of(jid).to_string())
+    /// The JID as this store keeps it: no device part, and the phone-number
+    /// form for an `@lid` whose number is known.
+    pub fn canon(&self, jid: &str) -> String {
+        let Some((user, server)) = jid.split_once('@') else { return jid.to_string() };
+        let user = user.split(':').next().unwrap_or(user);
+        match server {
+            "lid" => self.lids.get(user).map_or_else(|| format!("{user}@lid"), |p| format!("{p}@s.whatsapp.net")),
+            "s.whatsapp.net" => format!("{user}@s.whatsapp.net"),
+            _ => jid.to_string(),
+        }
     }
 
-    pub fn set_name(&mut self, jid: &str, name: &str) {
-        if name.is_empty() || self.names.get(jid).is_some_and(|n| n == name) {
-            return;
+    /// Every form of a person's JID that is known.
+    fn forms(&self, jid: &str) -> Vec<String> {
+        let mut v = vec![jid.to_string()];
+        let (user, server) = jid.split_once('@').map_or((jid, ""), |(u, s)| (u.split(':').next().unwrap_or(u), s));
+        match server {
+            "lid" => v.extend(self.lids.get(user).map(|p| format!("{p}@s.whatsapp.net"))),
+            "s.whatsapp.net" => v.extend(self.pns.get(user).map(|l| format!("{l}@lid"))),
+            _ => {}
         }
-        self.names.insert(jid.to_string(), name.to_string());
-        if let Some(c) = self.chats.get_mut(jid) {
-            c.name = name.to_string();
+        v
+    }
+
+    /// The best name known, if any: saved, title, push name.
+    pub fn resolve(&self, jid: &str) -> Option<String> {
+        let forms = self.forms(jid);
+        [&self.saved, &self.titles, &self.names].into_iter().find_map(|m| forms.iter().find_map(|f| m.get(f))).cloned()
+    }
+
+    /// A name for a JID: the best known, else the number.
+    pub fn name_of(&self, jid: &str) -> String {
+        self.resolve(jid).unwrap_or_else(|| user_of(jid).to_string())
+    }
+
+    /// A name for who wrote a message: only the address book's and the
+    /// sync's win over what the message carried.
+    pub fn display(&self, jid: &str, pushed: &str) -> String {
+        let forms = self.forms(jid);
+        [&self.saved, &self.titles].into_iter().find_map(|m| forms.iter().find_map(|f| m.get(f))).cloned().unwrap_or_else(|| if pushed.is_empty() { self.name_of(jid) } else { pushed.to_string() })
+    }
+
+    fn refresh(&mut self, jid: &str) {
+        for f in self.forms(jid) {
+            if self.chats.contains_key(&f) {
+                let name = self.name_of(&f);
+                if let Some(c) = self.chats.get_mut(&f) {
+                    c.name = name;
+                }
+            }
         }
         self.dirty = true;
+    }
+
+    fn put(&mut self, which: u8, jid: &str, name: &str) {
+        let map = match which {
+            0 => &mut self.names,
+            1 => &mut self.saved,
+            _ => &mut self.titles,
+        };
+        if name.is_empty() || map.get(jid).is_some_and(|n| n == name) {
+            return;
+        }
+        map.insert(jid.to_string(), name.to_string());
+        self.refresh(jid);
+    }
+
+    /// What the person calls themselves.
+    pub fn set_name(&mut self, jid: &str, name: &str) {
+        self.put(0, jid, name);
+    }
+
+    /// The name in the phone's address book.
+    pub fn set_saved(&mut self, jid: &str, name: &str) {
+        self.put(1, jid, name);
+    }
+
+    /// The chat's name from the sync (a group's subject), or the contacts
+    /// app's.
+    pub fn set_title(&mut self, jid: &str, name: &str) {
+        self.put(2, jid, name);
     }
 
     /// Names from the address book's export: `jid<TAB>name` lines, escaped as
@@ -173,9 +256,73 @@ impl Store {
     pub fn import_names(&mut self, text: &str) {
         for line in text.lines() {
             if let Some((jid, name)) = line.split_once('\t') {
-                self.set_name(&unescape(jid), &unescape(name));
+                self.set_title(&unescape(jid), &unescape(name));
             }
         }
+    }
+
+    /// `lid` and `pn` (JIDs or their user parts) are one person. Returns
+    /// true if that was news.
+    pub fn learn_lid(&mut self, lid: &str, pn: &str) -> bool {
+        let user = |j: &str| j.split('@').next().unwrap_or(j).split(':').next().unwrap_or(j).to_string();
+        let (lid, pn) = (user(lid), user(pn));
+        if lid.is_empty() || pn.is_empty() || self.lids.get(&lid) == Some(&pn) {
+            return false;
+        }
+        self.lids.insert(lid.clone(), pn.clone());
+        self.pns.insert(pn.clone(), lid.clone());
+        self.dirty = true;
+        self.merge_lid(&lid, &pn);
+        true
+    }
+
+    /// The chat that was kept under the `@lid` form is the phone-number one:
+    /// its messages (by id) and its entry move there.
+    fn merge_lid(&mut self, lid: &str, pn: &str) {
+        let (from, to) = (format!("{lid}@lid"), format!("{pn}@s.whatsapp.net"));
+        let src = self.file(&from);
+        if let Ok(text) = std::fs::read_to_string(&src) {
+            let mut moved = String::new();
+            for line in text.lines() {
+                let Some(id) = line.split('\t').next().map(unescape) else { continue };
+                if self.seen(&to).insert(id) {
+                    moved.push_str(line);
+                    moved.push('\n');
+                }
+            }
+            let dest = self.file(&to);
+            let ok = std::fs::OpenOptions::new().append(true).create(true).mode(0o600).open(dest).and_then(|mut f| f.write_all(moved.as_bytes())).is_ok();
+            if ok {
+                let _ = std::fs::remove_file(&src);
+                self.seen.remove(&from);
+            }
+        }
+        if let Some(old) = self.chats.remove(&from) {
+            let existed = self.chats.contains_key(&to);
+            let new = self.chat_mut(&to);
+            if old.time > new.time {
+                new.time = old.time;
+                new.last = old.last;
+            }
+            new.unread = new.unread.max(old.unread);
+            new.pinned |= old.pinned;
+            new.muted |= old.muted;
+            new.archived = if existed { new.archived && old.archived } else { old.archived };
+        }
+        self.refresh(&to);
+    }
+
+    /// Counts for the log: chats, people among them with no name but a number,
+    /// chats with messages on disk.
+    pub fn counts(&self) -> (usize, usize, usize) {
+        let numbers = self.chats.values().filter(|c| !c.group && !c.id.ends_with("@broadcast") && c.name == user_of(&c.id)).count();
+        let with = std::fs::read_dir(self.dir.join("messages")).map_or(0, |d| d.filter_map(Result::ok).filter(|e| e.metadata().is_ok_and(|m| m.len() > 0)).count());
+        (self.chats.len(), numbers, with)
+    }
+
+    /// The ids of the chats still in `@lid` form.
+    pub fn lid_chats(&self) -> Vec<String> {
+        self.chats.keys().filter(|k| k.ends_with("@lid")).cloned().collect()
     }
 
     pub fn chat(&self, id: &str) -> Option<&Chat> {
@@ -247,9 +394,15 @@ impl Store {
         let mut chats: Vec<&Chat> = self.chats.values().collect();
         chats.sort_by(|a, b| a.id.cmp(&b.id));
         write_private(&self.dir.join("chats"), &chats.iter().map(|c| c.line()).collect::<String>())?;
-        let mut names: Vec<(&String, &String)> = self.names.iter().collect();
-        names.sort();
-        write_private(&self.dir.join("names"), &names.iter().map(|(k, v)| format!("{}\t{}\n", escape(k), escape(v))).collect::<String>())
+        let pairs = |m: &HashMap<String, String>| {
+            let mut v: Vec<(&String, &String)> = m.iter().collect();
+            v.sort();
+            v.iter().map(|(k, v)| format!("{}\t{}\n", escape(k), escape(v))).collect::<String>()
+        };
+        write_private(&self.dir.join("names"), &pairs(&self.names))?;
+        write_private(&self.dir.join("saved"), &pairs(&self.saved))?;
+        write_private(&self.dir.join("titles"), &pairs(&self.titles))?;
+        write_private(&self.dir.join("lids"), &pairs(&self.lids))
     }
 }
 
@@ -275,6 +428,51 @@ mod tests {
         s.import_names("39333@s.whatsapp.net\tAnna Rossi\n39444@s.whatsapp.net\tBruno\nnot a line\n");
         assert_eq!(s.chat("39333@s.whatsapp.net").unwrap().name, "Anna Rossi");
         assert_eq!(s.name_of("39444@s.whatsapp.net"), "Bruno");
+    }
+
+    #[test]
+    fn a_saved_name_wins_over_the_title_and_the_push_name() {
+        let d = dir("priority");
+        let mut s = Store::open(&d).unwrap();
+        let jid = "39333@s.whatsapp.net";
+        s.chat_mut(jid);
+        assert_eq!(s.chat(jid).unwrap().name, "39333");
+        s.set_name(jid, "Anny");
+        assert_eq!(s.chat(jid).unwrap().name, "Anny");
+        s.set_title(jid, "Anna R.");
+        s.set_name(jid, "Anny 2");
+        assert_eq!(s.chat(jid).unwrap().name, "Anna R.");
+        s.set_saved(jid, "Anna Rossi");
+        assert_eq!(s.chat(jid).unwrap().name, "Anna Rossi");
+        assert_eq!(s.display(jid, "Anny 2"), "Anna Rossi");
+        s.flush().unwrap();
+        assert_eq!(Store::open(&d).unwrap().name_of(jid), "Anna Rossi");
+    }
+
+    #[test]
+    fn the_lid_chat_joins_the_number_chat_without_losing_messages() {
+        let d = dir("lid");
+        let mut s = Store::open(&d).unwrap();
+        let (lid, pn) = ("555@lid", "39333@s.whatsapp.net");
+        assert!(s.add(&msg("a", lid, 10, "dal lid", false), true).unwrap());
+        assert!(s.add(&msg("b", lid, 30, "ultimo", true), true).unwrap());
+        assert!(s.add(&msg("a", pn, 10, "dal numero", false), true).unwrap());
+        assert!(s.add(&msg("c", pn, 20, "solo qui", false), true).unwrap());
+        s.set_saved(pn, "Anna Rossi");
+        assert_eq!(s.canon(lid), lid);
+        assert!(s.learn_lid("555@lid", "39333@s.whatsapp.net"));
+        assert!(!s.learn_lid("555", "39333"));
+        assert_eq!(s.canon("555:7@lid"), pn);
+        assert!(s.chat(lid).is_none());
+        let c = s.chat(pn).unwrap();
+        assert_eq!((c.name.as_str(), c.last.as_str(), c.unread), ("Anna Rossi", "ultimo", 2));
+        let ids: Vec<String> = s.messages(pn, 10).into_iter().map(|m| m.id).collect();
+        assert_eq!(ids.len(), 3);
+        assert!(s.messages(lid, 10).is_empty());
+        // The lid's name is the number's.
+        assert_eq!(s.name_of(lid), "Anna Rossi");
+        s.flush().unwrap();
+        assert_eq!(Store::open(&d).unwrap().canon(lid), pn);
     }
 
     #[test]

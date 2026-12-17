@@ -1991,6 +1991,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d947cbb889ed21c2a84be6ffbaebf5b4e0f4340638cba0444907e38b56be084"
 
 [[package]]
+name = "mail"
+version = "0.1.0"
+dependencies = [
+ "contacts",
+ "dbus",
+ "encoding_rs",
+ "libc",
+ "log",
+ "rustls",
+ "rustls-pki-types",
+ "serde_json",
+ "sha2",
+ "ureq 2.12.1",
+ "webpki-roots 0.26.11",
+]
+
+[[package]]
 name = "md-core"
 version = "0.1.0"
 dependencies = [

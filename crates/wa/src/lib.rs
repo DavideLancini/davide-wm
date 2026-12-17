@@ -66,6 +66,34 @@ fn import_names(store: &Mutex<Store>, path: &std::path::Path, seen: &mut Option<
 /// How often the address book's file is looked at.
 const NAMES_EVERY: Duration = Duration::from_secs(180);
 
+/// How long one request for older messages is waited for before another is
+/// made.
+const ASKING_FOR: Duration = Duration::from_secs(60);
+
+/// A chat's latest `n` messages as the window shows them: who wrote each by
+/// the best name known.
+fn shown(s: &Store, chat: &str, n: usize) -> Vec<Msg> {
+    let mut msgs = s.messages(chat, n);
+    for m in msgs.iter_mut().filter(|m| !m.mine) {
+        m.name = s.display(&m.from, &m.name);
+    }
+    msgs
+}
+
+/// What this device tells the phone about itself when it is paired: the
+/// "full history" kind (a Windows companion, as WhatsApp Web's own), so the
+/// phone sends as much as it will, a year's worth, instead of the recent
+/// messages only. Only a new pairing reads it.
+fn full_history_props() -> whatsapp_rust::wacore::store::device::DevicePropsOverride {
+    use whatsapp_rust::wacore::store::device::{default_history_sync_config, DevicePropsOverride};
+    use whatsapp_rust::waproto::whatsapp::device_props::PlatformType;
+    let mut config = default_history_sync_config();
+    config.full_sync_days_limit = Some(365);
+    config.on_demand_ready = Some(true);
+    config.complete_on_demand_ready = Some(true);
+    DevicePropsOverride::new().with_platform_type(PlatformType::UWP).with_require_full_sync(true).with_history_sync_config(config)
+}
+
 /// Messages sent to the window when a chat is opened.
 const PAGE: usize = 80;
 
@@ -76,6 +104,9 @@ pub enum Cmd {
     /// The chat is open: its latest messages, and its unread count back to
     /// zero here.
     Open(String),
+    /// The person scrolled to the top of the `have` messages shown: more of
+    /// the stored ones, or, with none left, a request to the phone for older.
+    Older { chat: String, have: usize },
     /// The person looked at the chat's new messages (the window is in front):
     /// the read receipts go out, at a human pace.
     Read(String),
@@ -91,6 +122,7 @@ impl Cmd {
         match self {
             Cmd::Send { chat, text } => format!("Send {chat} ({} chars)", text.chars().count()),
             Cmd::Open(c) => format!("Open {c}"),
+            Cmd::Older { chat, have } => format!("Older {chat} ({have} shown)"),
             Cmd::Read(c) => format!("Read {c}"),
             Cmd::Typing(c) => format!("Typing {c}"),
             Cmd::LogOut => "LogOut".into(),
@@ -134,6 +166,8 @@ pub enum Event {
     SendFailed { chat: String, text: String, reason: String },
     /// A message left (it shows in the chat as a message of ours).
     Sent,
+    /// A chat has older messages than the window shows: the phone sent more.
+    Fresh(String),
     /// Something the person should know: a call refused by the governor, a
     /// failure.
     Notice(String),
@@ -203,66 +237,181 @@ impl WhatsApp {
 }
 
 /// What a message shows in a list or a bubble: its text, or a word for what
-/// it carries. None for what is not a message to read (a reaction, an edit
-/// notice, keys).
-pub fn describe(m: &proto::Message) -> Option<String> {
+/// it carries; wrappers (ephemeral, view once, edited, sent from another
+/// device) are looked through. Err with the reason when it is not a message
+/// to read (a reaction, a revoke or an edit notice, keys).
+pub fn describe(m: &proto::Message) -> Result<String, &'static str> {
+    use whatsapp_rust::wacore::proto_helpers::MessageExt;
+    let m = m.get_base_message();
     let caption = |c: &Option<String>, what: &str| match c.as_deref().filter(|c| !c.is_empty()) {
         Some(c) => format!("{what} {c}"),
         None => what.to_string(),
     };
     if let Some(t) = m.conversation.clone().filter(|t| !t.is_empty()) {
-        return Some(t);
+        return Ok(t);
     }
     if m.extended_text_message.is_set() {
-        return m.extended_text_message.text.clone();
+        return m.extended_text_message.text.clone().filter(|t| !t.is_empty()).ok_or("empty text");
     }
     if m.image_message.is_set() {
-        return Some(caption(&m.image_message.caption, "📷"));
+        return Ok(caption(&m.image_message.caption, "📷"));
     }
-    if m.video_message.is_set() {
-        return Some(caption(&m.video_message.caption, "🎬"));
+    if m.video_message.is_set() || m.ptv_message.is_set() {
+        return Ok(caption(&m.video_message.caption, "🎬"));
     }
     if m.audio_message.is_set() {
-        return Some(if m.audio_message.ptt.unwrap_or(false) { "🎤 Messaggio vocale".into() } else { "🎵 Audio".into() });
+        return Ok(if m.audio_message.ptt.unwrap_or(false) { "🎤 Messaggio vocale".into() } else { "🎵 Audio".into() });
     }
     if m.document_message.is_set() {
         let name = m.document_message.file_name.clone().unwrap_or_else(|| "documento".into());
-        return Some(format!("📄 {name}"));
+        return Ok(format!("📄 {name}"));
     }
-    if m.sticker_message.is_set() {
-        return Some("Sticker".into());
+    if m.sticker_message.is_set() || m.lottie_sticker_message.is_set() {
+        return Ok("Sticker".into());
     }
     if m.location_message.is_set() || m.live_location_message.is_set() {
-        return Some("📍 Posizione".into());
+        return Ok("📍 Posizione".into());
     }
     if m.contact_message.is_set() {
-        return Some(format!("👤 {}", m.contact_message.display_name.clone().unwrap_or_default()));
+        return Ok(format!("👤 {}", m.contact_message.display_name.clone().unwrap_or_default()));
     }
-    if m.poll_creation_message.is_set() {
-        return Some(format!("📊 {}", m.poll_creation_message.name.clone().unwrap_or_default()));
+    if m.contacts_array_message.is_set() {
+        return Ok("👥 Contatti".into());
     }
-    None
+    for p in [&m.poll_creation_message, &m.poll_creation_message_v2, &m.poll_creation_message_v3] {
+        if p.is_set() {
+            return Ok(format!("📊 {}", p.name.clone().unwrap_or_default()));
+        }
+    }
+    if m.buttons_message.is_set() {
+        return Ok(m.buttons_message.content_text.clone().filter(|t| !t.is_empty()).unwrap_or_else(|| "Messaggio con pulsanti".into()));
+    }
+    if m.buttons_response_message.is_set() {
+        return Ok("Risposta a un pulsante".into());
+    }
+    if m.list_response_message.is_set() {
+        return Ok(m.list_response_message.title.clone().filter(|t| !t.is_empty()).unwrap_or_else(|| "Risposta a una lista".into()));
+    }
+    if m.list_message.is_set() {
+        return Ok(m.list_message.title.clone().filter(|t| !t.is_empty()).unwrap_or_else(|| "Lista".into()));
+    }
+    if m.template_message.is_set() || m.interactive_message.is_set() || m.highly_structured_message.is_set() {
+        return Ok("Messaggio con pulsanti".into());
+    }
+    if m.group_invite_message.is_set() {
+        return Ok("Invito a un gruppo".into());
+    }
+    if m.call_log_messsage.is_set() || m.call.is_set() {
+        return Ok("📞 Chiamata".into());
+    }
+    if m.album_message.is_set() {
+        return Ok("📷 Album".into());
+    }
+    if m.event_message.is_set() {
+        return Ok("📅 Evento".into());
+    }
+    if m.product_message.is_set() || m.order_message.is_set() {
+        return Ok("🛍 Prodotto".into());
+    }
+    if m.send_payment_message.is_set() || m.request_payment_message.is_set() || m.payment_invite_message.is_set() {
+        return Ok("💳 Pagamento".into());
+    }
+    if m.protocol_message.is_set() {
+        return Err(if m.protocol_message.edited_message.is_set() { "edit" } else { "protocol" });
+    }
+    if m.reaction_message.is_set() || m.enc_reaction_message.is_set() {
+        return Err("reaction");
+    }
+    if m.poll_update_message.is_set() {
+        return Err("poll vote");
+    }
+    if m.sender_key_distribution_message.is_set() || m.fast_ratchet_key_sender_key_distribution_message.is_set() {
+        return Err("keys");
+    }
+    if m.pin_in_chat_message.is_set() || m.keep_in_chat_message.is_set() || m.placeholder_message.is_set() || m.sticker_sync_rmr_message.is_set() || m.secret_encrypted_message.is_set() || m.message_history_notice.is_set() || m.message_history_bundle.is_set() {
+        return Err("service");
+    }
+    let mut bare = m.clone();
+    bare.message_context_info = Default::default();
+    if bare == proto::Message::default() {
+        return Err("empty");
+    }
+    Ok("Messaggio non supportato".into())
 }
 
 fn jid_str(j: &Jid) -> String {
     j.to_string()
 }
 
-/// A history sync, kept: the chats with their names and flags, the messages.
-/// Returns how many messages were new.
-fn keep_history(store: &mut Store, h: &proto::HistorySync) -> usize {
-    let mut kept = 0;
+/// What one history sync held and what became of it, for the log.
+#[derive(Default, Debug)]
+struct Kept {
+    conversations: usize,
+    messages: usize,
+    kept: usize,
+    known: usize,
+    no_body: usize,
+    no_id: usize,
+    skipped: std::collections::BTreeMap<&'static str, usize>,
+    saved: usize,
+    pushnames: usize,
+    mappings: usize,
+    /// The chats that got something.
+    touched: Vec<String>,
+}
+
+fn pn_of(j: &Option<String>) -> Option<&str> {
+    j.as_deref().filter(|j| j.ends_with("@s.whatsapp.net"))
+}
+
+fn lid_of(j: &Option<String>) -> Option<&str> {
+    j.as_deref().filter(|j| j.ends_with("@lid"))
+}
+
+/// A history sync, kept: who is who first (the numbers of the `@lid`s, the
+/// names), then the chats with their names and flags, the messages.
+fn keep_history(store: &mut Store, h: &proto::HistorySync) -> Kept {
+    let mut k = Kept::default();
+    for m in &h.phone_number_to_lid_mappings {
+        if let (Some(pn), Some(lid)) = (pn_of(&m.pn_jid), lid_of(&m.lid_jid)) {
+            k.mappings += store.learn_lid(lid, pn) as usize;
+        }
+    }
+    for c in &h.inline_contacts {
+        if let (Some(pn), Some(lid)) = (pn_of(&c.pn_jid), lid_of(&c.lid_jid)) {
+            k.mappings += store.learn_lid(lid, pn) as usize;
+        }
+        let name = c.full_name.clone().filter(|n| !n.is_empty()).or_else(|| c.first_name.clone()).unwrap_or_default();
+        for j in [&c.pn_jid, &c.lid_jid].into_iter().flatten() {
+            store.set_saved(j, &name);
+        }
+        k.saved += !name.is_empty() as usize;
+    }
+    for c in &h.conversations {
+        let id: &str = &c.id;
+        let (pn, lid) = (pn_of(&c.pn_jid).or(id.ends_with("@s.whatsapp.net").then_some(id)), lid_of(&c.lid_jid).or_else(|| lid_of(&c.account_lid)).or(id.ends_with("@lid").then_some(id)));
+        if let (Some(pn), Some(lid)) = (pn, lid) {
+            k.mappings += store.learn_lid(lid, pn) as usize;
+        }
+    }
     for p in &h.pushnames {
         if let (Some(id), Some(name)) = (&p.id, &p.pushname) {
             store.set_name(id, name);
+            k.pushnames += 1;
         }
     }
     for c in &h.conversations {
-        let id = c.id.clone();
-        let chat = store.chat_mut(&id);
-        if let Some(n) = c.name.clone().or_else(|| c.display_name.clone()).filter(|n| !n.is_empty()) {
-            chat.name = n;
+        k.conversations += 1;
+        let id = store.canon(&c.id);
+        if id == "status@broadcast" {
+            *k.skipped.entry("status chat").or_default() += c.messages.len();
+            continue;
         }
+        store.chat_mut(&id);
+        if let Some(n) = c.name.clone().or_else(|| c.display_name.clone()).filter(|n| !n.is_empty()) {
+            store.set_title(&id, &n);
+        }
+        let chat = store.chat_mut(&id);
         chat.pinned = c.pinned.unwrap_or(0) > 0;
         chat.archived = c.archived.unwrap_or(false);
         chat.muted = c.mute_end_time.unwrap_or(0) > 0;
@@ -271,9 +420,24 @@ fn keep_history(store: &mut Store, h: &proto::HistorySync) -> usize {
         if ts > chat.time {
             chat.time = ts;
         }
+        let before = k.kept;
         for hm in &c.messages {
-            let Some(w) = hm.message.as_option() else { continue };
-            let Some(text) = w.message.as_option().and_then(describe) else { continue };
+            k.messages += 1;
+            let Some(w) = hm.message.as_option() else {
+                k.no_body += 1;
+                continue;
+            };
+            let Some(body) = w.message.as_option() else {
+                *k.skipped.entry("no body (a service notice)").or_default() += 1;
+                continue;
+            };
+            let text = match describe(body) {
+                Ok(t) => t,
+                Err(why) => {
+                    *k.skipped.entry(why).or_default() += 1;
+                    continue;
+                }
+            };
             let from_me = w.key.from_me.unwrap_or(false);
             let from = w.participant.clone().or_else(|| w.key.participant.clone()).unwrap_or_else(|| if from_me { String::new() } else { id.clone() });
             let m = Msg {
@@ -285,15 +449,21 @@ fn keep_history(store: &mut Store, h: &proto::HistorySync) -> usize {
                 time: w.message_timestamp.unwrap_or(0) as i64,
                 mine: from_me,
             };
-            if !m.id.is_empty() {
-                match store.add(&m, false) {
-                    Ok(new) => kept += new as usize,
-                    Err(e) => note!("store: add failed for {}: {e}", m.chat),
-                }
+            if m.id.is_empty() {
+                k.no_id += 1;
+                continue;
+            }
+            match store.add(&m, false) {
+                Ok(true) => k.kept += 1,
+                Ok(false) => k.known += 1,
+                Err(e) => note!("store: add failed for {}: {e}", m.chat),
             }
         }
+        if k.kept > before {
+            k.touched.push(id);
+        }
     }
-    kept
+    k
 }
 
 /// Writes the store out, saying so in the log when it cannot.
@@ -329,7 +499,12 @@ async fn run(dir: PathBuf, mut cmds: UnboundedReceiver<Cmd>, out: Out) {
     let (sink, kept, limits) = (out.clone(), store.clone(), gov.clone());
     let built = Bot::builder()
         .with_backend(db)
-        .on_event(move |ev, _client| {
+        .with_device_props(full_history_props())
+        // Nothing the phone sends may be dropped for want of room: the default
+        // keeps 256 events waiting and throws the newest away, and a history
+        // is thousands of events.
+        .with_event_delivery(EventDelivery::Ordered { capacity: 1 << 16 })
+        .on_event(move |ev, client| {
             let (sink, store, gov) = (sink.clone(), kept.clone(), limits.clone());
             async move {
                 note!("library event: {:?}", ev.kind());
@@ -370,33 +545,110 @@ async fn run(dir: PathBuf, mut cmds: UnboundedReceiver<Cmd>, out: Out) {
                         }
                     }
                     Wa::HistorySync(h) => {
-                        let Some(h) = h.get() else { return };
+                        let Some(body) = h.get() else {
+                            note!("history sync: type {}, chunk {:?}: could not be read", h.sync_type(), h.chunk_order());
+                            return;
+                        };
                         let mut s = store.lock().unwrap();
-                        let kept = keep_history(&mut s, h);
-                        note!("history sync: type {:?}, {} conversations, {} messages kept", h.sync_type, h.conversations.len(), kept);
+                        let k = keep_history(&mut s, body);
+                        note!(
+                            "history sync: type {:?} (session {:?}), chunk {:?}, progress {:?}%: {} conversations, {} messages ({} kept, {} already known, {} without body, {} without id, skipped {:?}), {} status messages left out, {} push names, {} saved names, {} new lid-number pairs",
+                            body.sync_type,
+                            h.peer_data_request_session_id(),
+                            h.chunk_order(),
+                            h.progress(),
+                            k.conversations,
+                            k.messages,
+                            k.kept,
+                            k.known,
+                            k.no_body,
+                            k.no_id,
+                            k.skipped,
+                            body.status_v3_messages.len(),
+                            k.pushnames,
+                            k.saved,
+                            k.mappings
+                        );
                         s.trim();
                         flush(&mut s);
+                        let (chats, numbers, with) = s.counts();
+                        note!("store: {chats} chats, {numbers} of them with only a number, {with} with messages on disk");
                         sink.send(Event::Chats(s.chats()));
+                        drop(s);
+                        for chat in k.touched {
+                            sink.send(Event::Fresh(chat));
+                        }
+                    }
+                    Wa::ContactUpdate(u) => {
+                        let a = &u.action;
+                        let name = a.full_name.clone().filter(|n| !n.is_empty()).or_else(|| a.first_name.clone()).unwrap_or_default();
+                        let mut s = store.lock().unwrap();
+                        let (pn, lid) = (pn_of(&a.pn_jid).map(str::to_string).or_else(|| u.jid.to_string().ends_with("@s.whatsapp.net").then(|| u.jid.to_string())), lid_of(&a.lid_jid).map(str::to_string).or_else(|| u.jid.to_string().ends_with("@lid").then(|| u.jid.to_string())));
+                        if let (Some(pn), Some(lid)) = (&pn, &lid) {
+                            s.learn_lid(lid, pn);
+                        }
+                        for j in [pn, lid].into_iter().flatten() {
+                            s.set_saved(&j, &name);
+                        }
+                        note!("contact update: full sync {}, name {} chars, number known {}", u.from_full_sync, name.chars().count(), a.pn_jid.is_some());
+                        flush(&mut s);
+                        if !u.from_full_sync {
+                            sink.send(Event::Chats(s.chats()));
+                        }
                     }
                     Wa::Messages(batch) => {
+                        // What the library knows of who is who, before the
+                        // store is locked: asking waits.
+                        let mut pairs = Vec::new();
+                        for m in batch.iter() {
+                            let src = &m.info.source;
+                            for j in [&src.chat, &src.sender] {
+                                if j.to_string().ends_with("@lid") {
+                                    if let Ok(Some(e)) = client.get_lid_pn_entry(j).await {
+                                        pairs.push((e.lid.to_string(), e.phone_number.to_string()));
+                                    }
+                                }
+                            }
+                            for alt in [&src.sender_alt, &src.recipient_alt].into_iter().flatten() {
+                                let other = if src.chat.to_string().ends_with("@lid") { &src.chat } else { &src.sender };
+                                if alt.to_string().ends_with("@s.whatsapp.net") && other.to_string().ends_with("@lid") && !src.is_group {
+                                    pairs.push((other.user.to_string(), alt.user.to_string()));
+                                }
+                            }
+                        }
                         let mut s = store.lock().unwrap();
+                        for (lid, pn) in pairs {
+                            if s.learn_lid(&lid, &pn) {
+                                note!("learned that a lid is a phone number (from a message)");
+                            }
+                        }
                         let mut news = Vec::new();
+                        let mut skipped = std::collections::BTreeMap::<&str, usize>::new();
                         for m in batch.iter() {
                             let info = &m.info;
-                            let Some(text) = describe(&m.message) else {
-                                note!("message {} in {}: nothing to show (from me {})", info.id, info.source.chat, info.source.is_from_me);
+                            let chat = s.canon(&jid_str(&info.source.chat));
+                            if chat == "status@broadcast" || info.is_status_stanza {
+                                *skipped.entry("status").or_default() += 1;
                                 continue;
+                            }
+                            let text = match describe(&m.message) {
+                                Ok(t) => t,
+                                Err(why) => {
+                                    note!("message {} in {chat}: not shown ({why}), from me {}", info.id, info.source.is_from_me);
+                                    *skipped.entry(why).or_default() += 1;
+                                    continue;
+                                }
                             };
                             let sender = jid_str(&info.source.sender);
-                            let name = info.push_name.to_string();
+                            let pushed = info.push_name.to_string();
                             if !info.source.is_from_me {
-                                s.set_name(&sender, &name);
+                                s.set_name(&sender, &pushed);
                             }
                             let msg = Msg {
                                 id: info.id.to_string(),
-                                chat: jid_str(&info.source.chat),
+                                chat,
+                                name: if info.source.is_from_me { String::new() } else { s.display(&sender, &pushed) },
                                 from: sender,
-                                name,
                                 text,
                                 time: info.timestamp.as_secs(),
                                 mine: info.source.is_from_me,
@@ -413,7 +665,7 @@ async fn run(dir: PathBuf, mut cmds: UnboundedReceiver<Cmd>, out: Out) {
                                 news.push(msg);
                             }
                         }
-                        note!("message batch: {} in the batch, {} new", batch.len(), news.len());
+                        note!("message batch: {} in the batch, {} new, not shown {:?}", batch.len(), news.len(), skipped);
                         flush(&mut s);
                         let chats = s.chats();
                         drop(s);
@@ -436,6 +688,24 @@ async fn run(dir: PathBuf, mut cmds: UnboundedReceiver<Cmd>, out: Out) {
         }
     };
     let client = bot.client();
+    // Chats kept under an `@lid` whose number the library knows are the
+    // number's chat.
+    let lids = store.lock().unwrap().lid_chats();
+    let mut merged = 0;
+    for lid in &lids {
+        let Ok(jid) = lid.parse::<Jid>() else { continue };
+        if let Ok(Some(e)) = client.get_lid_pn_entry(&jid).await {
+            merged += store.lock().unwrap().learn_lid(&e.lid, &e.phone_number) as usize;
+        }
+    }
+    {
+        let mut s = store.lock().unwrap();
+        let (chats, numbers, with) = s.counts();
+        note!("store at start: {chats} chats, {numbers} with only a number, {with} with messages on disk; {} in lid form, {merged} joined to their number", lids.len());
+        flush(&mut s);
+        out.send(Event::Chats(s.chats()));
+    }
+    let asking = Arc::new(Mutex::new(None));
     let main = bot.run();
     tokio::pin!(main);
     note!("running");
@@ -459,7 +729,7 @@ async fn run(dir: PathBuf, mut cmds: UnboundedReceiver<Cmd>, out: Out) {
                     let _ = client.shutdown().await;
                     return;
                 };
-                tokio::spawn(handle(cmd, client.clone(), store.clone(), gov.clone(), out.clone()));
+                tokio::spawn(handle(cmd, client.clone(), store.clone(), gov.clone(), asking.clone(), out.clone()));
             }
         }
     }
@@ -489,7 +759,7 @@ async fn call<T, E: std::fmt::Display + std::fmt::Debug>(what: &str, chat: &str,
 }
 
 /// One command, away from the loop.
-async fn handle(cmd: Cmd, client: Arc<Client>, store: Arc<Mutex<Store>>, gov: Arc<Mutex<Governor>>, out: Arc<Out>) {
+async fn handle(cmd: Cmd, client: Arc<Client>, store: Arc<Mutex<Store>>, gov: Arc<Mutex<Governor>>, asking: Arc<Mutex<Option<Instant>>>, out: Arc<Out>) {
     match cmd {
         Cmd::Send { chat, text } => {
             let fail = |reason: String| {
@@ -526,7 +796,7 @@ async fn handle(cmd: Cmd, client: Arc<Client>, store: Arc<Mutex<Store>>, gov: Ar
         }
         Cmd::Open(chat) => {
             let mut s = store.lock().unwrap();
-            let msgs = s.messages(&chat, PAGE);
+            let msgs = shown(&s, &chat, PAGE);
             if s.chat(&chat).is_none() {
                 note!("open {chat}: not in the store");
             }
@@ -536,6 +806,34 @@ async fn handle(cmd: Cmd, client: Arc<Client>, store: Arc<Mutex<Store>>, gov: Ar
                 out.send(Event::Chats(s.chats()));
             }
             out.send(Event::History { chat, msgs });
+        }
+        Cmd::Older { chat, have } => {
+            let (msgs, total, oldest) = {
+                let s = store.lock().unwrap();
+                let all = s.messages(&chat, usize::MAX);
+                (shown(&s, &chat, have + PAGE), all.len(), all.into_iter().next())
+            };
+            if total > have {
+                note!("older {chat}: {} of {total} stored messages", msgs.len());
+                return out.send(Event::History { chat, msgs });
+            }
+            let Some(oldest) = oldest else {
+                note!("older {chat}: nothing stored to ask from");
+                return;
+            };
+            if let Err(reason) = allow(&gov, Kind::Lookup, false, &out).await {
+                note!("older {chat}: not asked: {reason}");
+                return out.send(Event::Notice(format!("cronologia: {reason}")));
+            }
+            if asking.lock().unwrap().replace(Instant::now()).is_some_and(|t| t.elapsed() < ASKING_FOR) {
+                note!("older {chat}: another request is still out");
+                return;
+            }
+            let Ok(jid) = chat.parse::<Jid>() else { return };
+            out.send(Event::Limit { what: "cronologia dal telefono".into(), wait_ms: ASKING_FOR.as_millis() as u64, refused: false });
+            if let Err(e) = call("fetch_message_history", &chat, client.fetch_message_history(&jid, &oldest.id, oldest.mine, oldest.time * 1000, 50)).await {
+                out.send(Event::Notice(format!("cronologia: {e}")));
+            }
         }
         Cmd::Read(chat) => {
             // Receipts for what the other side wrote last, not for the whole
@@ -665,7 +963,14 @@ mod tests {
     fn messages_are_described() {
         let mut text = proto::Message::default();
         text.conversation = Some("ciao".into());
-        assert_eq!(describe(&text).as_deref(), Some("ciao"));
-        assert_eq!(describe(&proto::Message::default()), None);
+        assert_eq!(describe(&text).as_deref(), Ok("ciao"));
+        assert_eq!(describe(&proto::Message::default()), Err("empty"));
+        let mut inner = proto::Message::default();
+        inner.conversation = Some("riservato".into());
+        let mut wrapper = proto::message::FutureProofMessage::default();
+        wrapper.message = inner.into();
+        let mut wrapped = proto::Message::default();
+        wrapped.ephemeral_message = wrapper.into();
+        assert_eq!(describe(&wrapped).as_deref(), Ok("riservato"));
     }
 }

@@ -118,6 +118,8 @@ pub struct Wa {
     focus: Focus,
     /// Rows of the messages hidden below the view.
     scroll: usize,
+    /// How many messages were shown when older ones were last asked for.
+    asked: Option<usize>,
     composer: Editor,
     /// The window has the keyboard.
     active: bool,
@@ -126,7 +128,7 @@ pub struct Wa {
 
 impl Default for Wa {
     fn default() -> Wa {
-        Wa { windows: Vec::new(), backend: None, step: Step::Starting, notice: None, failure: None, drafts: Vec::new(), held: None, ban: None, sending: Vec::new(), chats: Vec::new(), open: None, msgs: Vec::new(), list_top: 0, folder: 0, filter: Editor::new(), picked: 0, focus: Focus::Filter, scroll: 0, composer: Editor::new(), active: false, typing: None }
+        Wa { windows: Vec::new(), backend: None, step: Step::Starting, notice: None, failure: None, drafts: Vec::new(), held: None, ban: None, sending: Vec::new(), chats: Vec::new(), open: None, msgs: Vec::new(), list_top: 0, folder: 0, filter: Editor::new(), picked: 0, focus: Focus::Filter, scroll: 0, asked: None, composer: Editor::new(), active: false, typing: None }
     }
 }
 
@@ -206,6 +208,7 @@ impl Wa {
         self.open = Some(id.to_string());
         self.msgs.clear();
         self.scroll = 0;
+        self.asked = None;
         self.composer = Editor::new();
         if let Some(k) = self.drafts.iter().position(|(c, _)| c == id) {
             let (_, text) = self.drafts.remove(k);
@@ -450,6 +453,7 @@ impl Client<Wa> {
         let events = b.take();
         self.app.expire(Instant::now());
         let mut reads = Vec::new();
+        let mut more = Vec::new();
         for e in events {
             let t = &mut self.app;
             match e {
@@ -476,6 +480,12 @@ impl Client<Wa> {
                     let (now, wait) = (Instant::now(), Duration::from_millis(wait_ms));
                     note!("window: limit shown: {what}, {wait_ms} ms, refused {refused}");
                     t.held = Some(Held { what, refused, ready: now + wait, shown: now + wait.max(SHOWN) });
+                }
+                Event::Fresh(chat) => {
+                    if t.open.as_deref() == Some(chat.as_str()) {
+                        t.asked = None;
+                        more.push(Cmd::Older { chat, have: t.msgs.len() });
+                    }
                 }
                 Event::Sent => {
                     if !t.sending.is_empty() {
@@ -511,8 +521,11 @@ impl Client<Wa> {
                 }
                 Event::History { chat, msgs } => {
                     if t.open.as_deref() == Some(chat.as_str()) {
+                        // Older ones came in above: the view stays where it was.
+                        if t.msgs.is_empty() {
+                            t.scroll = 0;
+                        }
                         t.msgs = msgs;
-                        t.scroll = 0;
                         if t.active {
                             reads.push(chat);
                         }
@@ -534,6 +547,9 @@ impl Client<Wa> {
         }
         for chat in reads {
             self.wa_send(Cmd::Read(chat));
+        }
+        for cmd in more {
+            self.wa_send(cmd);
         }
         self.arm();
         if let Some(i) = (!self.app.windows.is_empty()).then_some(0) {
@@ -576,6 +592,7 @@ impl Client<Wa> {
         let rows = (self.wa_layout(i).view.3 / self.cell().1).max(1) as usize;
         let t = &mut self.app;
         let mut cmds = Vec::new();
+        let mut older = false;
         // Ctrl+Tab: the next folder (Ctrl+Shift+Tab: the one before).
         if ctrl && base == Some(0x6b) {
             t.focus = Focus::Filter;
@@ -616,7 +633,10 @@ impl Client<Wa> {
                     t.msgs.clear();
                     t.focus = Focus::Filter;
                 }
-                key::PAGE_UP => t.scroll += rows.saturating_sub(1),
+                key::PAGE_UP => {
+                    t.scroll += rows.saturating_sub(1);
+                    older = true;
+                }
                 key::PAGE_DOWN => t.scroll = t.scroll.saturating_sub(rows.saturating_sub(1)),
                 key::RETURN | key::KP_ENTER if !shift => {
                     let text = t.composer.text().trim().to_string();
@@ -649,9 +669,32 @@ impl Client<Wa> {
         for cmd in cmds {
             self.wa_send(cmd);
         }
+        if older {
+            self.wa_older(i);
+        }
         self.wa_resize_editor(i);
         self.wa_follow(i);
         self.wa_damage(s, i);
+    }
+
+    /// At the top of what is shown: the person scrolled there, so older
+    /// messages are asked for (once for each amount shown).
+    fn wa_older(&mut self, i: usize) {
+        let l = self.wa_layout(i);
+        let (cw, ch) = self.cell();
+        let t = &self.app;
+        let Some(chat) = t.open.clone() else { return };
+        let group = t.chats.iter().find(|c| c.id == chat).is_some_and(|c| c.group);
+        let all = draw::rows(&t.msgs, group, (l.view.2 / cw).max(1) as usize, (cw, ch)).len();
+        let view = (l.view.3 / ch).max(1) as usize;
+        let max = all.saturating_sub(view);
+        let t = &mut self.app;
+        t.scroll = t.scroll.min(max);
+        if t.scroll >= max && t.asked != Some(t.msgs.len()) {
+            t.asked = Some(t.msgs.len());
+            let have = t.msgs.len();
+            self.wa_send(Cmd::Older { chat, have });
+        }
     }
 
     /// The editor the keys type into.
@@ -761,6 +804,7 @@ impl Client<Wa> {
         } else if crate::chatui::contains(l.view, x, y) {
             let t = &mut self.app;
             t.scroll = (t.scroll as isize - steps as isize * 3).max(0) as usize;
+            self.wa_older(i);
         } else {
             return;
         }
