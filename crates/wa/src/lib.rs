@@ -124,7 +124,8 @@ fn full_history_props() -> whatsapp_rust::wacore::store::device::DevicePropsOver
     use whatsapp_rust::wacore::store::device::{default_history_sync_config, DevicePropsOverride};
     use whatsapp_rust::waproto::whatsapp::device_props::PlatformType;
     let mut config = default_history_sync_config();
-    config.full_sync_days_limit = Some(365);
+    config.full_sync_days_limit = Some(3650);
+    config.storage_quota_mb = Some(10240);
     config.on_demand_ready = Some(true);
     config.complete_on_demand_ready = Some(true);
     DevicePropsOverride::new().with_platform_type(PlatformType::UWP).with_require_full_sync(true).with_history_sync_config(config)
@@ -995,18 +996,24 @@ async fn handle(cmd: Cmd, client: Arc<Client>, store: Arc<Mutex<Store>>, gov: Ar
             out.send(Event::History { chat, msgs });
         }
         Cmd::Older { chat, have } => {
-            let (msgs, total, oldest) = {
+            let (msgs, total, oldest, listed) = {
                 let s = store.lock().unwrap();
                 let all = s.messages(&chat, usize::MAX);
-                (shown(&s, &chat, have + PAGE), all.len(), all.into_iter().next())
+                (shown(&s, &chat, have + PAGE), all.len(), all.into_iter().next(), s.chat(&chat).map_or(0, |c| c.time))
             };
             if total > have {
                 note!("older {chat}: {} of {total} stored messages", msgs.len());
                 return out.send(Event::History { chat, msgs });
             }
-            let Some(oldest) = oldest else {
-                note!("older {chat}: nothing stored to ask from");
-                return;
+            // A chat the phone listed without sending its messages has nothing
+            // to start from: its last message's time stands in for one.
+            let anchor = match oldest {
+                Some(m) => (m.id, m.mine, m.time),
+                None if listed > 0 => (String::new(), false, listed + 1),
+                None => {
+                    note!("older {chat}: nothing stored, no time to ask from");
+                    return;
+                }
             };
             if let Err(reason) = allow(&gov, Kind::Lookup, false, &out).await {
                 note!("older {chat}: not asked: {reason}");
@@ -1018,7 +1025,7 @@ async fn handle(cmd: Cmd, client: Arc<Client>, store: Arc<Mutex<Store>>, gov: Ar
             }
             let Ok(jid) = chat.parse::<Jid>() else { return };
             out.send(Event::Limit { what: "cronologia dal telefono".into(), wait_ms: ASKING_FOR.as_millis() as u64, refused: false });
-            if let Err(e) = call("fetch_message_history", &chat, client.fetch_message_history(&jid, &oldest.id, oldest.mine, oldest.time * 1000, 50)).await {
+            if let Err(e) = call("fetch_message_history", &chat, client.fetch_message_history(&jid, &anchor.0, anchor.1, anchor.2 * 1000, 50)).await {
                 out.send(Event::Notice(format!("cronologia: {e}")));
             }
         }

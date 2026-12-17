@@ -603,6 +603,11 @@ impl Client<Wa> {
                             t.scroll = 0;
                         }
                         t.msgs = msgs;
+                        // A chat the phone never sent messages for: ask it, once.
+                        if t.msgs.is_empty() && t.asked.is_none() {
+                            t.asked = Some(0);
+                            more.push(Cmd::Older { chat: chat.clone(), have: 0 });
+                        }
                         if t.active {
                             reads.push(chat);
                         }
