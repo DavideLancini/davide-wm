@@ -38,7 +38,8 @@ pub enum Focus {
     Composer,
     /// A message is selected; letters act on it.
     Messages,
-    /// Typing filters the chat list; Enter opens (or forwards to) a chat.
+    /// Typing filters the chat list (the field is always on screen); Enter
+    /// opens (or forwards to) a chat.
     Filter,
     /// Typing a search in the open chat.
     Search,
@@ -264,8 +265,10 @@ pub struct Chats {
     pub history: HashMap<ChatId, History>,
     pub focus: Focus,
     pub composer: Editor,
-    /// The chat filter, or the search's query.
+    /// The list's search field: filters the chats.
     pub filter: Editor,
+    /// The query of the search in the open chat.
+    pub find: Editor,
     /// The highlighted entry of the list, while filtering or with no chat
     /// open.
     pub picked: usize,
@@ -337,6 +340,7 @@ impl Chats {
             focus: Focus::Composer,
             composer: Editor::new(),
             filter: Editor::new(),
+            find: Editor::new(),
             picked: 0,
             folders: Vec::new(),
             folder: None,
@@ -392,7 +396,8 @@ impl Chats {
     /// The editor the keys type into.
     pub fn editor(&mut self) -> &mut Editor {
         match self.focus {
-            Focus::Filter | Focus::Search => &mut self.filter,
+            Focus::Filter => &mut self.filter,
+            Focus::Search => &mut self.find,
             _ => &mut self.composer,
         }
     }
@@ -402,7 +407,7 @@ impl Chats {
     /// or the archive, else all but the archived.
     pub fn visible(&self) -> Vec<usize> {
         let f = lower(self.filter.text().trim());
-        if self.focus == Focus::Filter && !f.is_empty() {
+        if !f.is_empty() {
             return (0..self.list.len()).filter(|i| lower(&self.list[*i].name).contains(&f)).collect();
         }
         let archive = self.folder == Some(self.folders.len());
@@ -436,6 +441,14 @@ impl Chats {
         let n = self.tabs().len() as isize;
         let at = self.folder.map_or(0, |f| f as isize + 1);
         self.set_folder((at + delta).rem_euclid(n) as usize);
+    }
+
+    /// Puts the keys in the list's search field, the highlight on the open
+    /// chat.
+    pub fn focus_filter(&mut self) {
+        self.focus = Focus::Filter;
+        self.selected = None;
+        self.picked = self.open.and_then(|o| self.visible().iter().position(|i| self.list[*i].id == o)).unwrap_or(0);
     }
 
     /// Closes the open chat; the list's highlight goes to it.
@@ -1292,9 +1305,16 @@ impl Chats {
             return self.chat_act(chat, act);
         }
         if ctrl && base == Some(0x66) {
-            self.focus = if shift { Focus::Search } else { Focus::Filter };
-            self.filter = Editor::new();
-            self.picked = 0;
+            if shift {
+                self.focus = Focus::Search;
+                self.find = Editor::new();
+            } else {
+                self.focus_filter();
+            }
+            return Reaction::default();
+        }
+        if ctrl && !shift && base == Some(0x6b) {
+            self.focus_filter();
             return Reaction::default();
         }
         if (ctrl && matches!(sym, key::TAB | key::LEFT_TAB)) || (alt && matches!(sym, key::LEFT | key::RIGHT)) {
@@ -1330,7 +1350,7 @@ impl Chats {
         match sym {
             key::ESCAPE => {
                 self.focus = Focus::Composer;
-                self.forward = None;
+                (self.forward, self.filter, self.picked) = (None, Editor::new(), 0);
                 return Reaction::default();
             }
             key::UP | key::DOWN => {
@@ -1340,7 +1360,7 @@ impl Chats {
             _ if enter => {
                 let Some(&i) = shown.get(self.picked) else { return Reaction::default() };
                 let to = self.list[i].id;
-                self.focus = Focus::Composer;
+                (self.focus, self.filter) = (Focus::Composer, Editor::new());
                 if let Some((from, ids)) = self.forward.take() {
                     self.note = Some(format!("inoltrato a {}", self.list[i].name));
                     let mut cmds = vec![Cmd::Forward { from, ids, to }];
@@ -1363,7 +1383,7 @@ impl Chats {
             return Reaction::default();
         }
         if enter {
-            let query = self.filter.text().trim().to_string();
+            let query = self.find.text().trim().to_string();
             self.focus = Focus::Composer;
             return match (self.open, query.is_empty()) {
                 (Some(chat), false) => {
@@ -1373,7 +1393,7 @@ impl Chats {
                 _ => Reaction::default(),
             };
         }
-        Chats::edit(&mut self.filter, sym, text, m)
+        Chats::edit(&mut self.find, sym, text, m)
     }
 
     fn message_key(&mut self, sym: u32, base: Option<u32>, ctrl: bool) -> Reaction {
@@ -1426,7 +1446,7 @@ impl Chats {
             _ if enter => return Reaction { cmds: self.step_chat(0), ..Reaction::default() },
             _ => match text.filter(|c| !modified && !c.is_control() && !c.is_whitespace()) {
                 Some(c) => {
-                    (self.focus, self.filter, self.picked) = (Focus::Filter, Editor::new(), 0);
+                    (self.focus, self.picked) = (Focus::Filter, 0);
                     self.filter.insert_text(&c.to_string());
                 }
                 None => return Reaction { unhandled: true, ..Reaction::default() },
@@ -1916,6 +1936,37 @@ pub mod tests {
         let r = c.key(key::RETURN, Some(key::RETURN), None, 0);
         assert!(matches!(&r.cmds[..], [Cmd::Forward { from, ids, to }, Cmd::Open(_)] if *from == a && ids == &[7] && *to == b));
         assert_eq!(c.open, Some(b));
+    }
+
+    #[test]
+    fn list_search_with_a_chat_open() {
+        let mut c = Chats::new();
+        c.apply(Event::Chats(vec![chat(1, "Anna", 0), chat(2, "Bruno", 0), chat(3, "Brando", 0)]));
+        c.open_chat(c.list[0].id);
+        let (a, b) = (c.list[0].id, c.list[2].id);
+        // With a chat open, typing goes to the composer; Ctrl+K to the search.
+        type_text(&mut c, "ciao");
+        assert_eq!(c.composer.text(), "ciao");
+        c.key(0x6b, Some(0x6b), None, mods::CTRL);
+        assert_eq!(c.focus, Focus::Filter);
+        type_text(&mut c, "br");
+        assert_eq!(c.visible(), vec![1, 2]);
+        c.key(key::DOWN, Some(key::DOWN), None, 0);
+        // Esc clears the search and gives the composer its keys back.
+        c.key(key::ESCAPE, Some(key::ESCAPE), None, 0);
+        assert_eq!((c.focus, c.open, c.filter.text()), (Focus::Composer, Some(a), ""));
+        assert_eq!(c.composer.text(), "ciao");
+        // Enter opens the chosen match and empties the search.
+        c.key(0x6b, Some(0x6b), None, mods::CTRL);
+        type_text(&mut c, "br");
+        c.key(key::DOWN, Some(key::DOWN), None, 0);
+        let r = c.key(key::RETURN, Some(key::RETURN), None, 0);
+        assert!(matches!(&r.cmds[..], [Cmd::Open(_)]));
+        assert_eq!((c.open, c.focus, c.filter.text()), (Some(b), Focus::Composer, ""));
+        // The in-chat search keeps its own query.
+        c.key(0x66, Some(0x66), None, mods::CTRL | mods::SHIFT);
+        type_text(&mut c, "x");
+        assert_eq!((c.focus, c.find.text(), c.filter.text()), (Focus::Search, "x", ""));
     }
 
     #[test]

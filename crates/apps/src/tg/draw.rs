@@ -35,10 +35,8 @@ pub struct Layout {
     pub rail_items: Vec<Rect>,
     /// The Stars balance at the rail's foot.
     pub stars: Rect,
-    /// The title over the list.
-    pub title: Rect,
-    /// The filter field, while filtering.
-    pub filter: Option<Rect>,
+    /// The list's search field, always shown.
+    pub filter: Rect,
     /// The list's entries.
     pub list: Rect,
     pub entry_h: i32,
@@ -72,11 +70,10 @@ pub fn layout(c: &Chats, (w, h): (i32, i32), (cw, ch): (i32, i32)) -> Layout {
     let rw = rail_width(c, cw);
     let lw = (LIST_COLS * cw).min((w - rw) / 3).max(14 * cw);
     let list_x = rw;
-    let title = (list_x, 0, lw, ch + 2 * PAD);
     let field_h = ch + 4;
     let rail_items = (0..c.tabs().len() as i32).map(|k| (4, PAD + k * (ch + 16), rw - 8, ch + 12)).collect();
-    let filter = (c.focus == Focus::Filter).then_some((list_x + PAD, title.3, lw - 2 * PAD, field_h));
-    let list_y = title.3 + filter.map_or(0, |f| f.3 + PAD);
+    let filter = search_rect(list_x, lw, ch);
+    let list_y = list_top(ch);
     let (rx, rwid) = (list_x + lw + 1, w - list_x - lw - 1);
     let header = (rx, 0, rwid, 2 * ch + 2 * PAD);
     let pinned = c.open.filter(|_| c.found.is_none()).and_then(|o| c.pinned.get(&o)?.as_ref()).map(|_| (rx, header.3, rwid, ch + 10));
@@ -95,7 +92,6 @@ pub fn layout(c: &Chats, (w, h): (i32, i32), (cw, ch): (i32, i32)) -> Layout {
         rail: (0, 0, rw, h),
         rail_items,
         stars: (4, h - ch - 12 - PAD, rw - 8, ch + 12),
-        title,
         filter,
         list: (list_x, list_y, lw, h - list_y),
         entry_h: 2 * ch + 12,
@@ -884,7 +880,7 @@ fn entry(c: &mut Canvas, g: &mut Glyphs, chats: &Chats, chat: &Chat, (x, y, w, h
 
 /// Draws the logged-in view.
 #[allow(clippy::too_many_arguments)]
-pub fn draw(c: &mut Canvas, g: &mut Glyphs, chats: &Chats, size: (i32, i32), account: &str, error: Option<&str>, focused: bool, now: i64) {
+pub fn draw(c: &mut Canvas, g: &mut Glyphs, chats: &Chats, size: (i32, i32), error: Option<&str>, focused: bool, now: i64) {
     let (w, h) = size;
     let (cw, ch) = g.cell;
     let l = layout(chats, size, g.cell);
@@ -894,8 +890,6 @@ pub fn draw(c: &mut Canvas, g: &mut Glyphs, chats: &Chats, size: (i32, i32), acc
     c.fill(l.rail.2 - 1, 0, 1, h, theme::LINE);
     c.fill(l.list.0 + l.list.2, 0, 1, h, theme::LINE);
 
-    let title = if account.is_empty() { "Telegram".to_string() } else { account.to_string() };
-    g.draw_text(c, (l.title.0 + PAD, PAD), &title, ((l.title.2 - 2 * PAD) / cw).max(1) as usize, theme::FG, true);
     let current = chats.folder.map_or(0, |f| f + 1);
     for (k, (t, r)) in chats.tabs().iter().zip(&l.rail_items).enumerate() {
         if k == current {
@@ -923,9 +917,7 @@ pub fn draw(c: &mut Canvas, g: &mut Glyphs, chats: &Chats, size: (i32, i32), acc
         let balance = chats.stars.as_ref().map_or_else(|| "Stelle".to_string(), |(b, _)| thousands(*b));
         g.draw_text(c, (r.0 + 6 + ch, r.1 + (r.3 - ch) / 2), &balance, ((r.2 - ch - 12) / cw).max(1) as usize, if chats.stars_open { theme::FG } else { theme::DIM }, chats.stars_open);
     }
-    if let Some(f) = l.filter {
-        chats.filter.draw_round(c, g, f, focused, if chats.forward.is_some() { "inoltra a…" } else { "cerca una chat…" });
-    }
+    chats.filter.draw_round(c, g, l.filter, focused && chats.focus == Focus::Filter, if chats.forward.is_some() { "inoltra a…" } else { "cerca una chat…" });
     let shown = chats.visible();
     let entries = (l.list.3 / l.entry_h).max(1) as usize;
     let top = chats.list_top.min(shown.len().saturating_sub(1));
@@ -961,9 +953,9 @@ pub fn draw(c: &mut Canvas, g: &mut Glyphs, chats: &Chats, size: (i32, i32), acc
     let name = open_chat.map_or("", |c| c.name.as_str());
     g.draw_text(c, (tx, PAD), name, hroom, theme::FG, true);
     let hint = match chats.focus {
-        Focus::Composer if chats.open.is_none() => "↑↓ scegli · Invio apri · lettere: cerca · Ctrl+Tab cartella · Esc tutte le chat",
+        Focus::Composer if chats.open.is_none() => "↑↓ scegli · Invio apri · Ctrl+K cerca · Ctrl+Tab cartella",
         Focus::Messages => "r rispondi · e modifica · f inoltra · c copia · o apri · s salva · Canc elimina",
-        Focus::Filter => "↑↓ scegli · Invio apri · Esc",
+        Focus::Filter => "↑↓ scegli · Invio apri · Esc svuota",
         Focus::Search => "Invio cerca · Esc",
         Focus::Composer => "",
     };
@@ -989,7 +981,7 @@ pub fn draw(c: &mut Canvas, g: &mut Glyphs, chats: &Chats, size: (i32, i32), acc
         g.draw_text(c, (r.0 + PAD + 14 + ch, r.1 + 5), &clip(&pin.preview(), room), usize::MAX, theme::FG, false);
     }
     if let Some(f) = l.search {
-        chats.filter.draw_round(c, g, f, focused, "cerca nella chat…");
+        chats.find.draw_round(c, g, f, focused, "cerca nella chat…");
     }
 
     let (vx, vy, vw, vh) = l.view;

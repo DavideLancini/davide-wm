@@ -375,7 +375,7 @@ impl Client<Tg> {
         }
         let l = self.tg_layout(i);
         match self.app.chats.focus {
-            Focus::Filter => l.filter.unwrap_or(l.composer),
+            Focus::Filter => l.filter,
             Focus::Search => l.search.unwrap_or(l.composer),
             _ => l.composer,
         }
@@ -387,9 +387,11 @@ impl Client<Tg> {
         let c = &mut self.app.chats;
         let (cols, rows) = Editor::cells_in(cell, l.composer.2, l.composer.3);
         c.composer.set_size(cols, rows);
-        if let Some(f) = l.filter.or(l.search) {
+        let (cols, rows) = Editor::cells_in(cell, l.filter.2, l.filter.3);
+        c.filter.set_size(cols, rows);
+        if let Some(f) = l.search {
             let (cols, rows) = Editor::cells_in(cell, f.2, f.3);
-            c.filter.set_size(cols, rows);
+            c.find.set_size(cols, rows);
         }
         let (_, _, lw, lh) = self.tg_login_rect(i);
         let (cols, rows) = Editor::cells_in(cell, lw, lh);
@@ -984,13 +986,23 @@ impl Client<Tg> {
                     c.note = Some(format!("inoltrato a {}", c.list[at].name));
                     cmds.push(Cmd::Forward { from, ids, to });
                 }
-                c.focus = Focus::Composer;
+                (c.focus, c.filter) = (Focus::Composer, Editor::new());
                 cmds.extend(c.open_chat(to));
                 for cmd in cmds {
                     self.tg_send(cmd);
                 }
             }
             return true;
+        }
+        if draw::contains(l.filter, x, y) {
+            if self.app.chats.focus != Focus::Filter {
+                self.app.chats.focus_filter();
+            }
+            return false;
+        }
+        if l.search.is_some_and(|r| draw::contains(r, x, y)) {
+            self.app.chats.focus = Focus::Search;
+            return false;
         }
         if self.app.chats.open.is_some() && draw::contains(l.attach, x, y) {
             self.app.chooser = Some(Want::Send);
@@ -1134,9 +1146,9 @@ impl Client<Tg> {
         let size = t.windows[i].size;
         let ch = g.cell.1;
         c.fill(0, 0, size.0, size.1, theme::BG);
-        if let Step::Ready(name) = &t.step {
+        if let Step::Ready(_) = &t.step {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-            return draw::draw(c, g, &t.chats, size, name, t.error.as_deref(), focused, now);
+            return draw::draw(c, g, &t.chats, size, t.error.as_deref(), focused, now);
         }
         let (x, y, fw, fh) = login;
         let room = (fw / g.cell.0.max(1)) as usize;
@@ -1327,6 +1339,7 @@ mod tests {
             ("tg-react", Step::Ready("Davide Lancini".into()), None, ""),
             ("tg-emoji", Step::Ready("Davide Lancini".into()), None, ""),
             ("tg-stars", Step::Ready("Davide Lancini".into()), None, ""),
+            ("tg-search", Step::Ready("Davide Lancini".into()), None, "a"),
         ];
         for (name, step, error, text) in shots {
             a.app.test_step(step, error);
@@ -1336,7 +1349,7 @@ mod tests {
             if name == "tg-none" {
                 a.app.test_close();
             }
-            if name == "tg-group" || name == "tg-rec" || name == "tg-drop" || name == "tg-react" || name == "tg-emoji" || name == "tg-stars" {
+            if name == "tg-group" || name == "tg-rec" || name == "tg-drop" || name == "tg-react" || name == "tg-emoji" || name == "tg-stars" || name == "tg-search" {
                 a.app.test_close();
                 a.app.test_group();
             }
@@ -1348,6 +1361,12 @@ mod tests {
                 a.app.chats.dropping = false;
                 a.app.chats.note = None;
                 a.app.chats.scroll = 4;
+            }
+            if name == "tg-search" {
+                a.app.chats.stars_open = false;
+                a.app.chats.dropping = false;
+                a.app.chats.note = None;
+                a.app.chats.focus_filter();
             }
             if name == "tg-stars" {
                 a.app.chats.dropping = false;
