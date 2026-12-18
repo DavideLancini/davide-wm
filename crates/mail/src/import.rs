@@ -10,7 +10,9 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use crate::config::{self, Provider};
+use crate::config::{self, Account, Provider};
+use crate::nss;
+use crate::secret::Vault;
 
 /// One account found, as the accounts file will have it.
 #[derive(Clone, Debug, PartialEq)]
@@ -93,6 +95,12 @@ pub struct Report {
     /// Local mail the clients hold: (what, files, bytes).
     pub local: Vec<(String, usize, u64)>,
     pub written: bool,
+    /// Password accounts a secret was recovered and stored for.
+    pub passwords_set: usize,
+    /// Password accounts still without one, and why: "nessuna corrispondenza
+    /// in Betterbird" or a profile that did not check out (a primary
+    /// password, most likely).
+    pub passwords_missing: Vec<(String, String)>,
 }
 
 fn unescape(s: &str) -> String {
@@ -274,6 +282,10 @@ fn dir_size(p: &Path) -> (usize, u64) {
     (n, b)
 }
 
+pub fn home_dir() -> PathBuf {
+    home()
+}
+
 fn home() -> PathBuf {
     std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
 }
@@ -305,6 +317,14 @@ fn unique_label(taken: &[String], want: &str) -> String {
 /// Looks for accounts in `home`'s clients and adds the new ones to `file`
 /// (`write`: false only reports). Nothing else is read or kept.
 pub fn run(home: &Path, file: &Path, write: bool) -> Report {
+    run_with(home, file, write, None)
+}
+
+/// `run`, and if `vault` is given, also recovers passwords for the
+/// password-type accounts of the merged file from Betterbird's own
+/// `key4.db`/`logins.json` (never anyone's OAuth token) and puts them
+/// straight into it: never in this `Report`, never in a file, never logged.
+pub fn run_with(home: &Path, file: &Path, write: bool, vault: Option<&mut dyn Vault>) -> Report {
     let mut r = Report::default();
     let mut all: Vec<Found> = Vec::new();
     let mut pop = Vec::new();
@@ -393,11 +413,71 @@ pub fn run(home: &Path, file: &Path, write: bool) -> Report {
         r.written = std::fs::write(file, text).is_ok();
         let _ = std::fs::set_permissions(file, std::os::unix::fs::PermissionsExt::from_mode(0o600));
     }
+    if let Some(vault) = vault {
+        recover_passwords(home, file, vault, &mut r);
+    }
     r
+}
+
+/// Decrypts what Betterbird saved for every password-type account of
+/// `file` that has no secret yet, from every profile found, and stores the
+/// first match in `vault`. OAuth accounts are untouched (the task is
+/// theirs to sign in to; a saved OAuth token there is Mozilla's own).
+fn recover_passwords(home: &Path, file: &Path, vault: &mut dyn Vault, r: &mut Report) {
+    let (accounts, _) = config::load(file);
+    let password_accounts: Vec<&Account> = accounts.iter().filter(|a| a.auth == config::Auth::Password).collect();
+    if password_accounts.is_empty() {
+        return;
+    }
+    let mut creds: Vec<nss::Credential> = Vec::new();
+    let mut any_not_empty = false;
+    let mut any_files = false;
+    for (_, dir) in profiles(home) {
+        match nss::recover(&dir) {
+            Ok(mut c) => {
+                any_files = true;
+                creds.append(&mut c);
+            }
+            Err(nss::Reason::NotEmpty) => {
+                any_not_empty = true;
+                any_files = true;
+            }
+            Err(nss::Reason::NoFiles) => {}
+            Err(nss::Reason::Unsupported(_)) => any_files = true,
+        }
+    }
+    for a in password_accounts {
+        if vault.get(&a.id).ok().flatten().is_some() {
+            continue;
+        }
+        let host = |origin: &str, scheme: &str, h: &str| origin.eq_ignore_ascii_case(&format!("{scheme}://{h}"));
+        let matched = creds.iter().find(|c| {
+            (host(&c.origin, "imap", &a.imap.host) || host(&c.origin, "mailbox", &a.imap.host)) && (c.username.eq_ignore_ascii_case(&a.user) || c.username.eq_ignore_ascii_case(&a.address))
+        }).or_else(|| {
+            creds.iter().find(|c| host(&c.origin, "smtp", &a.smtp.host) && (c.username.eq_ignore_ascii_case(&a.user) || c.username.eq_ignore_ascii_case(&a.address)))
+        });
+        match matched {
+            Some(c) => {
+                if vault.put(&a.id, &c.password).is_ok() {
+                    r.passwords_set += 1;
+                } else {
+                    r.passwords_missing.push((a.label.clone(), "non salvata nel portachiavi".into()));
+                }
+            }
+            None => {
+                let why = if any_not_empty { "Betterbird ha (forse) una password primaria impostata: toglila e riprova, o scrivi la password a mano".to_string() } else if any_files { "nessuna corrispondenza in Betterbird".to_string() } else { "Betterbird non è installato o non ha password salvate".to_string() };
+                r.passwords_missing.push((a.label.clone(), why));
+            }
+        }
+    }
 }
 
 /// The report as lines for a person: providers and counts only.
 pub fn describe(r: &Report) -> Vec<String> {
+    describe_inner(r, true)
+}
+
+fn describe_inner(r: &Report, with_passwords: bool) -> Vec<String> {
     let list = |v: &[(String, usize)]| v.iter().map(|(n, c)| format!("{n} {c}")).collect::<Vec<_>>().join(", ");
     let mut l = vec![format!("client trovati: {}", if r.clients.is_empty() { "nessuno".into() } else { r.clients.iter().map(|(n, c)| format!("{n} ({c})")).collect::<Vec<_>>().join(", ") })];
     l.push(format!("account IMAP: {}", if r.imap.is_empty() { "nessuno".into() } else { list(&r.imap) }));
@@ -410,12 +490,19 @@ pub fn describe(r: &Report) -> Vec<String> {
             l.push(format!("posta locale ({what}): {n} file, {:.1} MB", *b as f64 / 1e6));
         }
     }
+    if with_passwords {
+        l.push(format!("password recuperate da Betterbird: {}", r.passwords_set));
+        for (label, why) in &r.passwords_missing {
+            l.push(format!("{label}: {why}"));
+        }
+    }
     l
 }
 
-/// `run` for the current user, on the real files.
-pub fn run_here(write: bool) -> Report {
-    run(&home(), &config::path(), write)
+/// `run` for the current user, on the real files; `vault` is where a
+/// recovered password goes (the Secret Service in the real app).
+pub fn run_here(write: bool, vault: &mut dyn Vault) -> Report {
+    run_with(&home(), &config::path(), write, Some(vault))
 }
 
 #[cfg(test)]

@@ -318,15 +318,21 @@ pub fn draw(c: &mut Canvas, g: &mut Glyphs, app: &Mail, size: (i32, i32), focuse
         }
         Mode::NoClient { account } => {
             let acc = &app.accounts[*account];
-            g.draw_text(c, (hx + PAD, PAD), &format!("{}: serve il client OAuth", acc.label), hroom, theme::FG, true);
+            g.draw_text(c, (hx + PAD, PAD), &format!("{}: serve il client OAuth{}", acc.label, if acc.gmail { ", oppure una password per app" } else { "" }), hroom, theme::FG, true);
             g.draw_text(c, (hx + PAD, PAD + ch + 4), "Esc: chiudi · Ctrl+Tab: un altro account", hroom, theme::DIM, false);
             let (bx, by, bw, _) = l.body;
             let cols = ((bw / cw) as usize).max(1);
-            let say = "Per Gmail e Outlook l'accesso passa da un client OAuth che crei tu (Google Cloud, o Entra per Microsoft): non si può riusare quello di un altro programma. Scritto `client-id` (e per Google `client-secret`) nel blocco di questo account in ~/.config/davide-apps/mail, riapri la posta e premi Invio per accedere. I passi sono in docs/mail-to-test.md. Gli altri account non ne hanno bisogno: iCloud e i server normali chiedono solo la password.";
+            let mut texts = vec!["Per Gmail e Outlook l'accesso passa da un client OAuth che crei tu (Google Cloud, o Entra per Microsoft): non si può riusare quello di un altro programma. Scritto `client-id` (e per Google `client-secret`) nel blocco di questo account in ~/.config/davide-apps/mail, riapri la posta e premi Invio per accedere. I passi sono in docs/mail-to-test.md. Gli altri account non ne hanno bisogno: iCloud e i server normali chiedono solo la password."];
+            if acc.gmail {
+                texts.push("Per Gmail c'è una scorciatoia, senza creare nulla su Google Cloud: attiva la verifica in due passaggi sull'account Google, poi genera una password per app su myaccount.google.com/apppasswords. Aggiungi `auth: password` al blocco di questo account in ~/.config/davide-apps/mail, riapri la posta: ti chiederà quella password al posto dell'accesso col browser.");
+            }
             let mut y = by;
-            for line in wrap(say, cols) {
-                g.draw_text(c, (bx, y), &say[line.start..line.end], cols, theme::FG, false);
-                y += ch;
+            for say in texts {
+                for line in wrap(say, cols) {
+                    g.draw_text(c, (bx, y), &say[line.start..line.end], cols, theme::FG, false);
+                    y += ch;
+                }
+                y += ch / 2;
             }
             return;
         }

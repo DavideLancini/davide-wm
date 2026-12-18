@@ -17,3 +17,8 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "logg
 rustls-pki-types = "1"
 webpki-roots = "0.26"
 encoding_rs = "0.8"
+aes = "0.9"
+cbc = { version = "0.2", features = ["alloc"] }
+des = "0.9"
+ring = "0.17"
+serde = { version = "1", features = ["derive"] }

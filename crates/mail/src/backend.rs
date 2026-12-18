@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::compose::{self, Draft};
-use crate::config::{self, Account, Auth};
+use crate::config::{self, Account, Auth, Provider};
 use crate::imap::{self, header_of, Imap};
 use crate::mime;
 use crate::model::{sort_folders, Addr, Flags, Folder, Header, Role};
@@ -36,6 +36,9 @@ pub struct AccountInfo {
     pub address: String,
     pub oauth: bool,
     pub signature: String,
+    /// Gmail: an app password (2-step verification on the Google account)
+    /// is an alternative to the OAuth client, offered in its own prompt.
+    pub gmail: bool,
 }
 
 /// What an account lacks before it can be used.
@@ -249,7 +252,7 @@ impl Backend {
 
     /// Adds the accounts of the other clients to the file, and the new ones to the running set.
     fn import(&mut self, out: &mut dyn FnMut(Event)) {
-        let r = crate::import::run_here(true);
+        let r = crate::import::run_here(true, self.vault.as_mut());
         for l in crate::import::describe(&r) {
             note!("import: {l}");
         }
@@ -284,7 +287,7 @@ impl Backend {
     }
 
     pub fn infos(&self) -> Vec<AccountInfo> {
-        self.accounts.iter().map(|a| AccountInfo { id: a.cfg.id.clone(), label: a.cfg.label.clone(), address: a.cfg.address.clone(), oauth: a.cfg.auth == Auth::Oauth, signature: a.cfg.signature.clone() }).collect()
+        self.accounts.iter().map(|a| AccountInfo { id: a.cfg.id.clone(), label: a.cfg.label.clone(), address: a.cfg.address.clone(), oauth: a.cfg.auth == Auth::Oauth, signature: a.cfg.signature.clone(), gmail: a.cfg.provider == Provider::Gmail }).collect()
     }
 
     /// What the window shows at start: the accounts, their folders and the addresses, from disk.

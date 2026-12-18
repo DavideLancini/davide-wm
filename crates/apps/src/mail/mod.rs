@@ -1240,8 +1240,8 @@ mod tests {
     fn app() -> Mail {
         let mut a = Mail::default();
         a.accounts = vec![
-            AccountInfo { id: "personale".into(), label: "Personale".into(), address: "me@gmail.com".into(), oauth: true, signature: "Davide Lancini\nlancini.net".into() },
-            AccountInfo { id: "icloud".into(), label: "iCloud".into(), address: "me@icloud.com".into(), oauth: false, signature: String::new() },
+            AccountInfo { id: "personale".into(), label: "Personale".into(), address: "me@gmail.com".into(), oauth: true, signature: "Davide Lancini\nlancini.net".into(), gmail: true },
+            AccountInfo { id: "icloud".into(), label: "iCloud".into(), address: "me@icloud.com".into(), oauth: false, signature: String::new(), gmail: false },
         ];
         a.folders = vec![folders(2), folders(0)[..3].to_vec()];
         a.needs = vec![("personale".into(), Need::Ready), ("icloud".into(), Need::Password)];

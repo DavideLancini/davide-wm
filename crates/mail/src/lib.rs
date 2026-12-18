@@ -18,6 +18,7 @@ pub mod log;
 pub mod mime;
 pub mod model;
 pub mod net;
+pub mod nss;
 pub mod oauth;
 pub mod secret;
 pub mod smtp;
