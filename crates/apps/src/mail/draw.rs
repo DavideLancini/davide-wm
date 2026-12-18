@@ -21,6 +21,7 @@ pub const STAR: char = '\u{f005}';
 pub const STAR_O: char = '\u{f006}';
 pub const ARCHIVE: char = '\u{f187}';
 pub const TRASH: char = '\u{f1f8}';
+pub const WARN: char = '\u{f071}';
 
 /// The list's filters.
 pub const CHIPS: [&str; 3] = ["Tutte", "Non lette", "Stella"];
@@ -54,7 +55,7 @@ pub struct Layout {
 fn rail_width(app: &Mail, cw: i32) -> i32 {
     let mut longest = 8;
     for (a, acc) in app.accounts.iter().enumerate() {
-        longest = longest.max(cells(&acc.label) as i32);
+        longest = longest.max(cells(&acc.address) as i32 + 2);
         for f in app.folders.get(a).into_iter().flatten() {
             longest = longest.max(cells(&f.title()) as i32 + 4);
         }
@@ -73,7 +74,6 @@ pub fn layout(app: &Mail, (w, h): (i32, i32), (cw, ch): (i32, i32)) -> Layout {
     for e in &rail {
         let hgt = match e {
             Entry::Account(_) => ch + 10,
-            Entry::Note(_) => ch + 2,
             Entry::Folder(..) => ch + 12,
         };
         rail_items.push((4, y, rw - 8, hgt));
@@ -154,6 +154,17 @@ fn round_button(c: &mut Canvas, g: &mut Glyphs, (x, y, d, _): Rect, icon: char, 
     glyph(c, g, icon, (x, y, d), d / 2, color);
 }
 
+/// What an account lacks, as the pane says it, and the symbol's colour
+/// (orange: needs a login or password; red: needs the OAuth client).
+fn need_text(n: Need) -> (&'static str, Option<Color>) {
+    match n {
+        Need::Ready => ("", None),
+        Need::Password => ("serve la password", Some(theme::rgb(0xff9f43))),
+        Need::SignIn => ("serve l'accesso", Some(theme::rgb(0xff9f43))),
+        Need::Client => ("serve il client OAuth", Some(theme::ERROR)),
+    }
+}
+
 fn long_date(t: i64) -> String {
     let (y, mo, d, h, mi) = local(t);
     format!("{d} {} {y}, {h:02}:{mi:02}", MONTHS[(mo as usize).clamp(1, 12) - 1])
@@ -212,16 +223,12 @@ pub fn draw(c: &mut Canvas, g: &mut Glyphs, app: &Mail, size: (i32, i32), focuse
         match e {
             Entry::Account(a) => {
                 let acc = &app.accounts[*a];
-                g.draw_text(c, (r.0 + cw / 2 + 2, r.1 + 5), &acc.label, ((r.2 / cw) as usize).max(1), SKIN.accent, true);
-            }
-            Entry::Note(a) => {
-                let (text, color) = match app.need(*a) {
-                    Need::Password => ("serve la password", theme::ERROR),
-                    Need::SignIn => ("serve l'accesso", theme::ERROR),
-                    Need::Client => ("serve il client OAuth", theme::ERROR),
-                    Need::Ready => ("", theme::DIM),
-                };
-                g.draw_text(c, (r.0 + cw / 2 + 2, r.1), text, ((r.2 / cw) as usize).max(1), color, false);
+                let (_, warn) = need_text(app.need(*a));
+                let room = ((r.2 - if warn.is_some() { ch } else { 0 }) / cw).max(1) as usize;
+                g.draw_text(c, (r.0 + cw / 2 + 2, r.1 + 5), &acc.address, room, SKIN.accent, true);
+                if let Some(color) = warn {
+                    glyph(c, g, WARN, (r.0 + r.2 - ch - 2, r.1 + 4, ch), ch * 3 / 4, color);
+                }
             }
             Entry::Folder(a, f) => {
                 let folder = &app.folders[*a][*f];
@@ -285,6 +292,10 @@ pub fn draw(c: &mut Canvas, g: &mut Glyphs, app: &Mail, size: (i32, i32), focuse
     let (hx, _, hw, hh) = l.header;
     c.fill(hx, hh - 1, hw, 1, theme::LINE);
     let hroom = ((hw - 2 * PAD) / cw).max(1) as usize;
+    if let (Mode::Browse, (text, Some(color))) = (&app.mode, need_text(app.need(app.account))) {
+        glyph(c, g, WARN, (hx + PAD, PAD - 2, ch + 4), ch * 3 / 4, color);
+        g.draw_text(c, (hx + PAD + ch + 8, PAD), &format!("{}: {text}", app.accounts.get(app.account).map_or("", |a| a.address.as_str())), hroom.saturating_sub(4), theme::FG, true);
+    }
     match &app.mode {
         Mode::Compose(comp) => return draw_compose(c, g, app, comp, &l, focused),
         Mode::Password { account, editor, wrong } => {

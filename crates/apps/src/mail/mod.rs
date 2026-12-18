@@ -66,8 +66,6 @@ pub enum Show {
 pub enum Entry {
     Account(usize),
     Folder(usize, usize),
-    /// What the account above lacks.
-    Note(usize),
 }
 
 /// A message being written: To, Cc, Subject, body.
@@ -181,9 +179,6 @@ impl Mail {
         let mut v = Vec::new();
         for a in 0..self.accounts.len() {
             v.push(Entry::Account(a));
-            if self.need(a) != Need::Ready {
-                v.push(Entry::Note(a));
-            }
             v.extend((0..self.folders.get(a).map_or(0, Vec::len)).map(|f| Entry::Folder(a, f)));
         }
         v
@@ -645,7 +640,6 @@ impl Client<Mail> {
 
     fn mail_select_entry(&mut self, e: Entry) {
         match e {
-            Entry::Note(a) => self.mail_select_entry(Entry::Account(a)),
             Entry::Account(a) => {
                 let folder = self.app.folders.get(a).and_then(|f| f.first()).map_or("INBOX".to_string(), |f| f.name.clone());
                 self.mail_open_folder(a, &folder);
@@ -663,7 +657,6 @@ impl Client<Mail> {
         let stops: Vec<Entry> = self.app.rail().into_iter().filter(|e| match e {
             Entry::Folder(..) => true,
             Entry::Account(a) => self.app.folders.get(*a).is_none_or(Vec::is_empty),
-            Entry::Note(_) => false,
         }).collect();
         if stops.is_empty() {
             return;
@@ -671,7 +664,6 @@ impl Client<Mail> {
         let here = stops.iter().position(|e| match e {
             Entry::Folder(a, f) => *a == self.app.account && self.app.folders[*a][*f].name == self.app.folder,
             Entry::Account(a) => *a == self.app.account,
-            Entry::Note(_) => false,
         }).unwrap_or(0);
         let n = stops.len();
         self.mail_select_entry(stops[if back { (here + n - 1) % n } else { (here + 1) % n }]);
@@ -1255,7 +1247,7 @@ mod tests {
     fn the_rail_lists_each_account_with_its_folders() {
         let a = app();
         let r = a.rail();
-        assert_eq!((r.len(), r[0], r[1], r[7]), (6 + 3 + 2 + 1, Entry::Account(0), Entry::Folder(0, 0), Entry::Account(1)));
+        assert_eq!((r.len(), r[0], r[1], r[7]), (6 + 3 + 2, Entry::Account(0), Entry::Folder(0, 0), Entry::Account(1)));
     }
 
     #[test]
@@ -1316,7 +1308,7 @@ mod tests {
     #[test]
     fn an_account_that_lacks_something_says_so_and_opens_on_its_prompt() {
         let mut a = app();
-        assert_eq!(a.rail().iter().filter(|e| matches!(e, Entry::Note(_))).count(), 1, "only iCloud lacks something");
+        assert_eq!(a.rail().len(), 11, "addresses and folders only, no status lines");
         assert!(a.prompt(1) && matches!(a.mode, Mode::Password { account: 1, wrong: false, .. }));
         a.apply(Event::Needs(vec![("personale".into(), Need::Client), ("icloud".into(), Need::Ready)]));
         assert!(matches!(a.mode, Mode::Browse), "the password prompt ends when the account is ready");
