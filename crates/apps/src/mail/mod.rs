@@ -38,6 +38,8 @@ mod key {
     pub const ISO_LEFT_TAB: u32 = 0xfe20;
     pub const DELETE: u32 = 0xffff;
     pub const F5: u32 = 0xffc2;
+    pub const HOME: u32 = 0xff50;
+    pub const END: u32 = 0xff57;
 }
 
 pub struct Window {
@@ -119,6 +121,8 @@ pub struct Mail {
     /// The chosen message of the open folder.
     sel: Option<u32>,
     list_top: usize,
+    /// The first rail entry on screen.
+    rail_top: usize,
     shown: Option<(u32, Shown)>,
     body_scroll: usize,
     /// A message to fetch once the choice rests: when, and which.
@@ -152,6 +156,7 @@ impl Default for Mail {
             filter: Editor::new(),
             sel: None,
             list_top: 0,
+            rail_top: 0,
             shown: None,
             body_scroll: 0,
             settle: None,
@@ -243,7 +248,9 @@ impl Mail {
         let at = match self.position() {
             Some(p) => (p as isize + delta).clamp(0, self.rows.len() as isize - 1) as usize,
             None => {
-                if delta < 0 {
+                if delta == isize::MIN / 2 {
+                    0
+                } else if delta < 0 || delta == isize::MAX / 2 {
                     self.rows.len() - 1
                 } else {
                     0
@@ -711,6 +718,23 @@ impl Client<Mail> {
         let l = self.mail_layout(i);
         let shown = (l.list.3 / l.entry_h).max(1) as usize;
         let at = self.app.position();
+        let ch = self.cell().1;
+        let avail = l.rail_avail;
+        let rail = self.app.rail();
+        let cur = rail.iter().position(|e| match e {
+            Entry::Folder(a, f) => *a == self.app.account && self.app.folders[*a][*f].name == self.app.folder,
+            Entry::Account(a) => *a == self.app.account && self.app.folders.get(*a).is_none_or(Vec::is_empty),
+        });
+        if let Some(cur) = cur {
+            let t = &mut self.app;
+            t.rail_top = t.rail_top.min(rail.len().saturating_sub(1));
+            if cur < t.rail_top {
+                t.rail_top = cur;
+            }
+            while t.rail_top < cur && draw::rail_view(t, ch, avail, t.rail_top).1 <= cur {
+                t.rail_top += 1;
+            }
+        }
         let t = &mut self.app;
         t.list_top = t.list_top.min(t.rows.len().saturating_sub(1));
         if let Some(at) = at {
@@ -885,7 +909,8 @@ impl Client<Mail> {
         if ctrl && matches!(base, Some(0x77 | 0x71)) {
             return self.mail_close(s, i);
         }
-        let rows = (self.mail_layout(i).list.3 / self.cell().1).max(1) as isize;
+        let body_rows = (self.mail_layout(i).body.3 / self.cell().1).max(1) as isize;
+        let body_max = draw::body_max(&self.app, self.app.windows[i].size, self.cell());
         let t = &mut self.app;
         match &mut t.mode {
             Mode::Auth(_) | Mode::SignIn { .. } | Mode::NoClient { .. } if sym == key::ESCAPE => t.mode = Mode::Browse,
@@ -1022,8 +1047,20 @@ impl Client<Mail> {
                                 self.mail_want(uid, false);
                             }
                         }
-                        key::PAGE_UP => t.body_scroll = t.body_scroll.saturating_sub((rows as usize).max(2) - 1),
-                        key::PAGE_DOWN => t.body_scroll += (rows as usize).max(2) - 1,
+                        key::PAGE_UP => t.body_scroll = t.body_scroll.saturating_sub((body_rows as usize).max(2) - 1),
+                        key::PAGE_DOWN => t.body_scroll = (t.body_scroll + (body_rows as usize).max(2) - 1).min(body_max),
+                        key::HOME if ctrl => {
+                            if let Some(uid) = t.pick(isize::MIN / 2) {
+                                self.mail_want(uid, false);
+                            }
+                        }
+                        key::END if ctrl => {
+                            if let Some(uid) = t.pick(isize::MAX / 2) {
+                                self.mail_want(uid, false);
+                            }
+                        }
+                        key::HOME if t.filter.text().is_empty() => t.body_scroll = 0,
+                        key::END if t.filter.text().is_empty() => t.body_scroll = body_max,
                         key::ESCAPE => {
                             t.filter = Editor::new();
                             t.rebuild();
@@ -1058,8 +1095,8 @@ impl Client<Mail> {
         let l = self.mail_layout(i);
         let rail = self.app.rail();
         let editing = matches!(self.app.mode, Mode::Compose(_));
-        if let Some(k) = l.rail_items.iter().position(|r| contains(*r, x, y)) {
-            self.mail_select_entry(rail[k]);
+        if let Some((k, _)) = l.rail_items.iter().find(|(_, r)| contains(*r, x, y)) {
+            self.mail_select_entry(rail[*k]);
         } else if contains(l.compose, x, y) {
             self.mail_compose(None);
         } else if let Some(k) = l.chips.iter().position(|r| contains(*r, x, y)) {
@@ -1166,14 +1203,19 @@ impl Client<Mail> {
         use crate::chatui::contains;
         let (x, y) = self.mouse.pos;
         let l = self.mail_layout(i);
-        if contains(l.list, x, y) {
+        if contains(l.rail, x, y) && x < l.list.0 as f64 {
+            let ch = self.cell().1;
+            let last = draw::rail_last_top(&self.app, ch, l.rail_avail);
+            self.app.rail_top = (self.app.rail_top as isize + steps as isize).clamp(0, last as isize) as usize;
+        } else if contains(l.list, x, y) {
             let max = self.app.rows.len().saturating_sub(1);
             self.app.list_top = (self.app.list_top as isize + steps as isize * 3).clamp(0, max as isize) as usize;
         } else if contains(l.body, x, y) {
             if let Mode::Compose(c) = &mut self.app.mode {
                 c.editors[3].wheel(steps);
             } else {
-                self.app.body_scroll = (self.app.body_scroll as isize + steps as isize * 3).max(0) as usize;
+                let max = draw::body_max(&self.app, self.app.windows[i].size, self.cell());
+                self.app.body_scroll = ((self.app.body_scroll as isize + steps as isize * 3).max(0) as usize).min(max);
             }
         } else {
             return;
@@ -1366,7 +1408,9 @@ mod tests {
         a.mail_configure(&mut s, 0, 1);
         let mut gpu = render::Renderer::new("/dev/dri/renderD128").ok();
         let mut shapes = ui::Shapes::new();
-        for name in ["mail-list", "mail-compose", "mail-password", "mail-signin", "mail-noclient", "mail-none", "mail-confirm"] {
+        for name in ["mail-list", "mail-compose", "mail-password", "mail-signin", "mail-noclient", "mail-none", "mail-confirm", "mail-small", "mail-small-scrolled"] {
+            let (sw, sh) = if name.starts_with("mail-small") { (700, 400) } else { (1200, 760) };
+            a.app.set_pending(a.app.windows[0].toplevel, (sw, sh));
             let w = a.app.windows.remove(0);
             a.app = if name == "mail-none" { Mail::default() } else { app() };
             a.app.windows.push(w);
@@ -1400,18 +1444,27 @@ mod tests {
             if name == "mail-password" {
                 a.app.account = 1;
             }
+            if name == "mail-small-scrolled" {
+                let ch = a.cell().1;
+                a.app.rail_top = 8;
+                a.app.needs[1].1 = Need::Ready;
+                a.app.sel = Some(1);
+                a.app.account = 1;
+                a.app.folder = "Sent".into();
+                let _ = ch;
+            }
             a.mail_configure(&mut s, 0, 1);
             if let Mode::Password { editor, .. } = &mut a.app.mode {
                 editor.insert_text("abc");
             }
-            let mut px = vec![0u32; 1200 * 760];
-            a.draw_mail(&mut Canvas::new(&mut px, 1200, 760), surface, true);
+            let mut px = vec![0u32; sw as usize * sh as usize];
+            a.draw_mail(&mut Canvas::new(&mut px, sw, sh), surface, true);
             let rgba: Vec<u8> = px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();
-            std::fs::write(out.join(format!("{name}.png")), files::png::encode(1200, 760, &rgba, &[])).unwrap();
+            std::fs::write(out.join(format!("{name}.png")), files::png::encode(sw as u32, sh as u32, &rgba, &[])).unwrap();
             if let Some(r) = gpu.as_mut() {
-                let target = r.create_target(1200, 760, 0).expect("target");
+                let target = r.create_target(sw, sh, 0).expect("target");
                 r.begin(&target, [0.0, 0.0, 0.0, 1.0]);
-                a.draw_mail(&mut Canvas::gpu(ui::Brush::new(r, &mut shapes, 0, 0, 1200, 760), 1200, 760), surface, true);
+                a.draw_mail(&mut Canvas::gpu(ui::Brush::new(r, &mut shapes, 0, 0, sw, sh), sw, sh), surface, true);
                 r.finish();
                 let on_gpu = r.read_target(&target);
                 r.destroy_target(target);
