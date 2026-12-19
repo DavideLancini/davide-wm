@@ -676,3 +676,137 @@ fn kitty_keyboard_disambiguates_shift_enter() {
     feed(&mut t, "\x1b[<u");
     assert_eq!(t.encode_key(Key::Enter, shift).unwrap(), b"\r");
 }
+
+const A: &str = "\x1b]133;A\x07";
+const B: &str = "\x1b]133;B\x07";
+
+fn typed(t: &Terminal) -> Option<String> {
+    t.input_line().map(|l| l.text)
+}
+
+#[test]
+fn input_line_follows_the_prompt_marks() {
+    let mut t = term(20, 5);
+    feed(&mut t, "no marks here $ ls");
+    assert_eq!(typed(&t), None);
+    let mut t = term(20, 5);
+    feed(&mut t, &format!("{A}[me ~]$ {B}"));
+    assert_eq!(t.input_line(), Some(crate::InputLine { text: String::new(), col: 8, row: 0 }));
+    feed(&mut t, "git st");
+    assert_eq!(typed(&t).as_deref(), Some("git st"));
+    feed(&mut t, " x");
+    assert_eq!(typed(&t).as_deref(), Some("git st x"));
+    feed(&mut t, "\x1b[D");
+    assert_eq!(typed(&t), None, "cursor not at the end");
+    feed(&mut t, "\x1b[C");
+    assert_eq!(typed(&t).as_deref(), Some("git st x"));
+    feed(&mut t, "\x1b[1;3H");
+    assert_eq!(typed(&t), None, "cursor before the start");
+}
+
+#[test]
+fn input_line_is_off_while_running_or_in_full_screen_programs() {
+    let mut t = term(20, 5);
+    feed(&mut t, &format!("{A}$ {B}vim"));
+    assert!(t.input_line().is_some());
+    feed(&mut t, "\x1b[?1049h");
+    assert_eq!(typed(&t), None);
+    feed(&mut t, "\x1b[?1049l");
+    assert!(t.input_line().is_some());
+    feed(&mut t, "\r\n\x1b]133;C\x07");
+    assert_eq!(typed(&t), None);
+    feed(&mut t, "out\r\n\x1b]133;D;0\x07");
+    assert_eq!(typed(&t), None);
+    feed(&mut t, &format!("{A}$ {B}x"));
+    assert_eq!(typed(&t).as_deref(), Some("x"));
+}
+
+#[test]
+fn input_line_spans_wrapped_rows_and_scrolling() {
+    let mut t = term(10, 3);
+    feed(&mut t, &format!("a\r\nb\r\n{A}$ {B}0123456789abcdef"));
+    assert_eq!(typed(&t).as_deref(), Some("0123456789abcdef"));
+    feed(&mut t, "\r\n\r\n");
+    assert_eq!(typed(&t), None, "a newline ended the line");
+    let mut t = term(10, 3);
+    feed(&mut t, &format!("1\r\n2\r\n3\r\n{A}$ {B}ab\x1b[K"));
+    assert_eq!(typed(&t).as_deref(), Some("ab"));
+    feed(&mut t, "\x1b[2D\x1b[KX\x1b[D\x1b[1Pcd");
+    assert_eq!(typed(&t).as_deref(), Some("cd"));
+    t.scroll_view(1);
+    assert_eq!(typed(&t), None);
+}
+
+#[test]
+fn input_line_handles_wide_characters() {
+    let mut t = term(10, 3);
+    feed(&mut t, &format!("{A}$ {B}日本e\u{301}"));
+    assert_eq!(typed(&t).as_deref(), Some("日本e\u{301}"));
+}
+
+#[test]
+fn finished_commands_are_queued() {
+    let mut t = term(20, 3);
+    feed(&mut t, &format!("{A}$ {B}ls -l\r\n\x1b]133;C\x07out\r\n\x1b]133;D;0;cmdline=ls -l\x07"));
+    feed(&mut t, &format!("{A}$ {B}\r\n\x1b]133;D;0;cmdline=not run\x07{A}$ {B}"));
+    feed(&mut t, "\x1b]133;C\x07\x1b]133;D;1\x07\x1b]133;C\x07\x1b]133;D;0;cmdline=a;b;c\x07");
+    assert_eq!(t.take_commands(), vec!["ls -l", "a;b;c"]);
+    assert!(t.take_commands().is_empty());
+}
+
+#[test]
+fn prompt_state_survives_an_upgrade_and_old_blobs_load() {
+    let mut t = term(20, 4);
+    feed(&mut t, &format!("{A}$ {B}ls"));
+    let mut e = state::Enc::default();
+    state::Persist::save(&t, &mut e);
+    let mut d = state::Dec::new(&e.buf);
+    let u: Terminal = state::Persist::load(&mut d).unwrap();
+    assert_eq!(typed(&u).as_deref(), Some("ls"));
+    let mut tail = state::Enc::default();
+    state::Persist::save(&(0u8, 0u64, 0usize), &mut tail);
+    let mut old = e.buf[..e.buf.len() - tail.buf.len()].to_vec();
+    old[0] = 2;
+    let mut d = state::Dec::new(&old);
+    let v2: Terminal = state::Persist::load(&mut d).unwrap();
+    assert!(d.done());
+    assert_eq!(typed(&v2), None);
+}
+
+#[test]
+fn suggestions_are_clipped_to_the_row() {
+    let cells = |s, n| crate::ghost_cells(s, n).into_iter().map(|(x, c, w)| (x, c, w)).collect::<Vec<_>>();
+    assert_eq!(cells("abcdef", 4).len(), 4);
+    assert_eq!(cells("ab", 4), vec![(0, 'a', false), (1, 'b', false)]);
+    assert_eq!(cells("日本語", 5), vec![(0, '日', true), (2, '本', true)]);
+    assert!(cells("abc", 0).is_empty());
+}
+
+#[test]
+fn what_shows_when() {
+    use crate::history::{parse_bash, History};
+    let h = History::from_sources([parse_bash("ls -la\nls -la\nls /tmp\nvim notes.txt\n", 1)]);
+    let shown = |t: &Terminal| t.suggestion(&h).map(|(l, r)| (l.col, l.row, r.to_string()));
+    let mut t = term(30, 5);
+    feed(&mut t, "ls");
+    assert_eq!(shown(&t), None, "no prompt marks");
+    let mut t = term(30, 5);
+    feed(&mut t, &format!("{A}$ {B}"));
+    assert_eq!(shown(&t), None, "nothing typed");
+    feed(&mut t, "l");
+    assert_eq!(shown(&t), Some((3, 0, "s -la".into())));
+    feed(&mut t, "s /");
+    assert_eq!(shown(&t), Some((6, 0, "tmp".into())));
+    feed(&mut t, "x");
+    assert_eq!(shown(&t), None, "no longer matches");
+    feed(&mut t, "\x08\x08\x1b[K");
+    assert_eq!(shown(&t), Some((5, 0, "-la".into())));
+    feed(&mut t, "-\x1b[D");
+    assert_eq!(shown(&t), None, "cursor inside the line");
+    feed(&mut t, "\x1b[C\x1b[?1049h");
+    assert_eq!(shown(&t), None, "alternate screen");
+    feed(&mut t, "\x1b[?1049l\r\n\x1b]133;C\x07");
+    assert_eq!(shown(&t), None, "after Enter");
+    feed(&mut t, &format!("\x1b]133;D;0\x07{A}$ {B}vi"));
+    assert_eq!(shown(&t), Some((4, 1, "m notes.txt".into())));
+}

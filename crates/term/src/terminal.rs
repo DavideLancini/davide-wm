@@ -215,6 +215,8 @@ pub struct Terminal {
     /// Kitty keyboard protocol flags, a stack pushed and popped by the
     /// application; only "disambiguate" (1) changes what keys send.
     pub(crate) kbd: Vec<u8>,
+    pub(crate) prompt: crate::prompt::Prompt,
+    pub(crate) commands: Vec<String>,
 }
 
 impl Terminal {
@@ -258,6 +260,8 @@ impl Terminal {
             cell_px: (8, 16),
             mouse_last: None,
             kbd: Vec::new(),
+            prompt: Default::default(),
+            commands: Vec::new(),
         }
     }
 
@@ -805,6 +809,7 @@ impl Terminal {
         self.set_alt(false, false);
         self.modes = Modes::default();
         self.kbd.clear();
+        self.prompt = Default::default();
         self.cur = Cursor::default();
         self.saved = [Cursor::default(); 2];
         self.top = 0;

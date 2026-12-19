@@ -6,10 +6,11 @@ use state::{load_bytes, persist_struct, save_bytes, Dec, Enc, Error, Persist, Re
 use crate::cell::{Cell, Clusters, Color, Rgb, Theme};
 use crate::grid::Row;
 use crate::parser::Parser;
+use crate::prompt::{Phase, Prompt};
 use crate::scrollback::Scrollback;
-use crate::terminal::{Charset, Cursor, CursorShape, Link, Modes, MouseEncoding, MouseMode, Terminal};
+use crate::terminal::{Charset, Cursor, CursorShape, Link, Modes, MouseEncoding, MouseMode, Point, Terminal};
 
-const VERSION: u8 = 2;
+const VERSION: u8 = 3;
 
 persist_struct!(Rgb { r, g, b });
 
@@ -118,6 +119,7 @@ impl Persist for Terminal {
         self.links.iter().map(|l| (l.id.to_string(), l.uri.to_string())).collect::<Vec<_>>().save(e);
         (self.cell_px.0, self.cell_px.1).save(e);
         self.kbd.save(e);
+        (self.prompt.phase.code(), self.prompt.start.line, self.prompt.start.col).save(e);
     }
 
     fn load(d: &mut Dec) -> Result<Self> {
@@ -149,6 +151,7 @@ impl Persist for Terminal {
         let links = Vec::<(String, String)>::load(d)?.into_iter().map(|(id, uri)| Link { id: id.into(), uri: uri.into() }).collect();
         let cell_px = Persist::load(d)?;
         let kbd = if v >= 2 { Persist::load(d)? } else { Vec::new() };
+        let (phase, line, col): (u8, u64, usize) = if v >= 3 { Persist::load(d)? } else { (0, 0, 0) };
         let ok = |c: &Cursor| c.x < cols && c.y < rows;
         if !ok(&cur) || !ok(&s0) || !ok(&s1) || top >= bottom || bottom >= rows || tabs.len() != cols || base < sb.len() as u64 {
             return Err(Error("terminal cursor".into()));
@@ -167,6 +170,7 @@ impl Persist for Terminal {
         t.tabs = tabs;
         t.modes = modes;
         t.kbd = kbd;
+        t.prompt = Prompt { phase: Phase::from_code(phase), start: Point { line, col } };
         t.title = title;
         t.cwd = cwd;
         t.title_stack = title_stack;

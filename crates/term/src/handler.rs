@@ -228,6 +228,7 @@ impl Perform for Terminal {
                 let path = text.split_once("://").map_or(&*text, |(_, r)| r.find('/').map_or("", |i| &r[i..]));
                 self.cwd = percent_decode(path);
             }
+            133 => self.prompt_mark(&text),
             8 => {
                 let (params, uri) = text.split_once(';').unwrap_or((&text, ""));
                 self.cur.pen.link = if uri.is_empty() {

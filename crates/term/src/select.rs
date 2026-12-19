@@ -13,7 +13,7 @@ impl Terminal {
     }
 
     /// Cells and wrapped flag of an absolute line still in memory.
-    fn line(&self, line: u64, buf: &mut Vec<Cell>) -> Option<bool> {
+    pub(crate) fn line(&self, line: u64, buf: &mut Vec<Cell>) -> Option<bool> {
         if line >= self.base {
             let r = self.screen().get((line - self.base) as usize)?;
             buf.clear();

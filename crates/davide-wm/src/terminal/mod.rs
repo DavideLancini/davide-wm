@@ -11,6 +11,7 @@
 
 pub mod glyphs;
 pub mod pty;
+mod shell;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -104,6 +105,8 @@ pub struct Terms {
     glyphs: RefCell<Option<glyphs::Glyphs>>,
     batch: RefCell<Batch>,
     row: RefCell<Vec<term::Cell>>,
+    /// Commands run, for suggestions; read when first needed.
+    history: RefCell<Option<term::history::History>>,
 }
 
 /// Fds the event loop watches for the terminals.
@@ -147,6 +150,7 @@ impl Terms {
             glyphs: RefCell::new(None),
             batch: RefCell::new(Batch::default()),
             row: RefCell::new(Vec::new()),
+            history: RefCell::new(None),
         };
         let registry = t.new_id(&wl_registry::INTERFACE);
         t.send(Msg::new(1, wl_display::req::GET_REGISTRY).obj(registry));
@@ -216,6 +220,7 @@ impl Terms {
                 return;
             }
         };
+        self.history.borrow_mut().get_or_insert_with(shell::load_history);
         let surface = self.new_id(&wl_surface::INTERFACE);
         self.send(Msg::new(self.compositor, wl_compositor::req::CREATE_SURFACE).obj(surface));
         let xdg = self.new_id(&xdg_surface::INTERFACE);
@@ -442,6 +447,16 @@ impl Terms {
     fn after_output(&mut self, s: &mut State, i: usize) {
         let client = self.client;
         let w = &mut self.windows[i];
+        let commands = w.engine.take_commands();
+        if !commands.is_empty() {
+            let mut history = self.history.borrow_mut();
+            let history = history.get_or_insert_with(shell::load_history);
+            let now = shell::now();
+            for c in commands.iter().filter(|c| history.record(c, now)) {
+                shell::append_log(c, now);
+            }
+        }
+        let w = &mut self.windows[i];
         let replies = w.engine.take_responses();
         if !replies.is_empty() {
             w.out.extend_from_slice(&replies);
@@ -619,6 +634,14 @@ impl Terms {
                 _ => {}
             }
         }
+        if let Some(typed) = self.accepted(i, sym, s.keyboard.base_sym(code), term::Mods { shift, ctrl, alt }) {
+            let w = &mut self.windows[i];
+            w.engine.clear_selection();
+            w.out.extend_from_slice(typed.as_bytes());
+            write_out(w);
+            self.redraw(s, i);
+            return;
+        }
         let Some(key) = key_for(sym, text, ctrl) else { return };
         let w = &mut self.windows[i];
         if let Some(bytes) = w.engine.encode_key(key, term::Mods { shift, ctrl, alt }) {
@@ -630,6 +653,29 @@ impl Terms {
             write_out(w);
             self.redraw(s, i);
         }
+    }
+
+    /// The history suggestion for window `i`'s command line, whole: what
+    /// is typed and what would follow.
+    fn suggestion(&self, i: usize) -> Option<(term::InputLine, String)> {
+        let mut h = self.history.borrow_mut();
+        let h = h.get_or_insert_with(shell::load_history);
+        let (line, rest) = self.windows[i].engine.suggestion(h)?;
+        Some((line, rest.to_string()))
+    }
+
+    /// What a key types when it accepts the suggestion: Right, End and
+    /// Ctrl+F take all of it, Alt+Right one word.
+    fn accepted(&self, i: usize, sym: u32, base: Option<u32>, m: term::Mods) -> Option<String> {
+        let all = match (sym, m) {
+            (0xff53, term::Mods { shift: false, ctrl: false, alt: false }) => true,
+            (0xff57, term::Mods { shift: false, ctrl: false, alt: false }) => true,
+            (0xff53, term::Mods { shift: false, ctrl: false, alt: true }) => false,
+            _ if base == Some(0x66) && m == (term::Mods { shift: false, ctrl: true, alt: false }) => true,
+            _ => return None,
+        };
+        let (_, rest) = self.suggestion(i)?;
+        Some(if all { rest } else { term::history::first_word(&rest).to_string() })
     }
 
     fn copy(&mut self, s: &mut State, i: usize) {
@@ -667,6 +713,10 @@ impl Terms {
         let x = ((self.mouse.pos.0 as i32 - config::TERM_PAD) / cw).clamp(0, w.engine.cols() as i32 - 1);
         let y = ((self.mouse.pos.1 as i32 - config::TERM_PAD) / ch).clamp(0, w.engine.rows() as i32 - 1);
         (x as usize, y as usize)
+    }
+
+    fn window_index(&self, surface: u32) -> Option<usize> {
+        self.windows.iter().position(|w| w.surface == surface)
     }
 
     fn mouse_window(&self) -> Option<usize> {
@@ -818,6 +868,15 @@ impl Terms {
             None => (0, rows),
         };
         let cursor = w.engine.cursor();
+        let ghost = self.window_index(surface).and_then(|i| self.suggestion(i)).map(|(line, rest)| {
+            let cells = term::ghost_cells(&rest, w.engine.cols().saturating_sub(line.col));
+            (line.row, line.col, cells)
+        });
+        let ghost_color = {
+            let (fg, bg, _) = w.engine.default_colors();
+            let mix = |a: u8, b: u8| ((a as u16 + b as u16) / 2) as u8;
+            rgb(Rgb::new(mix(fg.r, bg.r), mix(fg.g, bg.g), mix(fg.b, bg.b)))
+        };
         let mut utf = [0u8; 4];
         for ry in first..last {
             let cells = w.engine.visible_row(ry as usize, row);
@@ -855,6 +914,18 @@ impl Terms {
                     batch.fill(Quad { x: px, y: py + (ch / 2) as f32, w: cw as f32 * span, h: 1.0 }, color);
                 }
             }
+            if let Some((grow, gcol, cells)) = ghost.as_ref().filter(|g| g.0 as i32 == ry) {
+                for &(dx, chr, wide) in cells {
+                    if chr == ' ' {
+                        continue;
+                    }
+                    if let (Some(slot), Some(atlas)) = (g.get(r, chr, false, wide), g.atlas()) {
+                        let px = (ox + (gcol + dx) as i32 * cw) as f32;
+                        let py = (oy + *grow as i32 * ch) as f32;
+                        batch.glyph(atlas, slot.src, Quad { x: px + slot.dx, y: py + slot.dy, w: slot.src.w, h: slot.src.h }, ghost_color);
+                    }
+                }
+            }
             if cursor.visible && cursor.row as i32 == ry {
                 let px = (ox + cursor.col as i32 * cw) as f32;
                 let color = rgb(cursor_color);
@@ -871,8 +942,9 @@ impl Terms {
                     (true, term::CursorShape::Block) => {
                         batch.fill(Quad { x: px, y: py, w: fw, h: fh }, color);
                         let under = w.engine.visible_row(ry as usize, row).get(cursor.col).copied();
+                        let first = ghost.as_ref().filter(|g| g.0 as i32 == ry).and_then(|g| g.2.first()).filter(|f| f.0 == 0);
                         if let Some(c) = under {
-                            let chr = c.char().filter(|ch| *ch != ' ');
+                            let chr = c.char().filter(|ch| *ch != ' ').or(first.map(|f| f.1).filter(|ch| *ch != ' '));
                             if let Some(slot) = chr.and_then(|chr| g.get(r, chr, c.attrs & attr::BOLD != 0, c.is_wide())) {
                                 if let Some(atlas) = g.atlas() {
                                     batch.glyph(atlas, slot.src, Quad { x: px + slot.dx, y: py + slot.dy, w: slot.src.w, h: slot.src.h }, rgb(default_bg));
@@ -1094,6 +1166,7 @@ impl state::Persist for Terms {
             glyphs: RefCell::new(None),
             batch: RefCell::new(Batch::default()),
             row: RefCell::new(Vec::new()),
+            history: RefCell::new(None),
         };
         for (surface, xdg, toplevel) in stale {
             t.send(Msg::new(toplevel, xdg_toplevel::req::DESTROY));

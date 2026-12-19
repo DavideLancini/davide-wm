@@ -38,10 +38,18 @@ pub fn spawn(cols: u16, rows: u16, cell: (i32, i32), o: &super::Open) -> io::Res
 
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
     let mut cmd = Command::new(&shell);
+    // Only new shells get the hook (suggestions); it sources ~/.bashrc itself.
+    let rcfile = super::shell::is_bash(&shell).then(super::shell::integration).flatten();
     match (&o.cmd, o.hold) {
-        (Some(c), true) => cmd.arg("-c").arg(format!("{c}\nexec \"$SHELL\"")),
+        (Some(c), true) => {
+            let rc = rcfile.map_or(String::new(), |p| format!(" --rcfile {}", super::shell_quote(&p.to_string_lossy())));
+            cmd.arg("-c").arg(format!("{c}\nexec \"$SHELL\"{rc}"))
+        }
         (Some(c), false) => cmd.arg("-c").arg(c),
-        (None, _) => &mut cmd,
+        (None, _) => match rcfile {
+            Some(p) => cmd.arg("--rcfile").arg(p),
+            None => &mut cmd,
+        },
     };
     // A login-style argv[0] would read the profile again; foot does not either.
     cmd.stdin(Stdio::from(slave.try_clone()?)).stdout(Stdio::from(slave.try_clone()?)).stderr(Stdio::from(slave));

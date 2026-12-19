@@ -11,9 +11,11 @@
 mod cell;
 mod grid;
 mod handler;
+pub mod history;
 mod input;
 mod parser;
 mod persist;
+mod prompt;
 mod scrollback;
 mod select;
 mod terminal;
@@ -21,5 +23,6 @@ mod terminal;
 mod tests;
 
 pub use cell::{attr, Cell, Color, ColorKind, Rgb, Theme};
+pub use prompt::{ghost_cells, InputLine};
 pub use input::{Key, Mods, MouseAction, MouseButton, MouseEvent};
 pub use terminal::{CursorInfo, CursorShape, Damage, Modes, MouseEncoding, MouseMode, Point, SelectionMode, Terminal};
