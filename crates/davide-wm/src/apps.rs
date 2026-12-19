@@ -22,6 +22,7 @@ use apps::tg::service::TgBus;
 use apps::tg::{Open, Tg};
 use apps::contacts::{Contacts, Open as OpenContacts};
 use apps::mail::{Mail, Open as OpenMail};
+use apps::notes::{Notes, Open as OpenNotes};
 use apps::wa::service::WaBus;
 use apps::wa::{Open as OpenWa, Wa};
 use render::Renderer;
@@ -36,11 +37,12 @@ pub enum Kind {
     Wa,
     Contacts,
     Mail,
+    Notes,
 }
 
 impl Kind {
     pub fn from_u8(n: u8) -> Option<Kind> {
-        [Kind::Files, Kind::Tg, Kind::Wa, Kind::Contacts, Kind::Mail].into_iter().find(|k| *k as u8 == n)
+        [Kind::Files, Kind::Tg, Kind::Wa, Kind::Contacts, Kind::Mail, Kind::Notes].into_iter().find(|k| *k as u8 == n)
     }
 }
 
@@ -102,6 +104,7 @@ pub struct Apps {
     wa: Option<Slot<Wa>>,
     contacts: Option<Slot<Contacts>>,
     mail: Option<Slot<Mail>>,
+    notes: Option<Slot<Notes>>,
     /// tg and wa after they ended, kept open until the event loop stopped watching it
     /// (its descriptors' numbers must not be reused before).
     buried: Vec<Box<dyn std::any::Any>>,
@@ -140,7 +143,7 @@ impl Apps {
             }
         }
         let host = Host::new(Client::with_stream(ours, Files::default())?, services, true)?;
-        let mut apps = Apps { files: Slot { host, client }, tg: None, wa: None, contacts: None, mail: None, buried: Vec::new(), poisoned: Cell::new(false) };
+        let mut apps = Apps { files: Slot { host, client }, tg: None, wa: None, contacts: None, mail: None, notes: None, buried: Vec::new(), poisoned: Cell::new(false) };
         if bus && apps::wa::autostart() {
             if let Err(e) = apps.open_wa(s, false) {
                 log!("wa: {e}");
@@ -197,6 +200,15 @@ impl Apps {
         Ok(self.mail.as_mut().expect("mail"))
     }
 
+    fn notes(&mut self, s: &mut State) -> io::Result<&mut Slot<Notes>> {
+        if self.notes.is_none() {
+            let (ours, client) = connect(s)?;
+            let host = Host::new(Client::with_stream(ours, Notes::default())?, Vec::new(), true)?;
+            self.notes = Some(Slot { host, client });
+        }
+        Ok(self.notes.as_mut().expect("notes"))
+    }
+
     /// Starts tg if it is not running, and asks it for its window.
     pub fn open_tg(&mut self, s: &mut State) -> io::Result<()> {
         self.tg(s)?.host.client.request(Open);
@@ -222,6 +234,12 @@ impl Apps {
         Ok(())
     }
 
+    /// Starts notes if it is not running, and asks it for its window.
+    pub fn open_notes(&mut self, s: &mut State) -> io::Result<()> {
+        self.notes(s)?.host.client.request(OpenNotes);
+        Ok(())
+    }
+
     /// The windows that were open at a live upgrade, opened again as they
     /// were; their places wait in the layout. Their connection's id goes in
     /// the place, to match the toplevel that comes.
@@ -237,6 +255,7 @@ impl Apps {
                 Kind::Wa => self.wa(s).map(|w| (w.client, &mut w.host as &mut dyn Embedded)),
                 Kind::Contacts => self.contacts(s).map(|c| (c.client, &mut c.host as &mut dyn Embedded)),
                 Kind::Mail => self.mail(s).map(|m| (m.client, &mut m.host as &mut dyn Embedded)),
+                Kind::Notes => self.notes(s).map(|n| (n.client, &mut n.host as &mut dyn Embedded)),
             };
             match opened {
                 Ok((client, host)) => {
@@ -282,6 +301,9 @@ impl Apps {
         if let Some(m) = &self.mail {
             v.push((Kind::Mail, m.client, &m.host));
         }
+        if let Some(n) = &self.notes {
+            v.push((Kind::Notes, n.client, &n.host));
+        }
         v
     }
 
@@ -294,7 +316,7 @@ impl Apps {
 
     /// Their ids as clients of the server.
     pub fn clients(&self) -> Vec<ClientId> {
-        std::iter::once(self.files.client).chain(self.tg.as_ref().map(|t| t.client)).chain(self.wa.as_ref().map(|w| w.client)).chain(self.contacts.as_ref().map(|c| c.client)).chain(self.mail.as_ref().map(|m| m.client)).collect()
+        std::iter::once(self.files.client).chain(self.tg.as_ref().map(|t| t.client)).chain(self.wa.as_ref().map(|w| w.client)).chain(self.contacts.as_ref().map(|c| c.client)).chain(self.mail.as_ref().map(|m| m.client)).chain(self.notes.as_ref().map(|n| n.client)).collect()
     }
 
     fn hosts(&mut self) -> Vec<(ClientId, &mut dyn Embedded)> {
@@ -310,6 +332,9 @@ impl Apps {
         }
         if let Some(m) = &mut self.mail {
             v.push((m.client, &mut m.host));
+        }
+        if let Some(n) = &mut self.notes {
+            v.push((n.client, &mut n.host));
         }
         v
     }
@@ -329,6 +354,9 @@ impl Apps {
         }
         if let Some(m) = &self.mail {
             fds.extend(m.host.fds());
+        }
+        if let Some(n) = &self.notes {
+            fds.extend(n.host.fds());
         }
         fds
     }
@@ -393,6 +421,15 @@ impl Apps {
                 redraw = true;
             }
         }
+        if self.notes.as_mut().is_some_and(|n| n.host.expired()) {
+            if let Some(n) = self.notes.take() {
+                if let Some(cl) = s.clients.get_mut(&n.client) {
+                    cl.dead = true;
+                }
+                self.buried.push(Box::new(n));
+                redraw = true;
+            }
+        }
         s.expire_places();
         if redraw {
             s.needs_redraw = true;
@@ -410,6 +447,7 @@ impl Apps {
             _ if self.wa.as_ref().is_some_and(|w| w.client == key.client) => &self.wa.as_ref().unwrap().host,
             _ if self.contacts.as_ref().is_some_and(|c| c.client == key.client) => &self.contacts.as_ref().unwrap().host,
             _ if self.mail.as_ref().is_some_and(|m| m.client == key.client) => &self.mail.as_ref().unwrap().host,
+            _ if self.notes.as_ref().is_some_and(|n| n.client == key.client) => &self.notes.as_ref().unwrap().host,
             (_, c) if c == self.files.client => &self.files.host,
             _ => return,
         };

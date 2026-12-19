@@ -97,8 +97,7 @@ pub fn body_tags(body: &str) -> Vec<String> {
         }
         let mut code = false;
         let mut prev = ' ';
-        let mut chars = line.char_indices().peekable();
-        while let Some((i, c)) = chars.next() {
+        for (i, c) in line.char_indices() {
             if c == '`' {
                 code = !code;
             } else if c == '#' && !code && prev.is_whitespace() {

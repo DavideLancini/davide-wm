@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Note
+GenericName=Notes
+Comment=notes, the notebook of the davide-wm session
+Exec=davide-notes
+Terminal=false
+Categories=Office;
+StartupWMClass=davide-notes

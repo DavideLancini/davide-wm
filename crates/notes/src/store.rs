@@ -31,10 +31,12 @@ pub struct Scan {
     pub books: Vec<String>,
 }
 
+/// A note with the (mtime seconds, nanoseconds, size) of its file when read.
+type Cached = ((i64, i64, u64), Arc<Note>);
+
 pub struct Store {
     root: PathBuf,
-    /// (mtime seconds, nanoseconds, size) of each file as last read.
-    cache: HashMap<PathBuf, ((i64, i64, u64), Arc<Note>)>,
+    cache: HashMap<PathBuf, Cached>,
 }
 
 impl Store {
@@ -51,8 +53,8 @@ impl Store {
         let mut seen = HashMap::new();
         let mut scan = Scan::default();
         let root = self.root.clone();
-        self.walk(&root, "", false, 0, &mut seen, &mut scan.notes, Some(&mut scan.books));
-        self.walk(&root.join(TRASH), "", true, 0, &mut seen, &mut scan.trash, None);
+        self.walk(&root, "", 0, &mut seen, &mut scan.notes, Some(&mut scan.books));
+        self.walk(&root.join(TRASH), "", 0, &mut seen, &mut scan.trash, None);
         self.cache = seen;
         scan.notes.sort_by(|a, b| b.pinned.cmp(&a.pinned).then(b.modified.cmp(&a.modified)).then(a.path.cmp(&b.path)));
         scan.trash.sort_by(|a, b| b.modified.cmp(&a.modified).then(a.path.cmp(&b.path)));
@@ -61,7 +63,7 @@ impl Store {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn walk(&self, dir: &Path, rel: &str, trash: bool, depth: usize, seen: &mut HashMap<PathBuf, ((i64, i64, u64), Arc<Note>)>, notes: &mut Vec<Arc<Note>>, mut books: Option<&mut Vec<String>>) {
+    fn walk(&self, dir: &Path, rel: &str, depth: usize, seen: &mut HashMap<PathBuf, Cached>, notes: &mut Vec<Arc<Note>>, mut books: Option<&mut Vec<String>>) {
         let Ok(entries) = fs::read_dir(dir) else { return };
         for e in entries.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
@@ -76,7 +78,7 @@ impl Store {
                     if let Some(b) = books.as_deref_mut() {
                         b.push(rel.clone());
                     }
-                    self.walk(&path, &rel, trash, depth + 1, seen, notes, books.as_deref_mut());
+                    self.walk(&path, &rel, depth + 1, seen, notes, books.as_deref_mut());
                 }
                 continue;
             }

@@ -362,7 +362,6 @@ impl Notes {
 
     /// What the folder's new list means for the open note.
     fn sync_doc(&mut self) {
-        let trashed = self.filter == Filter::Trash;
         let Some(d) = &mut self.doc else { return };
         let Some(path) = d.path.clone() else { return };
         if d.saving.is_some() || d.moving {
@@ -383,7 +382,6 @@ impl Notes {
             }
             None => self.doc = None,
         }
-        let _ = trashed;
     }
 
     fn apply(&mut self, e: Event) {
