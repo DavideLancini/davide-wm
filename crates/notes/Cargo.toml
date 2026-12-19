@@ -1,0 +1,10 @@
+[package]
+name = "notes"
+description = "notes back end: a folder of Markdown files (model, store, search, light Markdown layout) kept on a thread of its own"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libc.workspace = true
+unicode-width.workspace = true

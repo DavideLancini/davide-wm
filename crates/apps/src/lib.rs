@@ -28,6 +28,7 @@ pub mod files;
 pub mod glyphs;
 pub mod keyboard;
 pub mod mail;
+pub mod notes;
 pub mod textedit;
 pub mod tg;
 pub mod theme;

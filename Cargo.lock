@@ -152,6 +152,7 @@ dependencies = [
  "files",
  "libc",
  "mail",
+ "notes",
  "qrcode",
  "render",
  "tg",
@@ -2137,6 +2138,14 @@ dependencies = [
  "cfg-if",
  "cfg_aliases",
  "libc",
+]
+
+[[package]]
+name = "notes"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "unicode-width",
 ]
 
 [[package]]
