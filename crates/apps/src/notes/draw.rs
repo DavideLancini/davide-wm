@@ -304,7 +304,7 @@ pub fn draw(c: &mut Canvas, g: &mut Glyphs, app: &Notes, size: (i32, i32), focus
     };
     let hroom = (((l.buttons.last().map_or(hx + hw, |b| b.1 .0)) - hx - 2 * PAD) / cw).max(1) as usize;
     let (title, tcolor) = match &app.notice {
-        Some(n) => (n.clone(), theme::ERROR),
+        Some(n) => (n.clone(), SKIN.accent),
         None if d.meta.title.is_empty() => ("Nuova nota".to_string(), theme::DIM),
         None => (d.meta.title.clone(), theme::FG),
     };
