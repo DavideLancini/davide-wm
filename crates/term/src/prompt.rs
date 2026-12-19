@@ -7,7 +7,6 @@
 //! adds `;cmdline=<text>` to `D` for a command that ran.
 
 use crate::cell::{width, Cell};
-use crate::history::History;
 use crate::terminal::{Point, Terminal};
 
 /// Commands queued for the compositor at most.
@@ -80,14 +79,6 @@ impl Terminal {
     /// Command lines that finished since the last call, for the history.
     pub fn take_commands(&mut self) -> Vec<String> {
         std::mem::take(&mut self.commands)
-    }
-
-    /// What to draw after the cursor: the command line being typed and the
-    /// rest of the history's best match for it.
-    pub fn suggestion<'a>(&self, history: &'a History) -> Option<(InputLine, &'a str)> {
-        let line = self.input_line()?;
-        let rest = history.suggest(&line.text)?;
-        Some((line, rest))
     }
 
     /// The command line at the prompt, when the cursor is at its end: not

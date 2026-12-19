@@ -107,7 +107,13 @@ pub struct Terms {
     row: RefCell<Vec<term::Cell>>,
     /// Commands run, for suggestions; read when first needed.
     history: RefCell<Option<term::history::History>>,
+    completer: RefCell<term::complete::Completer>,
+    /// The last suggestion per window: text, cwd, history version, when,
+    /// and the result; it is looked up again after a second.
+    ghosts: RefCell<HashMap<u32, GhostKey>>,
 }
+
+type GhostKey = ((String, std::path::PathBuf, u64), Instant, Option<String>);
 
 /// Fds the event loop watches for the terminals.
 pub enum Fd {
@@ -151,6 +157,8 @@ impl Terms {
             batch: RefCell::new(Batch::default()),
             row: RefCell::new(Vec::new()),
             history: RefCell::new(None),
+            completer: RefCell::default(),
+            ghosts: RefCell::new(HashMap::new()),
         };
         let registry = t.new_id(&wl_registry::INTERFACE);
         t.send(Msg::new(1, wl_display::req::GET_REGISTRY).obj(registry));
@@ -655,27 +663,45 @@ impl Terms {
         }
     }
 
-    /// The history suggestion for window `i`'s command line, whole: what
-    /// is typed and what would follow.
+    /// The suggestion for window `i`'s command line, whole: what is typed
+    /// and what would follow (files, history, commands).
     fn suggestion(&self, i: usize) -> Option<(term::InputLine, String)> {
+        let w = &self.windows[i];
+        let line = w.engine.input_line().filter(|l| !l.text.is_empty())?;
+        let cwd = std::path::PathBuf::from(pty::cwd(w.pty.pid)?);
         let mut h = self.history.borrow_mut();
         let h = h.get_or_insert_with(shell::load_history);
-        let (line, rest) = self.windows[i].engine.suggestion(h)?;
-        Some((line, rest.to_string()))
+        let key = (line.text.clone(), cwd, h.version());
+        let mut ghosts = self.ghosts.borrow_mut();
+        if let Some((k, at, rest)) = ghosts.get(&w.surface) {
+            if *k == key && at.elapsed() < Duration::from_secs(1) {
+                return rest.clone().map(|r| (line, r));
+            }
+        }
+        let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+        let fallback = std::env::var("PATH").unwrap_or_default();
+        let path = if w.engine.shell_path().is_empty() { &fallback } else { w.engine.shell_path() };
+        let env = term::complete::Env { cwd: &key.1, home: &home, path, names: w.engine.shell_names() };
+        let rest = self.completer.borrow_mut().suggest(&line.text, &env, h);
+        if ghosts.len() > 64 {
+            ghosts.clear();
+        }
+        ghosts.insert(w.surface, (key, Instant::now(), rest.clone()));
+        rest.map(|r| (line, r))
     }
 
-    /// What a key types when it accepts the suggestion: Right, End and
-    /// Ctrl+F take all of it, Alt+Right one word.
+    /// What a key types when it accepts the suggestion: Tab, End and Ctrl+F
+    /// take all of it, Right and Alt+Right one word or path component.
     fn accepted(&self, i: usize, sym: u32, base: Option<u32>, m: term::Mods) -> Option<String> {
-        let all = match (sym, m) {
-            (0xff53, term::Mods { shift: false, ctrl: false, alt: false }) => true,
-            (0xff57, term::Mods { shift: false, ctrl: false, alt: false }) => true,
-            (0xff53, term::Mods { shift: false, ctrl: false, alt: true }) => false,
-            _ if base == Some(0x66) && m == (term::Mods { shift: false, ctrl: true, alt: false }) => true,
+        let none = term::Mods::default();
+        let all = match sym {
+            0xff09 | 0xff57 if m == none => true,
+            0xff53 if m == none || m == (term::Mods { alt: true, ..none }) => false,
+            _ if base == Some(0x66) && m == (term::Mods { ctrl: true, ..none }) => true,
             _ => return None,
         };
         let (_, rest) = self.suggestion(i)?;
-        Some(if all { rest } else { term::history::first_word(&rest).to_string() })
+        Some(if all { rest } else { term::complete::next_chunk(&rest).to_string() })
     }
 
     fn copy(&mut self, s: &mut State, i: usize) {
@@ -1167,6 +1193,8 @@ impl state::Persist for Terms {
             batch: RefCell::new(Batch::default()),
             row: RefCell::new(Vec::new()),
             history: RefCell::new(None),
+            completer: RefCell::default(),
+            ghosts: RefCell::new(HashMap::new()),
         };
         for (surface, xdg, toplevel) in stale {
             t.send(Msg::new(toplevel, xdg_toplevel::req::DESTROY));

@@ -217,6 +217,8 @@ pub struct Terminal {
     pub(crate) kbd: Vec<u8>,
     pub(crate) prompt: crate::prompt::Prompt,
     pub(crate) commands: Vec<String>,
+    pub(crate) shell_path: String,
+    pub(crate) shell_names: Vec<String>,
 }
 
 impl Terminal {
@@ -262,6 +264,8 @@ impl Terminal {
             kbd: Vec::new(),
             prompt: Default::default(),
             commands: Vec::new(),
+            shell_path: String::new(),
+            shell_names: Vec::new(),
         }
     }
 
@@ -307,6 +311,16 @@ impl Terminal {
     /// Working directory from OSC 7, percent-decoded path.
     pub fn cwd(&self) -> &str {
         &self.cwd
+    }
+
+    /// The shell's `$PATH` and the names it defines (aliases, functions,
+    /// builtins, keywords), as its hook reported them.
+    pub fn shell_path(&self) -> &str {
+        &self.shell_path
+    }
+
+    pub fn shell_names(&self) -> &[String] {
+        &self.shell_names
     }
 
     /// Bells rung since the last call.

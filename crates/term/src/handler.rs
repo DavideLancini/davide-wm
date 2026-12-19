@@ -229,6 +229,11 @@ impl Perform for Terminal {
                 self.cwd = percent_decode(path);
             }
             133 => self.prompt_mark(&text),
+            7770 => match text.split_once(';') {
+                Some(("p", path)) => self.shell_path = path.chars().take(MAX_TITLE).collect(),
+                Some(("n", names)) => self.shell_names = crate::complete::parse_names(names),
+                _ => {}
+            },
             8 => {
                 let (params, uri) = text.split_once(';').unwrap_or((&text, ""));
                 self.cur.pen.link = if uri.is_empty() {

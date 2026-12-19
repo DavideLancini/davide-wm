@@ -27,6 +27,17 @@ if [[ $- == *i* ]] && (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_
         else
             printf '\e]133;D;%s\a' "$st"
         fi
+        # What the terminal may suggest as a command: the PATH, and the shell's
+        # own names (rescanned only when the command could have changed them).
+        if [[ $PATH != "${__dwm_path-}" ]]; then
+            __dwm_path=$PATH
+            printf '\e]7770;p;%s\a' "$PATH"
+        fi
+        if [[ -z ${__dwm_ready-} || $__dwm_c == *alias* || $__dwm_c == *function* || $__dwm_c == *source* || $__dwm_c == *eval* || $__dwm_c == *unset* || $__dwm_c == '. '* || $__dwm_c == *'()'* ]]; then
+            local names
+            names=$(compgen -a -A function -b -k)
+            printf '\e]7770;n;%s\a' "${names//$'\n'/ }"
+        fi
         __dwm_ready=1
         __dwm_seen=$__dwm_n
         PS1=${PS1//"$__dwm_a"/}

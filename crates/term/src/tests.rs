@@ -757,15 +757,27 @@ fn finished_commands_are_queued() {
 #[test]
 fn prompt_state_survives_an_upgrade_and_old_blobs_load() {
     let mut t = term(20, 4);
-    feed(&mut t, &format!("{A}$ {B}ls"));
+    feed(&mut t, &format!("{A}$ {B}ls\x1b]7770;p;/usr/bin:/bin\x07\x1b]7770;n;ll la cd\x07"));
+    assert_eq!(t.shell_names(), ["cd", "la", "ll"]);
     let mut e = state::Enc::default();
     state::Persist::save(&t, &mut e);
     let mut d = state::Dec::new(&e.buf);
     let u: Terminal = state::Persist::load(&mut d).unwrap();
     assert_eq!(typed(&u).as_deref(), Some("ls"));
+    assert_eq!((u.shell_names(), u.shell_path()), (t.shell_names(), "/usr/bin:/bin"));
+    let mut names = state::Enc::default();
+    state::Persist::save(&(t.shell_path.clone(), t.shell_names.clone()), &mut names);
+    let v3 = e.buf[..e.buf.len() - names.buf.len()].to_vec();
+    let mut v3 = v3;
+    v3[0] = 3;
+    let mut d = state::Dec::new(&v3);
+    let u3: Terminal = state::Persist::load(&mut d).unwrap();
+    assert!(d.done());
+    assert_eq!(typed(&u3).as_deref(), Some("ls"));
+    assert!(u3.shell_names().is_empty());
     let mut tail = state::Enc::default();
     state::Persist::save(&(0u8, 0u64, 0usize), &mut tail);
-    let mut old = e.buf[..e.buf.len() - tail.buf.len()].to_vec();
+    let mut old = e.buf[..e.buf.len() - names.buf.len() - tail.buf.len()].to_vec();
     old[0] = 2;
     let mut d = state::Dec::new(&old);
     let v2: Terminal = state::Persist::load(&mut d).unwrap();
@@ -785,8 +797,12 @@ fn suggestions_are_clipped_to_the_row() {
 #[test]
 fn what_shows_when() {
     use crate::history::{parse_bash, History};
-    let h = History::from_sources([parse_bash("ls -la\nls -la\nls /tmp\nvim notes.txt\n", 1)]);
-    let shown = |t: &Terminal| t.suggestion(&h).map(|(l, r)| (l.col, l.row, r.to_string()));
+    let h = History::from_sources([parse_bash("ls -la\nls -la\nls --color\nvim notes.txt\n", 1)]);
+    let mut comp = crate::complete::Completer::default();
+    let dir = std::env::temp_dir().join(format!("davide-term-shows-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let env = crate::complete::Env { cwd: &dir, home: &dir, path: "", names: &[] };
+    let mut shown = |t: &Terminal| t.input_line().and_then(|l| comp.suggest(&l.text, &env, &h).map(|r| (l.col, l.row, r)));
     let mut t = term(30, 5);
     feed(&mut t, "ls");
     assert_eq!(shown(&t), None, "no prompt marks");
@@ -795,8 +811,8 @@ fn what_shows_when() {
     assert_eq!(shown(&t), None, "nothing typed");
     feed(&mut t, "l");
     assert_eq!(shown(&t), Some((3, 0, "s -la".into())));
-    feed(&mut t, "s /");
-    assert_eq!(shown(&t), Some((6, 0, "tmp".into())));
+    feed(&mut t, "s -");
+    assert_eq!(shown(&t), Some((6, 0, "la".into())));
     feed(&mut t, "x");
     assert_eq!(shown(&t), None, "no longer matches");
     feed(&mut t, "\x08\x08\x1b[K");
@@ -809,4 +825,5 @@ fn what_shows_when() {
     assert_eq!(shown(&t), None, "after Enter");
     feed(&mut t, &format!("\x1b]133;D;0\x07{A}$ {B}vi"));
     assert_eq!(shown(&t), Some((4, 1, "m notes.txt".into())));
+    let _ = std::fs::remove_dir_all(&dir);
 }

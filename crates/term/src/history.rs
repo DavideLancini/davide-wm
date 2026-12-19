@@ -111,6 +111,11 @@ impl History {
         History { entries, order }
     }
 
+    /// Changes whenever a run is recorded.
+    pub fn version(&self) -> u64 {
+        self.order
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -136,6 +141,11 @@ impl History {
         true
     }
 
+    /// How many runs were of lines containing `needle`.
+    pub fn mentions(&self, needle: &str) -> u64 {
+        self.entries.iter().filter(|e| e.line.contains(needle)).map(|e| e.count as u64).sum()
+    }
+
     /// What to add after `typed`: the rest of the most used command that
     /// starts with it (ties: the latest), never the line itself.
     pub fn suggest(&self, typed: &str) -> Option<&str> {
@@ -150,14 +160,6 @@ impl History {
             .max_by_key(|e| (e.count, e.last))
             .map(|e| &e.line[typed.len()..])
     }
-}
-
-/// The part of `rest` one word-wise accept takes: the spaces before the
-/// next word and the word.
-pub fn first_word(rest: &str) -> &str {
-    let after = rest.trim_start();
-    let word = after.find(char::is_whitespace).unwrap_or(after.len());
-    &rest[..rest.len() - after.len() + word]
 }
 
 #[cfg(test)]
@@ -253,15 +255,6 @@ mod tests {
         let c = parse_log(&l);
         assert_eq!(c["ls -l"], (2, (6, 1)));
         assert_eq!(c.len(), 1);
-    }
-
-    #[test]
-    fn words() {
-        assert_eq!(first_word(" commit -m x"), " commit");
-        assert_eq!(first_word("-la /tmp"), "-la");
-        assert_eq!(first_word("a"), "a");
-        assert_eq!(first_word("  "), "  ");
-        assert_eq!(first_word(""), "");
     }
 
     #[test]

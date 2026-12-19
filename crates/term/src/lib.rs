@@ -9,6 +9,7 @@
 //! typical shell line. The alternate screen is allocated only while shown.
 
 mod cell;
+pub mod complete;
 mod grid;
 mod handler;
 pub mod history;
