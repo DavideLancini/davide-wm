@@ -1,0 +1,10 @@
+[package]
+name = "tasks"
+description = "tasks back end: the to-do lists (model, iCalendar VTODO files, store, quick-add dates, sync interface) on a thread of its own"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+dbus.workspace = true
+libc.workspace = true
