@@ -18,6 +18,7 @@ fontdue = "0.9"
 ureq = { version = "2", default-features = false, features = ["tls", "json"] }
 config = { path = "crates/config" }
 contacts = { path = "crates/contacts" }
+tasks = { path = "crates/tasks" }
 notes = { path = "crates/notes" }
 dbus = { path = "crates/dbus" }
 jpeg = { path = "crates/jpeg" }

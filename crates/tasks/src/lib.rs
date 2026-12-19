@@ -48,6 +48,7 @@ const TICK: Duration = Duration::from_secs(20);
 const LATE: i64 = 600;
 
 /// What the window asks for.
+#[derive(Debug)]
 pub enum Cmd {
     /// A new task: its fields; the uid, times and order are made here.
     Add(Task),

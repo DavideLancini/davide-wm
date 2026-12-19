@@ -30,6 +30,7 @@ pub mod keyboard;
 pub mod mail;
 pub mod notes;
 pub mod textedit;
+pub mod tasks;
 pub mod tg;
 pub mod theme;
 pub mod wa;

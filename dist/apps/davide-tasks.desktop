@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Attività
+GenericName=To-do lists
+Comment=tasks, the to-do lists of the davide-wm session
+Exec=davide-tasks
+Terminal=false
+Categories=Office;ProjectManagement;
+StartupWMClass=davide-tasks

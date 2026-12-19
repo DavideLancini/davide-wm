@@ -155,6 +155,7 @@ dependencies = [
  "notes",
  "qrcode",
  "render",
+ "tasks",
  "tg",
  "ui",
  "unicode-width",
@@ -3316,6 +3317,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "tasks"
+version = "0.1.0"
+dependencies = [
+ "dbus",
+ "libc",
+]
+
+[[package]]
 name = "tcla"
 version = "0.1.0"
 
@@ -3325,14 +3334,6 @@ version = "0.1.0"
 dependencies = [
  "state",
  "unicode-width",
-]
-
-[[package]]
-name = "tasks"
-version = "0.1.0"
-dependencies = [
- "dbus",
- "libc",
 ]
 
 [[package]]
