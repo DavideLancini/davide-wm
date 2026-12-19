@@ -691,6 +691,26 @@ mod tests {
     }
 
     #[test]
+    fn the_thread_answers_over_the_pipe() {
+        let dir = temp("backend-thread");
+        let t = Tasks::start(dir.clone()).unwrap();
+        t.send(Cmd::Add(new("Dal thread")));
+        let mut seen = Vec::new();
+        for _ in 0..200 {
+            let mut fd = libc::pollfd { fd: t.fd(), events: libc::POLLIN, revents: 0 };
+            unsafe { libc::poll(&mut fd, 1, 50) };
+            seen.extend(t.take());
+            if seen.iter().any(|e| matches!(e, Event::State(s) if s.tasks.len() == 1)) {
+                break;
+            }
+        }
+        assert!(seen.iter().any(|e| matches!(e, Event::Saved(_))));
+        assert!(seen.iter().any(|e| matches!(e, Event::State(s) if s.tasks.len() == 1 && s.tasks[0].title == "Dal thread")));
+        drop(t);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn nothing_to_sync_is_said() {
         let mut r = Rig::new("nosync");
         r.run(Cmd::Sync, T0);
