@@ -184,7 +184,7 @@ pub fn layout(app: &Mail, (w, h): (i32, i32), (cw, ch): (i32, i32)) -> Layout {
         _ => Vec::new(),
     };
     let link = (rx + PAD, header_h + PAD + 2 * ch, 30 * cw, ch + 12);
-    let (entry_h, shown) = (2 * ch + 14, (list_h / (2 * ch + 14)).max(1) as usize);
+    let shown = (list_h / (2 * ch + 14)).max(1) as usize;
     let list_bar = (app.rows.len() > shown).then(|| {
         let n = app.rows.len() as i32;
         let top = app.list_top.min(app.rows.len() - 1) as i32;
