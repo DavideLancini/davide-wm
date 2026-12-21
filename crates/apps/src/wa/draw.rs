@@ -266,10 +266,19 @@ pub fn rows(msgs: &[Msg], ctx: &Ctx, group: bool, cols: usize, cell @ (cw, ch): 
     out
 }
 
-/// Index of the first row shown, for `n` rows in `view` with `scroll`
-/// rows hidden below.
-pub fn first_row(n: usize, view: usize, scroll: usize) -> usize {
-    n.saturating_sub(view + scroll)
+/// The rows of `n` that show in `view` when the content is `off` pixels
+/// above its place (the bottom row at the view's bottom): each with its top.
+/// A row may be cut by the view's edge.
+pub fn visible_rows(n: usize, view: Rect, ch: i32, off: i32) -> Vec<(usize, i32)> {
+    let ch = ch.max(1);
+    let kmin = n.saturating_sub(((view.3 + off).max(0) as usize).div_ceil(ch as usize));
+    let kmax = n.saturating_sub((off.max(0) / ch) as usize);
+    (kmin..kmax).map(|k| (k, view.1 + view.3 - (n - k) as i32 * ch + off)).collect()
+}
+
+/// The height of `n` rows less the view's: how far the content can be moved.
+pub fn rows_extent(n: usize, view_h: i32, ch: i32) -> f32 {
+    (n as i32 * ch - view_h).max(0) as f32
 }
 
 fn avatar(c: &mut Canvas, g: &mut Glyphs, name: &str, key: &str, (x, y, d): (i32, i32, i32), pic: Option<&Image>) {
@@ -433,19 +442,21 @@ fn draw_body(c: &mut Canvas, g: &mut Glyphs, wa: &Wa, size: (i32, i32), focused:
         glyph(c, g, WARN, (f.0 + f.2 - d - 3, f.1 + 2, d), d * 3 / 4, *colour);
     }
     let shown = wa.visible();
-    let entries = (l.list.3 / l.entry_h).max(1) as usize;
-    let top = wa.list_top.min(shown.len().saturating_sub(1));
-    for (k, chat) in shown.iter().enumerate().skip(top).take(entries + 1) {
-        let y = l.list.1 + (k - top) as i32 * l.entry_h;
-        let lit = match &wa.open {
-            Some(o) if wa.focus != Focus::Filter => *o == chat.id,
-            _ => k == wa.picked,
-        };
-        if lit {
-            c.fill_round(l.list.0 + 4, y + 2, l.list.2 - 8, l.entry_h - 4, RADIUS, corner::ALL, SKIN.selected);
+    let pos = wa.list_scroll.pos().round() as i32;
+    let first = (pos / l.entry_h).max(0) as usize;
+    c.with_clip(l.list, |c| {
+        for (k, chat) in shown.iter().enumerate().skip(first).take((l.list.3 / l.entry_h) as usize + 2) {
+            let y = l.list.1 + k as i32 * l.entry_h - pos;
+            let lit = match &wa.open {
+                Some(o) if wa.focus != Focus::Filter => *o == chat.id,
+                _ => k == wa.picked,
+            };
+            if lit {
+                c.fill_round(l.list.0 + 4, y + 2, l.list.2 - 8, l.entry_h - 4, RADIUS, corner::ALL, SKIN.selected);
+            }
+            entry(c, g, chat, (l.list.0, y, l.list.2, l.entry_h), now, wa.avatars.get(&chat.id).and_then(|p| p.as_deref()));
         }
-        entry(c, g, chat, (l.list.0, y, l.list.2, l.entry_h), now, wa.avatars.get(&chat.id).and_then(|p| p.as_deref()));
-    }
+    });
     if wa.chats.is_empty() {
         g.draw_text(c, (l.list.0 + PAD, l.list.1 + 4), "caricamento delle chat…", usize::MAX, theme::DIM, false);
     }
@@ -505,10 +516,11 @@ fn draw_body(c: &mut Canvas, g: &mut Glyphs, wa: &Wa, size: (i32, i32), focused:
     let cols = (vw / cw).max(1) as usize;
     let all = rows(&wa.msgs, &wa.ctx(), chat.group, cols, g.cell);
     let spans = wa.sel_spans();
-    let view = (vh / ch).max(0) as usize;
-    let first = first_row(all.len(), view, wa.scroll);
-    for (k, r) in all.iter().enumerate().skip(first).take(view) {
-        let y = vy + vh - (all.len().min(first + view) - k) as i32 * ch;
+    let off = wa.scroll.pos().round() as i32;
+    let in_view = visible_rows(all.len(), l.view, ch, off);
+    let mut inside = |c: &mut Canvas, g: &mut Glyphs| {
+    for &(k, y) in &in_view {
+        let r = &all[k];
         let x = vx + r.left as i32 * cw;
         let bw = r.width as i32 * cw;
         if r.day {
@@ -576,14 +588,12 @@ fn draw_body(c: &mut Canvas, g: &mut Glyphs, wa: &Wa, size: (i32, i32), focused:
     }
 
     // What lies over a picture: the play button of a video, "GIF", its length.
-    for (k, r) in all.iter().enumerate().skip(first).take(view) {
+    for &(k, y) in &in_view {
+        let r = &all[k];
         let Some((0, n, pw, ph)) = r.pic else { continue };
-        let y = vy + vh - (all.len().min(first + view) - k) as i32 * ch;
         let x = vx + r.left as i32 * cw + cw;
         let Some(shown) = wa.media.get(&wa.msgs[r.msg].id) else { continue };
-        if y < vy || y + n as i32 * ch > vy + vh {
-            continue;
-        }
+        let _ = n;
         use ::wa::media::Kind;
         match shown.info.kind {
             Kind::Video | Kind::Gif => {
@@ -599,6 +609,8 @@ fn draw_body(c: &mut Canvas, g: &mut Glyphs, wa: &Wa, size: (i32, i32), focused:
             _ => {}
         }
     }
+    };
+    c.with_clip(l.view, |c| inside(c, g));
 
     if wa.dropping {
         c.fill(vx, vy, vw, vh, [0.0, 0.0, 0.0, 0.7]);

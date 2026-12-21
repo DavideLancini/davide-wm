@@ -25,6 +25,7 @@ use wire::*;
 
 use crate::audio::{PlayEvent, Player, RecordEvent, Recorder};
 use crate::canvas::Canvas;
+use crate::chatui::{Scroller, FRAME};
 use crate::client::{Client, PasteKind, Program, State};
 use crate::glyphs::Glyphs;
 use crate::keyboard::mods;
@@ -354,7 +355,8 @@ pub struct Wa {
     /// The open chat's id and its latest messages.
     open: Option<String>,
     msgs: Vec<Message>,
-    list_top: usize,
+    /// The chat list's scroll, in pixels from its top.
+    list_scroll: Scroller,
     /// The folder shown: all, unread, groups, archived.
     folder: usize,
     filter: Editor,
@@ -362,7 +364,11 @@ pub struct Wa {
     picked: usize,
     focus: Focus,
     /// Rows of the messages hidden below the view.
-    scroll: usize,
+    /// The messages' scroll, in pixels up from the bottom.
+    scroll: Scroller,
+    /// What the messages' extent was and what the last message was, to keep
+    /// the view in place when content comes.
+    extent: (f32, String),
     /// How many messages were shown when older ones were last asked for.
     asked: Option<usize>,
     composer: Editor,
@@ -422,7 +428,7 @@ pub struct Wa {
 
 impl Default for Wa {
     fn default() -> Wa {
-        Wa { windows: Vec::new(), backend: None, step: Step::Starting, notice: None, failure: None, drafts: Vec::new(), held: None, ban: None, sending: Vec::new(), chats: Vec::new(), open: None, msgs: Vec::new(), list_top: 0, folder: 0, filter: Editor::new(), picked: 0, focus: Focus::Filter, scroll: 0, asked: None, composer: Editor::new(), active: false, typing: None, menu: None, media: HashMap::new(), acks: HashMap::new(), reactions: HashMap::new(), typing_in: HashMap::new(), online: HashMap::new(), replying: None, editing: None, forwarding: None, files: HashMap::new(), follow: HashMap::new(), fetching: HashSet::new(), fetch_failed: HashSet::new(), playing: None, player: None, recorder: None, recording: None, dropping: false, drop: None, emojis: None, stickers: None, sticker_pics: HashMap::new(), avatars: HashMap::new(), avatars_asked: HashSet::new(), sel: None, selecting: false, chooser: None, note: None, notices: Vec::new(), notified: Vec::new() }
+        Wa { windows: Vec::new(), backend: None, step: Step::Starting, notice: None, failure: None, drafts: Vec::new(), held: None, ban: None, sending: Vec::new(), chats: Vec::new(), open: None, msgs: Vec::new(), list_scroll: Scroller::new(), folder: 0, filter: Editor::new(), picked: 0, focus: Focus::Filter, scroll: Scroller::new(), extent: (0.0, String::new()), asked: None, composer: Editor::new(), active: false, typing: None, menu: None, media: HashMap::new(), acks: HashMap::new(), reactions: HashMap::new(), typing_in: HashMap::new(), online: HashMap::new(), replying: None, editing: None, forwarding: None, files: HashMap::new(), follow: HashMap::new(), fetching: HashSet::new(), fetch_failed: HashSet::new(), playing: None, player: None, recorder: None, recording: None, dropping: false, drop: None, emojis: None, stickers: None, sticker_pics: HashMap::new(), avatars: HashMap::new(), avatars_asked: HashSet::new(), sel: None, selecting: false, chooser: None, note: None, notices: Vec::new(), notified: Vec::new() }
     }
 }
 
@@ -660,7 +666,8 @@ impl Wa {
         self.open = Some(id.to_string());
         self.msgs.clear();
         self.reactions.clear();
-        self.scroll = 0;
+        self.scroll.set(0.0);
+        self.extent = (0.0, String::new());
         self.asked = None;
         (self.replying, self.editing, self.sel) = (None, None, None);
         self.composer = Editor::new();
@@ -684,7 +691,7 @@ impl Wa {
 
     fn set_folder(&mut self, k: usize) {
         self.folder = k;
-        self.list_top = 0;
+        self.list_scroll.set(0.0);
         self.picked = 0;
     }
 
@@ -780,7 +787,7 @@ impl Program for Wa {
     }
 
     fn wheel(c: &mut Client<Wa>, s: &mut State, i: usize, steps: i32) {
-        c.wa_wheel(s, i, steps);
+        c.wa_wheel_px(s, i, steps as f64, false);
     }
 
     fn pointer_left(c: &mut Client<Wa>) {
@@ -803,10 +810,20 @@ impl Program for Wa {
 
     /// Once a second while the indicator counts something down.
     fn tick_every(&self) -> Option<Duration> {
+        if self.scroll.moving() || self.list_scroll.moving() {
+            return Some(FRAME);
+        }
         self.timed().then_some(Duration::from_secs(1))
     }
 
+    fn wheel_px(c: &mut Client<Wa>, s: &mut State, i: usize, dy: f64, precise: bool) -> bool {
+        c.wa_wheel_px(s, i, dy, precise)
+    }
+
     fn tick(c: &mut Client<Wa>, s: &mut State) {
+        if c.app.scroll.moving() || c.app.list_scroll.moving() {
+            c.wa_glide(s);
+        }
         c.app.expire(Instant::now());
         if !c.app.windows.is_empty() {
             c.wa_damage(s, 0);
@@ -958,14 +975,14 @@ impl Client<Wa> {
         let (cw, ch) = self.cell();
         let t = &self.app;
         let shown = (l.list.3 / l.entry_h).max(1) as usize + 1;
-        let mut want: Vec<String> = t.visible().iter().skip(t.list_top).take(shown).map(|c| c.id.clone()).collect();
+        let first_entry = (t.list_scroll.pos() / l.entry_h as f32) as usize;
+        let mut want: Vec<String> = t.visible().iter().skip(first_entry).take(shown + 1).map(|c| c.id.clone()).collect();
         if let Some(chat) = t.chats.iter().find(|c| Some(&c.id) == t.open.as_ref()) {
             want.push(chat.id.clone());
             if chat.group {
                 let all = draw::rows(&t.msgs, &t.ctx(), true, (l.view.2 / cw).max(1) as usize, (cw, ch));
-                let view = (l.view.3 / ch).max(0) as usize;
-                let first = draw::first_row(all.len(), view, t.scroll);
-                want.extend(all.iter().skip(first).take(view).filter(|r| r.sender.is_some()).map(|r| t.msgs[r.msg].from.clone()));
+                let seen = draw::visible_rows(all.len(), l.view, ch, t.scroll.pos().round() as i32);
+                want.extend(seen.iter().map(|(k, _)| &all[*k]).filter(|r| r.sender.is_some()).map(|r| t.msgs[r.msg].from.clone()));
             }
         }
         let fresh: Vec<String> = want.into_iter().filter(|j| !j.is_empty() && !self.app.avatars_asked.contains(j)).collect();
@@ -979,22 +996,44 @@ impl Client<Wa> {
     /// The list scrolled so the chosen or open chat shows.
     fn wa_follow(&mut self, i: usize) {
         self.wa_avatars(i);
+        self.wa_scroll_limits(i);
         let l = self.wa_layout(i);
-        let shown = (l.list.3 / l.entry_h).max(1) as usize;
+        let eh = l.entry_h;
         let ids: Vec<String> = self.app.visible().iter().map(|c| c.id.clone()).collect();
         let t = &mut self.app;
         t.picked = t.picked.min(ids.len().saturating_sub(1));
-        t.list_top = t.list_top.min(ids.len().saturating_sub(1));
+        t.list_scroll.set_max((ids.len() as i32 * eh - l.list.3).max(0) as f32);
         let at = match (&t.open, t.focus) {
             (Some(o), Focus::Composer) => ids.iter().position(|i| i == o),
             _ => Some(t.picked),
         };
+        // The chosen or open chat comes into view, gliding.
         if let Some(at) = at {
-            if at < t.list_top {
-                t.list_top = at;
-            } else if at >= t.list_top + shown {
-                t.list_top = at + 1 - shown;
+            let (top, bottom) = ((at as i32 * eh) as f32, ((at as i32 + 1) * eh) as f32);
+            let (pos, view) = (t.list_scroll.target(), l.list.3 as f32);
+            if top < pos {
+                t.list_scroll.go_to(top);
+            } else if bottom > pos + view {
+                t.list_scroll.go_to(bottom - view);
             }
+        }
+    }
+
+    /// The messages' extent: set after what is shown changed; a message that
+    /// came while the view was scrolled up leaves it where it was.
+    fn wa_scroll_limits(&mut self, i: usize) {
+        let l = self.wa_layout(i);
+        let (cw, ch) = self.cell();
+        let t = &self.app;
+        let Some(chat) = t.chats.iter().find(|c| Some(&c.id) == t.open.as_ref()) else { return };
+        let n = draw::rows(&t.msgs, &t.ctx(), chat.group, (l.view.2 / cw).max(1) as usize, (cw, ch)).len();
+        let total = (n as i32 * ch) as f32;
+        let last = t.msgs.last().map(|m| m.id.clone()).unwrap_or_default();
+        let t = &mut self.app;
+        let (old_total, old_last) = std::mem::replace(&mut t.extent, (total, last.clone()));
+        t.scroll.set_max(draw::rows_extent(n, l.view.3, ch));
+        if last != old_last && total > old_total && old_total > 0.0 {
+            t.scroll.shift(total - old_total);
         }
     }
 
@@ -1205,7 +1244,7 @@ impl Client<Wa> {
                     if t.open.as_deref() == Some(chat.as_str()) {
                         // Older ones came in above: the view stays where it was.
                         if t.msgs.is_empty() {
-                            t.scroll = 0;
+                            t.scroll.set(0.0);
                         }
                         t.learn(&msgs);
                         t.msgs = msgs;
@@ -1229,9 +1268,6 @@ impl Client<Wa> {
                     }
                     t.learn(std::slice::from_ref(&m));
                     if t.open.as_deref() == Some(m.chat.as_str()) {
-                        if t.scroll > 0 {
-                            t.scroll += 1;
-                        }
                         let chat = m.chat.clone();
                         t.msgs.push(m);
                         if t.active {
@@ -1301,7 +1337,8 @@ impl Client<Wa> {
             }
             return self.wa_damage(s, i);
         }
-        let rows = (self.wa_layout(i).view.3 / self.cell().1).max(1) as usize;
+        let ch = self.cell().1;
+        let rows = (self.wa_layout(i).view.3 / ch).max(1) as usize;
         let t = &mut self.app;
         let mut cmds = Vec::new();
         let mut copy = None;
@@ -1392,10 +1429,10 @@ impl Client<Wa> {
                     t.focus = Focus::Filter;
                 }
                 key::PAGE_UP => {
-                    t.scroll += rows.saturating_sub(1);
+                    t.scroll.go_to(t.scroll.target() + rows.saturating_sub(1) as f32 * ch as f32);
                     older = true;
                 }
-                key::PAGE_DOWN => t.scroll = t.scroll.saturating_sub(rows.saturating_sub(1)),
+                key::PAGE_DOWN => t.scroll.go_to(t.scroll.target() - rows.saturating_sub(1) as f32 * ch as f32),
                 key::RETURN | key::KP_ENTER if !shift => {
                     let text = t.composer.text().trim().to_string();
                     if let (Some(chat), false) = (t.open.clone(), text.is_empty()) {
@@ -1404,7 +1441,7 @@ impl Client<Wa> {
                             None => cmds.push(Cmd::Send { chat, text, reply: t.replying.take() }),
                         }
                         t.composer = Editor::new();
-                        t.scroll = 0;
+                        t.scroll.go_to(0.0);
                         t.typing = None;
                     }
                 }
@@ -1444,17 +1481,11 @@ impl Client<Wa> {
     /// At the top of what is shown: the person scrolled there, so older
     /// messages are asked for (once for each amount shown).
     fn wa_older(&mut self, i: usize) {
-        let l = self.wa_layout(i);
-        let (cw, ch) = self.cell();
-        let t = &self.app;
-        let Some(chat) = t.open.clone() else { return };
-        let group = t.chats.iter().find(|c| c.id == chat).is_some_and(|c| c.group);
-        let all = draw::rows(&t.msgs, &t.ctx(), group, (l.view.2 / cw).max(1) as usize, (cw, ch)).len();
-        let view = (l.view.3 / ch).max(1) as usize;
-        let max = all.saturating_sub(view);
+        self.wa_scroll_limits(i);
+        let (_, ch) = self.cell();
         let t = &mut self.app;
-        t.scroll = t.scroll.min(max);
-        if t.scroll >= max && t.asked != Some(t.msgs.len()) {
+        let Some(chat) = t.open.clone() else { return };
+        if t.scroll.pos() >= t.scroll.max() - ch as f32 && t.asked != Some(t.msgs.len()) {
             t.asked = Some(t.msgs.len());
             let have = t.msgs.len();
             self.wa_send(Cmd::Older { chat, have });
@@ -1500,7 +1531,7 @@ impl Client<Wa> {
             self.app.menu = None;
             let l = self.wa_layout(i);
             if crate::chatui::contains(l.list, x, y) {
-                let k = self.app.list_top + ((y - l.list.1 as f64) / l.entry_h as f64) as usize;
+                let k = ((y - l.list.1 as f64 + self.app.list_scroll.pos().round() as f64) / l.entry_h as f64) as usize;
                 let chat = self.app.visible().get(k).map(|c| c.id.clone());
                 if let Some(chat) = chat {
                     let acts = self.app.chat_acts(&chat);
@@ -1617,7 +1648,7 @@ impl Client<Wa> {
                 return self.wa_damage(s, i);
             }
             if crate::chatui::contains(l.list, x, y) {
-                let k = self.app.list_top + ((y - l.list.1 as f64) / l.entry_h as f64) as usize;
+                let k = ((y - l.list.1 as f64 + self.app.list_scroll.pos().round() as f64) / l.entry_h as f64) as usize;
                 let id = self.app.visible().get(k).map(|c| c.id.clone());
                 if let Some(id) = id {
                     if let Some((chat, msg)) = self.app.forwarding.take() {
@@ -1649,7 +1680,7 @@ impl Client<Wa> {
                         }
                     }
                     self.app.composer = Editor::new();
-                    self.app.scroll = 0;
+                    self.app.scroll.go_to(0.0);
                     self.wa_resize_editor(i);
                 } else if on_action {
                     self.wa_record(false);
@@ -1705,10 +1736,10 @@ impl Client<Wa> {
             let l = self.wa_layout(i);
             // Dragging above or below the view scrolls it.
             if y < l.view.1 as f64 {
-                self.app.scroll += 1;
+                self.app.scroll.drag(6.0);
                 self.wa_older(i);
             } else if y > (l.view.1 + l.view.3) as f64 {
-                self.app.scroll = self.app.scroll.saturating_sub(1);
+                self.app.scroll.drag(-6.0);
             }
             let y = y.clamp(l.view.1 as f64 + 1.0, (l.view.1 + l.view.3) as f64 - 1.0);
             if let Some(hit) = self.wa_hit(i, x, y) {
@@ -1750,11 +1781,8 @@ impl Client<Wa> {
         let t = &self.app;
         let chat = t.chats.iter().find(|c| Some(&c.id) == t.open.as_ref())?;
         let all = draw::rows(&t.msgs, &t.ctx(), chat.group, (l.view.2 / cw).max(1) as usize, (cw, ch));
-        let view = (l.view.3 / ch).max(0) as usize;
-        let first = draw::first_row(all.len(), view, t.scroll);
-        let end = all.len().min(first + view);
-        let back = ((l.view.1 + l.view.3) as f64 - y) / ch as f64;
-        let k = end.checked_sub(back.ceil().max(1.0) as usize)?;
+        let seen = draw::visible_rows(all.len(), l.view, ch, t.scroll.pos().round() as i32);
+        let (k, _) = *seen.iter().find(|(_, top)| (*top as f64) <= y && y < (*top + ch) as f64)?;
         let r = all.get(k)?;
         if r.day {
             return None;
@@ -2009,9 +2037,8 @@ impl Client<Wa> {
         let t = &self.app;
         let Some(chat) = t.chats.iter().find(|c| Some(&c.id) == t.open.as_ref()) else { return };
         let all = draw::rows(&t.msgs, &t.ctx(), chat.group, (l.view.2 / cw).max(1) as usize, (cw, ch));
-        let view = (l.view.3 / ch).max(0) as usize;
-        let first = draw::first_row(all.len(), view, t.scroll);
-        let mut ids: Vec<String> = all.iter().skip(first).take(view).filter(|r| r.pic.is_some()).map(|r| t.msgs[r.msg].id.clone()).collect();
+        let seen = draw::visible_rows(all.len(), l.view, ch, t.scroll.pos().round() as i32);
+        let mut ids: Vec<String> = seen.iter().map(|(k, _)| &all[*k]).filter(|r| r.pic.is_some()).map(|r| t.msgs[r.msg].id.clone()).collect();
         ids.dedup();
         let chat_id = chat.id.clone();
         let mut shown = Vec::new();
@@ -2108,23 +2135,39 @@ impl Client<Wa> {
         }
     }
 
-    pub(crate) fn wa_wheel(&mut self, s: &mut State, i: usize, steps: i32) {
+    /// The wheel or the touchpad over the list or the messages: whole notches
+    /// glide, fingers on a touchpad move the view as they move.
+    pub(crate) fn wa_wheel_px(&mut self, s: &mut State, i: usize, dy: f64, precise: bool) -> bool {
         let (x, y) = self.mouse.pos;
         let l = self.wa_layout(i);
+        let (_, ch) = self.cell();
         if crate::chatui::contains(l.list, x, y) {
-            let max = self.app.visible().len().saturating_sub(1);
-            self.app.list_top = (self.app.list_top as isize + steps as isize * 3).clamp(0, max as isize) as usize;
-            self.wa_avatars(i);
+            self.app.list_scroll.wheel(dy, precise, l.entry_h as f32 * 1.5);
         } else if crate::chatui::contains(l.view, x, y) {
-            let t = &mut self.app;
-            t.scroll = (t.scroll as isize - steps as isize * 3).max(0) as usize;
+            self.wa_scroll_limits(i);
+            // Down is forward, toward the newest: the origin is the bottom.
+            self.app.scroll.wheel(-dy, precise, 3.0 * ch as f32);
             self.wa_older(i);
-            self.wa_stickers(i);
-            self.wa_avatars(i);
         } else {
-            return;
+            return false;
         }
+        self.wa_stickers(i);
+        self.wa_avatars(i);
         self.wa_damage(s, i);
+        true
+    }
+
+    /// The glide's frame: both views move on, and what came into view is asked for.
+    pub(crate) fn wa_glide(&mut self, s: &mut State) {
+        let moved = self.app.scroll.step(FRAME) | self.app.list_scroll.step(FRAME);
+        if let Some(i) = (!self.app.windows.is_empty()).then_some(0) {
+            if moved || self.app.scroll.moving() || self.app.list_scroll.moving() {
+                self.wa_older(i);
+                self.wa_stickers(i);
+                self.wa_avatars(i);
+            }
+            self.wa_damage(s, i);
+        }
     }
 
     pub(crate) fn draw_wa(&self, c: &mut Canvas, surface: u32, focused: bool) {
@@ -2169,6 +2212,23 @@ mod tests {
         (w.open, w.active) = (Some("1@s.whatsapp.net".into()), true);
         w.announce(&msg("e", "1@s.whatsapp.net", "1@s.whatsapp.net", "Anna", now, "visto", false), now);
         assert_eq!(shown(&w), 1);
+    }
+
+    #[test]
+    fn rows_show_at_a_pixel_offset_with_the_edge_rows_partly() {
+        let view = (0, 100, 200, 100);
+        // At rest: the last four rows of ten, 25 px each.
+        let at_rest = draw::visible_rows(10, view, 25, 0);
+        assert_eq!(at_rest, vec![(6, 100), (7, 125), (8, 150), (9, 175)]);
+        // Half a row up: the one above shows by half, the last by half too.
+        let half = draw::visible_rows(10, view, 25, 12);
+        assert_eq!(half.first(), Some(&(5, 87)));
+        assert_eq!(half.last(), Some(&(9, 187)));
+        assert_eq!(half.len(), 5);
+        // Few rows: they sit at the bottom.
+        assert_eq!(draw::visible_rows(2, view, 25, 0), vec![(0, 150), (1, 175)]);
+        assert_eq!(draw::rows_extent(10, 100, 25), 150.0);
+        assert_eq!(draw::rows_extent(2, 100, 25), 0.0);
     }
 
     #[test]
@@ -2240,7 +2300,7 @@ mod tests {
             msg("3", group, "39333000@s.whatsapp.net", "", now - 3650, "Io ci sono 👍", true),
             msg("4", group, "39333111@s.whatsapp.net", "Anna", now - 3600, "Anch'io", false),
         ];
-        let shots = [("wa-qr", Step::Qr("2@abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ,kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk,yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy,1".into())), ("wa-chats", Step::Ready), ("wa-group", Step::Ready), ("wa-limit", Step::Ready), ("wa-fault", Step::Ready), ("wa-menu", Step::Ready), ("wa-media", Step::Ready), ("wa-rec", Step::Ready), ("wa-panels", Step::Ready)];
+        let shots = [("wa-qr", Step::Qr("2@abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ,kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk,yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy,1".into())), ("wa-chats", Step::Ready), ("wa-group", Step::Ready), ("wa-limit", Step::Ready), ("wa-fault", Step::Ready), ("wa-menu", Step::Ready), ("wa-media", Step::Ready), ("wa-rec", Step::Ready), ("wa-panels", Step::Ready), ("wa-half", Step::Ready)];
         let mut gpu = render::Renderer::new("/dev/dri/renderD128").ok();
         let mut shapes = ui::Shapes::new();
         for (name, step) in shots {
@@ -2254,6 +2314,18 @@ mod tests {
             a.app.stickers = None;
             a.app.recording = (name == "wa-rec").then(|| (group.to_string(), 7.0, 0.5));
             a.app.dropping = name == "wa-rec";
+            a.app.scroll = Scroller::new();
+            a.app.list_scroll = Scroller::new();
+            if name == "wa-half" {
+                a.app.open = Some(group.into());
+                a.app.focus = Focus::Composer;
+                let ch = a.cell().1 as f32;
+                a.app.msgs = msgs.clone();
+                a.app.scroll.set_max(100.0 * ch);
+                a.app.scroll.set(1.5 * ch);
+                a.app.list_scroll.set_max(300.0);
+                a.app.list_scroll.set(30.0);
+            }
             if name == "wa-panels" {
                 a.app.open = Some(group.into());
                 a.app.msgs = msgs.clone();
@@ -2315,7 +2387,7 @@ mod tests {
                 a.app.sel = Some(Sel { anchor: ("m6".into(), 3), head: ("m6".into(), 14) });
                 a.app.note = Some("scarico il file…".into());
             }
-            if name.starts_with("wa-") && !["wa-qr", "wa-chats", "wa-media", "wa-rec", "wa-panels"].contains(&name) {
+            if name.starts_with("wa-") && !["wa-qr", "wa-chats", "wa-media", "wa-rec", "wa-panels", "wa-half"].contains(&name) {
                 a.app.open = Some(group.into());
                 a.app.msgs = msgs.clone();
                 a.app.focus = Focus::Composer;

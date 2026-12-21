@@ -37,6 +37,8 @@ Sending was checked on the real account on 2026-12-17 (the log showed verdict No
 
 23. Profile pictures: in a few minutes the chats in view get their pictures (slowly, one every couple of seconds; `wa.log` has `avatar … found/none/hidden`); `avatars/` holds them. Photos in view appear without a click; old photos (stored before this) show only after opening the chat, once, when the phone sends the latest 50 messages again (`msg wa-check` first line about media says how many are affected).
 
+24. Scrolling: the wheel glides in short steps; two fingers on the touchpad move the list or the messages exactly as far as the fingers go; the rows at the edges are cut, not jumped; when a message arrives while you read older ones the view does not move; Page Up/Down glide; selecting with the mouse beyond the view scrolls.
+
 If something does not work, `~/.local/share/davide-apps/wa/wa.log` says what was asked, what the governor and the library answered and how long it took (no message texts).
 
 Known gaps: media (shown as 📷 Foto, 🎤 Messaggio vocale…), replies, reactions, voice, calls, group members, notifications, the profile pictures.
