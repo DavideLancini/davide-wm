@@ -112,3 +112,230 @@ pub fn glyph(c: &mut Canvas, g: &mut Glyphs, ch: char, (x, y, d): (i32, i32, i32
         c.mask(x + (d - size) / 2, y + (d - size) / 2, &m, color);
     }
 }
+
+// ---- smooth scrolling ------------------------------------------------------
+
+/// How long a wheel notch takes to settle, in milliseconds.
+pub const SETTLE_MS: f32 = 120.0;
+/// The time constant of the glide: the distance left shrinks by 1/e in
+/// this long (about a quarter of the settling time).
+const TAU_MS: f32 = SETTLE_MS / 4.0;
+/// Less than this many pixels from the target, the glide is over.
+const REST: f32 = 0.5;
+/// How often the app's timer ticks while a view moves (a frame at 60 Hz).
+pub const FRAME: std::time::Duration = std::time::Duration::from_millis(16);
+
+/// A scroll position in pixels that glides to where it was sent. Positions
+/// run from 0 (the view's origin: the top of a list, the newest message of a
+/// chat) up to `max` (content minus view); "forward" is away from the origin.
+///
+/// How an app uses it: `set_max` whenever the content or the view changes
+/// size; `wheel` (or `notch` / `drag`) from `Program::wheel_px`; `go_to` to
+/// bring something into view (animated) or `set` (at once); `shift` when
+/// content is inserted between the origin and the view (a new message while
+/// scrolled away from the bottom); `step` from the timer's tick, which stays
+/// armed (`FRAME`) only while `moving()`; draw with `pos()` (round it for
+/// the pixel offset; the part below a row is the partial row to clip).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Scroller {
+    pos: f32,
+    target: f32,
+    max: f32,
+}
+
+impl Scroller {
+    pub const fn new() -> Scroller {
+        Scroller { pos: 0.0, target: 0.0, max: 0.0 }
+    }
+
+    /// Where the view is now, in pixels from the origin.
+    pub fn pos(&self) -> f32 {
+        self.pos
+    }
+
+    /// Where it is going.
+    pub fn target(&self) -> f32 {
+        self.target
+    }
+
+    pub fn max(&self) -> f32 {
+        self.max
+    }
+
+    /// The content's extent changed: `max` is content minus view (0 when it
+    /// fits). The position and the target are kept inside.
+    pub fn set_max(&mut self, max: f32) {
+        self.max = max.max(0.0);
+        self.pos = self.pos.clamp(0.0, self.max);
+        self.target = self.target.clamp(0.0, self.max);
+    }
+
+    /// Moves the target by `notches` wheel notches of `step` pixels each
+    /// (negative: toward the origin); the view glides there. Notches in a
+    /// row add up before the glide ends.
+    pub fn notch(&mut self, notches: f32, step: f32) {
+        self.target = (self.target + notches * step).clamp(0.0, self.max);
+    }
+
+    /// Moves the view by `px` at once and stops it there: a touchpad's
+    /// fingers, which must not lag.
+    pub fn drag(&mut self, px: f32) {
+        self.pos = (self.pos + px).clamp(0.0, self.max);
+        self.target = self.pos;
+    }
+
+    /// What `Program::wheel_px` gets: `dy` (positive: forward) in pixels
+    /// when `precise`, else in notches of `step` pixels.
+    pub fn wheel(&mut self, dy: f64, precise: bool, step: f32) {
+        if precise {
+            self.drag(dy as f32);
+        } else {
+            self.notch(dy as f32, step);
+        }
+    }
+
+    /// Glides to `pos`.
+    pub fn go_to(&mut self, pos: f32) {
+        self.target = pos.clamp(0.0, self.max);
+    }
+
+    /// Jumps to `pos`.
+    pub fn set(&mut self, pos: f32) {
+        self.pos = pos.clamp(0.0, self.max);
+        self.target = self.pos;
+    }
+
+    /// `px` of content appeared between the origin and the view: the view
+    /// moves by as much, so that what it shows stays where it is. (With the
+    /// origin at the bottom, that is a new message while scrolled up; with
+    /// it at the top, older entries loaded above.) Call after `set_max`.
+    pub fn shift(&mut self, px: f32) {
+        self.pos = (self.pos + px).clamp(0.0, self.max);
+        self.target = (self.target + px).clamp(0.0, self.max);
+    }
+
+    /// At the origin and going nowhere else: a view that follows new content.
+    pub fn at_origin(&self) -> bool {
+        self.pos < REST && self.target < REST
+    }
+
+    /// Still gliding.
+    pub fn moving(&self) -> bool {
+        (self.target - self.pos).abs() >= REST
+    }
+
+    /// Advances the glide by `dt`; true while it still moves (the caller
+    /// redraws, and ticks again).
+    pub fn step(&mut self, dt: std::time::Duration) -> bool {
+        let gap = self.target - self.pos;
+        if gap.abs() < REST {
+            self.pos = self.target;
+            return false;
+        }
+        self.pos += gap * (1.0 - (-(dt.as_secs_f32() * 1000.0) / TAU_MS).exp());
+        if (self.target - self.pos).abs() < REST {
+            self.pos = self.target;
+            return false;
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod scroller_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn run(s: &mut Scroller, ms: u64) -> usize {
+        let mut frames = 0;
+        for _ in 0..ms / 16 {
+            frames += 1;
+            if !s.step(FRAME) {
+                break;
+            }
+        }
+        frames
+    }
+
+    #[test]
+    fn a_notch_glides_and_settles_in_about_the_set_time() {
+        let mut s = Scroller::new();
+        s.set_max(1000.0);
+        s.wheel(3.0, false, 20.0);
+        assert_eq!((s.pos(), s.target()), (0.0, 60.0));
+        assert!(s.step(FRAME) && s.pos() > 0.0 && s.pos() < 60.0);
+        let frames = run(&mut s, 400);
+        assert_eq!(s.pos(), 60.0);
+        assert!(!s.moving());
+        // 120 ms is about eight frames; allow a few more for the tail.
+        assert!((6..=16).contains(&frames), "{frames} frames");
+    }
+
+    #[test]
+    fn notches_in_a_row_add_up() {
+        let mut s = Scroller::new();
+        s.set_max(1000.0);
+        s.wheel(1.0, false, 50.0);
+        s.step(FRAME);
+        s.wheel(1.0, false, 50.0);
+        assert_eq!(s.target(), 100.0);
+        run(&mut s, 600);
+        assert_eq!(s.pos(), 100.0);
+    }
+
+    #[test]
+    fn a_touchpad_is_followed_one_to_one() {
+        let mut s = Scroller::new();
+        s.set_max(1000.0);
+        s.wheel(7.5, true, 50.0);
+        assert_eq!((s.pos(), s.target(), s.moving()), (7.5, 7.5, false));
+        s.wheel(-2.5, true, 50.0);
+        assert_eq!(s.pos(), 5.0);
+    }
+
+    #[test]
+    fn it_stops_at_both_ends_without_overshooting() {
+        let mut s = Scroller::new();
+        s.set_max(100.0);
+        s.wheel(-5.0, false, 50.0);
+        assert_eq!(s.target(), 0.0);
+        s.wheel(50.0, false, 50.0);
+        assert_eq!(s.target(), 100.0);
+        for _ in 0..200 {
+            s.step(FRAME);
+            assert!(s.pos() <= 100.0);
+        }
+        assert_eq!(s.pos(), 100.0);
+        s.drag(500.0);
+        assert_eq!(s.pos(), 100.0);
+        s.set_max(40.0);
+        assert_eq!((s.pos(), s.target()), (40.0, 40.0));
+    }
+
+    #[test]
+    fn content_inserted_before_the_view_keeps_it_still() {
+        let mut s = Scroller::new();
+        s.set_max(500.0);
+        s.set(200.0);
+        assert!(!s.at_origin());
+        s.set_max(548.0);
+        s.shift(48.0);
+        assert_eq!(s.pos(), 248.0);
+        let mut bottom = Scroller::new();
+        bottom.set_max(500.0);
+        assert!(bottom.at_origin());
+    }
+
+    #[test]
+    fn go_to_glides_and_set_jumps() {
+        let mut s = Scroller::new();
+        s.set_max(500.0);
+        s.go_to(300.0);
+        assert!(s.moving() && s.pos() == 0.0);
+        s.set(10.0);
+        assert!(!s.moving());
+        s.go_to(1e9);
+        assert_eq!(s.target(), 500.0);
+        assert!(!s.step(Duration::from_secs(5)) && s.pos() == 500.0);
+    }
+}

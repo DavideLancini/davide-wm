@@ -1984,6 +1984,7 @@ impl App {
             }
             Event::PointerButton(b, p) => seat::pointer_button(&mut self.state, b, p),
             Event::PointerAxis(a, v) => seat::pointer_axis(&mut self.state, a, v),
+            Event::PointerAxisSource(src) => seat::set_axis_source(src),
             Event::Key(k, p) => self.key(k, p),
             Event::KeyboardLeave => {
                 self.state.keyboard.reset();

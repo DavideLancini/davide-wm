@@ -26,6 +26,9 @@ pub struct Canvas<'a> {
     target: Target<'a>,
     w: i32,
     h: i32,
+    /// Drawing is limited to this box (x0, y0, x1, y1): the canvas, or what
+    /// `with_clip` set.
+    bounds: (i32, i32, i32, i32),
 }
 
 fn pack(c: Color) -> u32 {
@@ -44,18 +47,36 @@ fn blend(dst: u32, src: u32, a: u32) -> u32 {
 
 impl<'a> Canvas<'a> {
     pub fn new(px: &'a mut [u32], w: i32, h: i32) -> Canvas<'a> {
-        Canvas { target: Target::Pixels(px), w, h }
+        Canvas { target: Target::Pixels(px), w, h, bounds: (0, 0, w, h) }
     }
 
     /// A canvas of `w`×`h` on the GPU: a brush of that size.
     pub fn gpu(brush: ui::Brush<'a>, w: i32, h: i32) -> Canvas<'a> {
-        Canvas { target: Target::Gpu(brush), w, h }
+        Canvas { target: Target::Gpu(brush), w, h, bounds: (0, 0, w, h) }
     }
 
-    /// The part of a rectangle inside the canvas.
+    /// The part of a rectangle inside the canvas (and the clip in force).
     fn clip(&self, x: i32, y: i32, w: i32, h: i32) -> Option<(i32, i32, i32, i32)> {
-        let (x0, y0, x1, y1) = (x.max(0), y.max(0), (x + w).min(self.w), (y + h).min(self.h));
+        let b = self.bounds;
+        let (x0, y0, x1, y1) = (x.max(b.0), y.max(b.1), (x + w).min(b.2), (y + h).min(b.3));
         (x1 > x0 && y1 > y0).then_some((x0, y0, x1, y1))
+    }
+
+    /// Runs `f` with drawing limited to `rect` (x, y, w, h), inside any clip
+    /// already in force: what `f` draws across its edges is cut there, on
+    /// the CPU and on the GPU alike (a row half out of a scrolled view).
+    pub fn with_clip(&mut self, (x, y, w, h): (i32, i32, i32, i32), f: impl FnOnce(&mut Canvas)) {
+        let old = self.bounds;
+        self.bounds = (x.max(old.0), y.max(old.1), (x + w).min(old.2), (y + h).min(old.3));
+        let b = self.bounds;
+        if let Target::Gpu(g) = &mut self.target {
+            g.clip(Some((b.0, b.1, (b.2 - b.0).max(0), (b.3 - b.1).max(0))));
+        }
+        f(self);
+        self.bounds = old;
+        if let Target::Gpu(g) = &mut self.target {
+            g.clip(Some((old.0, old.1, old.2 - old.0, old.3 - old.1)));
+        }
     }
 
     pub fn fill(&mut self, x: i32, y: i32, w: i32, h: i32, c: Color) {
@@ -240,6 +261,15 @@ mod tests {
         c.image_in(135, 60, 60, 50, photo, (150, 70, 30, 30));
         c.disc(140, 62, 40, Some(photo), [0.5, 0.5, 0.5, 1.0]);
         c.disc(100, 100, 16, None, [0.9, 0.2, 0.9, 1.0]);
+        // Shapes across the edge of a clip are cut there.
+        c.with_clip((120, 90, 60, 24), |c| {
+            c.fill(110, 80, 90, 50, [0.2, 0.2, 0.9, 1.0]);
+            c.fill_round(115, 84, 80, 40, 12, corner::ALL, [0.9, 0.5, 0.1, 1.0]);
+            c.mask(125, 95, mask, [1.0, 1.0, 1.0, 1.0]);
+            c.disc(150, 80, 30, Some(photo), [0.5, 0.5, 0.5, 1.0]);
+            c.image(120, 100, 70, 30, photo);
+        });
+        c.fill(0, 118, 200, 2, [0.1, 0.12, 0.2, 1.0]);
     }
 
     /// The GPU canvas draws what the CPU one does: the same shapes, the edges
@@ -286,6 +316,13 @@ mod tests {
         assert!(big * 50 < total, "{big} of {total} pixels differ a lot");
         let flat = |x: usize, y: usize| &gpu[(y * w as usize + x) * 4..][..3];
         let near = |got: &[u8], want: [i32; 3]| got.iter().zip(want).all(|(g, w)| (*g as i32 - w).abs() <= 2);
+        // Outside the clip nothing was drawn by the shapes that crossed it.
+        for (x, y) in [(150, 88), (150, 115), (118, 100), (182, 100)] {
+            let px = cpu[y * w as usize + x];
+            let (g, c) = (flat(x, y), [(px >> 16 & 0xff) as i32, (px >> 8 & 0xff) as i32, (px & 0xff) as i32]);
+            assert!(near(g, c) || (0..3).all(|k| (g[k] as i32 - c[k]).abs() < 4), "outside the clip at {x},{y}: {g:?} {c:?}");
+        }
+
         assert!(near(flat(12, 12), [204, 77, 77]), "a flat rectangle: {:?}", flat(12, 12));
         assert!(near(flat(120, 30), [77, 179, 102]), "inside a rounded one: {:?}", flat(120, 30));
         shapes.release(&mut r);

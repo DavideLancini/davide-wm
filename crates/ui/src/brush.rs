@@ -97,6 +97,9 @@ pub struct Brush<'a> {
     oy: i32,
     w: i32,
     h: i32,
+    /// What drawing is restricted to (canvas coordinates): all of it, or
+    /// what `clip` set.
+    area: (i32, i32, i32, i32),
 }
 
 /// A colour as straight RGBA, 0–1.
@@ -117,7 +120,20 @@ impl<'a> Brush<'a> {
         g.sweep(r);
         g.batch.clear();
         r.clip(Some(Quad { x: ox as f32, y: oy as f32, w: w as f32, h: h as f32 }));
-        Brush { r, g, ox, oy, w, h }
+        Brush { r, g, ox, oy, w, h, area: (0, 0, w, h) }
+    }
+
+    /// Restricts drawing to `area` (x, y, w, h of the canvas) until the next
+    /// call; `None` lifts it. What is batched is drawn first, under the old one.
+    pub fn clip(&mut self, area: Option<(i32, i32, i32, i32)>) {
+        self.flush();
+        self.area = area.map_or((0, 0, self.w, self.h), |(x, y, w, h)| {
+            let (x0, y0, x1, y1) = (x.max(0), y.max(0), (x + w).min(self.w), (y + h).min(self.h));
+            (x0, y0, (x1 - x0).max(0), (y1 - y0).max(0))
+        });
+        let a = self.area;
+        let q = self.quad(a.0, a.1, a.2, a.3);
+        self.r.clip(Some(q));
     }
 
     fn quad(&self, x: i32, y: i32, w: i32, h: i32) -> Quad {
@@ -195,8 +211,8 @@ impl<'a> Brush<'a> {
     /// (x, y, w, h of the canvas).
     pub fn image(&mut self, x: i32, y: i32, w: i32, h: i32, pic: Picture, clip: (i32, i32, i32, i32)) {
         self.flush();
-        let (cx0, cy0) = (clip.0.max(0), clip.1.max(0));
-        let (cx1, cy1) = ((clip.0 + clip.2).min(self.w), (clip.1 + clip.3).min(self.h));
+        let (cx0, cy0) = (clip.0.max(self.area.0), clip.1.max(self.area.1));
+        let (cx1, cy1) = ((clip.0 + clip.2).min(self.area.0 + self.area.2), (clip.1 + clip.3).min(self.area.1 + self.area.3));
         if cx1 <= cx0 || cy1 <= cy0 {
             return;
         }
@@ -207,7 +223,9 @@ impl<'a> Brush<'a> {
         if let Some(p) = self.g.images.get(&pic.id) {
             self.r.shape(q, [0.0; 4], [1.0; 4], Some((&p.tex, [0.0, 0.0, 1.0, 1.0])));
         }
-        self.r.clip(Some(Quad { x: self.ox as f32, y: self.oy as f32, w: self.w as f32, h: self.h as f32 }));
+        let a = self.area;
+        let back = self.quad(a.0, a.1, a.2, a.3);
+        self.r.clip(Some(back));
     }
 
     /// A circle of diameter `d` at (x, y): the middle square of `pic`, or

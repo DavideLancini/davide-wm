@@ -20,6 +20,8 @@ pub enum Event {
     PointerMotionRelative(f64, f64),
     PointerButton(u32, bool),
     PointerAxis(u32, f64),
+    /// Where the next `PointerAxis` events come from (`wl_pointer` axis_source: wheel, finger, continuous).
+    PointerAxisSource(u32),
     Key(u32, bool),
     KeyboardLeave,
     /// true when the lid closes.

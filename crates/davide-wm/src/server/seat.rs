@@ -336,13 +336,33 @@ pub fn pointer_button(s: &mut State, button: u32, pressed: bool) {
     pointer_frame(s, k.client);
 }
 
+/// Where the scroll events being forwarded come from, as `wl_pointer`'s
+/// axis_source; `NO_SOURCE` when the backend does not say.
+static AXIS_SOURCE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(NO_SOURCE);
+const NO_SOURCE: u32 = u32::MAX;
+
+pub fn set_axis_source(source: u32) {
+    AXIS_SOURCE.store(source, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub fn pointer_axis(s: &mut State, axis: u32, value: f64) {
     if s.drag.is_some() {
         return;
     }
     let Some(k) = s.pointer.focus else { return };
     let time = s.time_ms();
-    for (p, _) in s.objects_of(k.client, Kind::Pointer) {
+    let source = AXIS_SOURCE.load(std::sync::atomic::Ordering::Relaxed);
+    for (p, version) in s.objects_of(k.client, Kind::Pointer) {
+        // From version 5 on, clients that want to tell a wheel's notches
+        // from a touchpad's smooth movement are told which it is; a finger
+        // lifting is a zero (libinput's way) that becomes axis_stop.
+        if version >= 5 && source != NO_SOURCE {
+            s.send(k.client, Msg::new(p, wl_pointer::evt::AXIS_SOURCE).uint(source));
+            if source == 1 && value == 0.0 {
+                s.send(k.client, Msg::new(p, wl_pointer::evt::AXIS_STOP).uint(time).uint(axis));
+                continue;
+            }
+        }
         s.send(k.client, Msg::new(p, wl_pointer::evt::AXIS).uint(time).uint(axis).fixed(value));
     }
     pointer_frame(s, k.client);

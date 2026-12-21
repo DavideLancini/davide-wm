@@ -132,6 +132,11 @@ impl Input {
                     }
                     kind @ (li::EVENT_POINTER_SCROLL_WHEEL | li::EVENT_POINTER_SCROLL_FINGER | li::EVENT_POINTER_SCROLL_CONTINUOUS) => {
                         let p = li::libinput_event_get_pointer_event(ev);
+                        out.push(Event::PointerAxisSource(match kind {
+                            li::EVENT_POINTER_SCROLL_WHEEL => 0,
+                            li::EVENT_POINTER_SCROLL_FINGER => 1,
+                            _ => 2,
+                        }));
                         for (axis, wl_axis) in [(li::POINTER_AXIS_SCROLL_VERTICAL, 0), (li::POINTER_AXIS_SCROLL_HORIZONTAL, 1)] {
                             if li::libinput_event_pointer_has_axis(p, axis) != 0 {
                                 let mut v = li::libinput_event_pointer_get_scroll_value(p, axis);

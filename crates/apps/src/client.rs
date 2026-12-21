@@ -67,6 +67,15 @@ pub trait Program: Sized + 'static {
     fn button(c: &mut Client<Self>, s: &mut State, i: usize, button: u32, pressed: bool);
     fn motion(c: &mut Client<Self>, s: &mut State, i: usize);
     fn wheel(c: &mut Client<Self>, s: &mut State, i: usize, steps: i32);
+    /// The wheel as the pointer reports it, for apps that scroll smoothly
+    /// (`chatui::Scroller`). `dy` is positive for scrolling down. With
+    /// `precise` (a touchpad, or any source that is not a wheel) it is in
+    /// pixels, to follow one to one; else it is in wheel notches (a high
+    /// resolution wheel sends fractions of one). Return true when it was
+    /// used; false (the default) leaves it to `wheel`, in whole steps.
+    fn wheel_px(c: &mut Client<Self>, s: &mut State, i: usize, dy: f64, precise: bool) -> bool {
+        false
+    }
     fn pointer_left(c: &mut Client<Self>);
     fn draw(c: &Client<Self>, canvas: &mut Canvas, surface: u32, focused: bool);
     /// Window `i` got or lost the keyboard.
@@ -138,6 +147,9 @@ pub struct Mouse {
     pub buttons: u32,
     /// Scrolling not yet worth a whole step.
     wheel: f64,
+    /// Where the scroll events in this frame come from (`wl_pointer`'s
+    /// axis_source), when the compositor says.
+    pub axis_source: Option<u32>,
 }
 
 /// Input state the window code reads, and the windows to draw again.
@@ -387,6 +399,7 @@ impl<A: Program> Client<A> {
                     A::button(self, s, i, button, pressed);
                 }
             }
+            ("wl_pointer", wl_pointer::evt::AXIS_SOURCE) => self.mouse.axis_source = Some(args.uint(0)),
             ("wl_pointer", wl_pointer::evt::AXIS) => {
                 if args.uint(1) == wl_pointer::axis::VERTICAL_SCROLL {
                     self.wheel(s, args.fixed(2));
@@ -622,6 +635,14 @@ impl<A: Program> Client<A> {
 
     fn wheel(&mut self, s: &mut State, value: f64) {
         let Some(i) = self.app.index(self.mouse.surface) else { return };
+        // The wheel sends 15 per notch; anything else (a touchpad, a smooth
+        // wheel) is in pixels.
+        let precise = self.mouse.axis_source.is_some_and(|src| src != wl_pointer::axis_source::WHEEL);
+        if A::wheel_px(self, s, i, if precise { value } else { value / 15.0 }, precise) {
+            // The app may have started a glide that wants the timer.
+            self.arm();
+            return;
+        }
         // 15 per wheel detent; high-resolution wheels and touchpads send
         // fractions of it, which add up.
         if self.mouse.wheel.signum() != value.signum() {
