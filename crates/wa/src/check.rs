@@ -15,6 +15,7 @@ pub fn report(dir: &Path) -> String {
     let ends: BTreeMap<String, String> = read("ends").lines().filter_map(|l| l.split_once('\t').map(|(k, v)| (unescape(k), unescape(v)))).collect();
     let (mut total, mut corrupt, mut duplicate, mut torn, mut with, mut orphan) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
     let (mut oldest, mut newest) = (i64::MAX, 0i64);
+    let (mut bare, mut bare_chats, mut described) = (0usize, 0usize, 0usize);
     let (mut empty_known, mut stale, mut more_on_phone, mut done_on_phone) = (0usize, 0usize, 0usize, 0usize);
     let ids: HashSet<&str> = chats.iter().map(|c| c.id.as_str()).collect();
     let mut files = std::collections::HashMap::new();
@@ -35,6 +36,7 @@ pub fn report(dir: &Path) -> String {
         let text = std::fs::read_to_string(path).unwrap_or_default();
         let mut seen: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
         let (mut n, mut last) = (0usize, 0i64);
+        let before = bare;
         for l in text.lines().filter(|l| !l.is_empty()) {
             match Msg::parse(name, l) {
                 Some(m) => {
@@ -45,6 +47,13 @@ pub fn report(dir: &Path) -> String {
                         }
                     }
                     n += 1;
+                    if crate::store::is_media_text(&m.text) {
+                        if m.media.is_empty() {
+                            bare += 1;
+                        } else {
+                            described += 1;
+                        }
+                    }
                     last = last.max(m.time);
                     oldest = oldest.min(m.time);
                     newest = newest.max(m.time);
@@ -53,6 +62,7 @@ pub fn report(dir: &Path) -> String {
             }
         }
         total += n;
+        bare_chats += (bare > before) as usize;
         with += (n > 0) as usize;
         if let Some(c) = chats.iter().find(|c| &c.id == name) {
             stale += (n > 0 && c.time > last + 86400) as usize;
@@ -71,6 +81,7 @@ pub fn report(dir: &Path) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "chats {} ({} groups), with messages stored {}, without {} (of those {} had a message at the phone)", chats.len(), chats.iter().filter(|c| c.group).count(), with, chats.len().saturating_sub(with), empty_known);
     let _ = writeln!(out, "messages {total}, from {} to {}", day(oldest), day(newest));
+    let _ = writeln!(out, "media messages: {described} with a descriptor, {bare} without (in {bare_chats} chats): their pictures and files cannot be fetched until the phone sends them again");
     let _ = writeln!(out, "damaged lines {corrupt}, duplicate ids {duplicate}, torn endings cut {torn}, message files without a chat {orphan}");
     let _ = writeln!(out, "chats whose newest stored message is over a day older than the chat's {stale}");
     let _ = writeln!(out, "the phone said about the end of a chat's history: more remains on it {more_on_phone}, complete {done_on_phone}, nothing said {}", chats.len().saturating_sub(more_on_phone + done_on_phone));

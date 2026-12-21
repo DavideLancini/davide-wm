@@ -321,6 +321,8 @@ pub enum Notice {
     Withdraw(u64),
 }
 
+/// A picture up to this size is fetched when it comes into view.
+const AUTO_IMAGE: u64 = 3 << 20;
 /// A message older than this when it arrives (the server's backlog after a
 /// long absence) does not ring.
 const FRESH: i64 = 600;
@@ -389,6 +391,8 @@ pub struct Wa {
     /// Downloads asked for and not done, and what each is for.
     follow: HashMap<String, Follow>,
     fetching: HashSet<String>,
+    /// Pictures whose fetch failed: not tried again by itself.
+    fetch_failed: HashSet<String>,
     playing: Option<Playing>,
     player: Option<Player>,
     recorder: Option<Recorder>,
@@ -401,6 +405,10 @@ pub struct Wa {
     stickers: Option<panels::StickerPanel>,
     /// The stickers of the panel, decoded.
     sticker_pics: HashMap<std::path::PathBuf, Rc<Image>>,
+    /// The pictures of chats and people, decoded (None: none to show), by JID.
+    avatars: HashMap<String, Option<Rc<Image>>>,
+    /// The JIDs already asked for.
+    avatars_asked: HashSet<String>,
     sel: Option<Sel>,
     /// The button is down on text: moving extends the selection.
     selecting: bool,
@@ -414,7 +422,7 @@ pub struct Wa {
 
 impl Default for Wa {
     fn default() -> Wa {
-        Wa { windows: Vec::new(), backend: None, step: Step::Starting, notice: None, failure: None, drafts: Vec::new(), held: None, ban: None, sending: Vec::new(), chats: Vec::new(), open: None, msgs: Vec::new(), list_top: 0, folder: 0, filter: Editor::new(), picked: 0, focus: Focus::Filter, scroll: 0, asked: None, composer: Editor::new(), active: false, typing: None, menu: None, media: HashMap::new(), acks: HashMap::new(), reactions: HashMap::new(), typing_in: HashMap::new(), online: HashMap::new(), replying: None, editing: None, forwarding: None, files: HashMap::new(), follow: HashMap::new(), fetching: HashSet::new(), playing: None, player: None, recorder: None, recording: None, dropping: false, drop: None, emojis: None, stickers: None, sticker_pics: HashMap::new(), sel: None, selecting: false, chooser: None, note: None, notices: Vec::new(), notified: Vec::new() }
+        Wa { windows: Vec::new(), backend: None, step: Step::Starting, notice: None, failure: None, drafts: Vec::new(), held: None, ban: None, sending: Vec::new(), chats: Vec::new(), open: None, msgs: Vec::new(), list_top: 0, folder: 0, filter: Editor::new(), picked: 0, focus: Focus::Filter, scroll: 0, asked: None, composer: Editor::new(), active: false, typing: None, menu: None, media: HashMap::new(), acks: HashMap::new(), reactions: HashMap::new(), typing_in: HashMap::new(), online: HashMap::new(), replying: None, editing: None, forwarding: None, files: HashMap::new(), follow: HashMap::new(), fetching: HashSet::new(), fetch_failed: HashSet::new(), playing: None, player: None, recorder: None, recording: None, dropping: false, drop: None, emojis: None, stickers: None, sticker_pics: HashMap::new(), avatars: HashMap::new(), avatars_asked: HashSet::new(), sel: None, selecting: false, chooser: None, note: None, notices: Vec::new(), notified: Vec::new() }
     }
 }
 
@@ -940,8 +948,37 @@ impl Client<Wa> {
         }
     }
 
+    /// The pictures of what is on the screen are asked for (once each; the
+    /// back end looks them up slowly, one at a time).
+    fn wa_avatars(&mut self, i: usize) {
+        if !matches!(self.app.step, Step::Ready) {
+            return;
+        }
+        let l = self.wa_layout(i);
+        let (cw, ch) = self.cell();
+        let t = &self.app;
+        let shown = (l.list.3 / l.entry_h).max(1) as usize + 1;
+        let mut want: Vec<String> = t.visible().iter().skip(t.list_top).take(shown).map(|c| c.id.clone()).collect();
+        if let Some(chat) = t.chats.iter().find(|c| Some(&c.id) == t.open.as_ref()) {
+            want.push(chat.id.clone());
+            if chat.group {
+                let all = draw::rows(&t.msgs, &t.ctx(), true, (l.view.2 / cw).max(1) as usize, (cw, ch));
+                let view = (l.view.3 / ch).max(0) as usize;
+                let first = draw::first_row(all.len(), view, t.scroll);
+                want.extend(all.iter().skip(first).take(view).filter(|r| r.sender.is_some()).map(|r| t.msgs[r.msg].from.clone()));
+            }
+        }
+        let fresh: Vec<String> = want.into_iter().filter(|j| !j.is_empty() && !self.app.avatars_asked.contains(j)).collect();
+        if fresh.is_empty() {
+            return;
+        }
+        self.app.avatars_asked.extend(fresh.iter().cloned());
+        self.wa_send(Cmd::Avatars(fresh));
+    }
+
     /// The list scrolled so the chosen or open chat shows.
     fn wa_follow(&mut self, i: usize) {
+        self.wa_avatars(i);
         let l = self.wa_layout(i);
         let shown = (l.list.3 / l.entry_h).max(1) as usize;
         let ids: Vec<String> = self.app.visible().iter().map(|c| c.id.clone()).collect();
@@ -1080,6 +1117,10 @@ impl Client<Wa> {
                         more.push(Cmd::Older { chat, have: t.msgs.len() });
                     }
                 }
+                Event::Avatar { jid, path } => {
+                    let pic = std::fs::read(&path).ok().and_then(|d| media::jpeg_rgba(&d, 160)).map(|(w, h, rgba)| Rc::new(Image::new(w, h, rgba)));
+                    t.avatars.insert(jid, pic);
+                }
                 Event::Amended(m) => {
                     t.learn(std::slice::from_ref(&m));
                     t.media.remove(&m.id);
@@ -1149,6 +1190,7 @@ impl Client<Wa> {
                 }
                 Event::MediaFailed { id, reason, .. } => {
                     t.fetching.remove(&id);
+                    t.fetch_failed.insert(id.clone());
                     t.follow.remove(&id);
                     t.note = None;
                     t.failure = Some((reason, Instant::now() + FAILURE_SHOWN));
@@ -1958,8 +2000,9 @@ impl Client<Wa> {
         }
     }
 
-    /// Stickers in view are fetched (two at a time at most): they are pictures
-    /// and a sticker without one is blank.
+    /// Pictures and stickers in view are fetched (two at a time at most, a
+    /// picture up to 3 MB): they are what a chat is read for. A file already
+    /// in the cache is only shown. Videos and documents wait for a click.
     fn wa_stickers(&mut self, i: usize) {
         let l = self.wa_layout(i);
         let (cw, ch) = self.cell();
@@ -1970,8 +2013,29 @@ impl Client<Wa> {
         let first = draw::first_row(all.len(), view, t.scroll);
         let mut ids: Vec<String> = all.iter().skip(first).take(view).filter(|r| r.pic.is_some()).map(|r| t.msgs[r.msg].id.clone()).collect();
         ids.dedup();
-        let want: Vec<String> = ids.into_iter().filter(|id| t.media.get(id).is_some_and(|s| s.info.kind == Kind::Sticker) && !t.files.contains_key(id) && !t.fetching.contains(id) && !t.follow.contains_key(id)).take(2usize.saturating_sub(t.fetching.len())).collect();
-        for id in want {
+        let chat_id = chat.id.clone();
+        let mut shown = Vec::new();
+        let mut want = Vec::new();
+        for id in ids {
+            let Some(sh) = self.app.media.get(&id) else { continue };
+            let auto = sh.info.kind == Kind::Sticker || (sh.info.kind == Kind::Image && sh.info.size <= AUTO_IMAGE);
+            if !auto || self.app.fetch_failed.contains(&id) || self.app.files.contains_key(&id) || self.app.fetching.contains(&id) || self.app.follow.contains_key(&id) {
+                continue;
+            }
+            // Kept from before (a restart): no need to ask.
+            let path = ::wa::media_path(&::wa::dir(), &chat_id, &id, &sh.info);
+            if path.exists() {
+                shown.push((id, path));
+            } else {
+                want.push(id);
+            }
+        }
+        for (id, path) in shown {
+            self.app.files.insert(id.clone(), path.clone());
+            self.app.show_file(&id, &path);
+        }
+        let room = 2usize.saturating_sub(self.app.fetching.len());
+        for id in want.into_iter().take(room) {
             self.wa_want(&id, Follow::View);
         }
     }
@@ -2050,11 +2114,13 @@ impl Client<Wa> {
         if crate::chatui::contains(l.list, x, y) {
             let max = self.app.visible().len().saturating_sub(1);
             self.app.list_top = (self.app.list_top as isize + steps as isize * 3).clamp(0, max as isize) as usize;
+            self.wa_avatars(i);
         } else if crate::chatui::contains(l.view, x, y) {
             let t = &mut self.app;
             t.scroll = (t.scroll as isize - steps as isize * 3).max(0) as usize;
             self.wa_older(i);
             self.wa_stickers(i);
+            self.wa_avatars(i);
         } else {
             return;
         }
@@ -2161,6 +2227,13 @@ mod tests {
             Chat { muted: true, ..chat("39333222@s.whatsapp.net", "Bruno", now - 86400 * 3, "📷 Foto", 0) },
         ];
         let group = "1203@g.us";
+        let mut face = Vec::new();
+        for y in 0..48u32 {
+            for x in 0..48u32 {
+                face.extend_from_slice(&[(x * 5) as u8, 140, (y * 5) as u8, 255]);
+            }
+        }
+        a.app.avatars.insert("39333111@s.whatsapp.net".into(), Some(Rc::new(Image::new(48, 48, face))));
         let msgs = vec![
             msg("1", group, "39333111@s.whatsapp.net", "Anna", now - 90000, "Ciao a tutti!", false),
             msg("2", group, "39333444@s.whatsapp.net", "Marco", now - 3700, "domenica pranzo da me? Porto io il dolce, voi pensate al resto, ma sappiate che il forno è rotto", false),

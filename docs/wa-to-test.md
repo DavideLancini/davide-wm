@@ -35,6 +35,8 @@ Sending was checked on the real account on 2026-12-17 (the log showed verdict No
 
 22. The smile (or Ctrl+.) opens the emoji panel: a click inserts the emoji; the sticker button (or Ctrl+,) shows received stickers and the WebP files in `~/.local/share/davide-apps/wa/stickers/`; a click sends one (the phone must show it as a sticker).
 
+23. Profile pictures: in a few minutes the chats in view get their pictures (slowly, one every couple of seconds; `wa.log` has `avatar … found/none/hidden`); `avatars/` holds them. Photos in view appear without a click; old photos (stored before this) show only after opening the chat, once, when the phone sends the latest 50 messages again (`msg wa-check` first line about media says how many are affected).
+
 If something does not work, `~/.local/share/davide-apps/wa/wa.log` says what was asked, what the governor and the library answered and how long it took (no message texts).
 
 Known gaps: media (shown as 📷 Foto, 🎤 Messaggio vocale…), replies, reactions, voice, calls, group members, notifications, the profile pictures.

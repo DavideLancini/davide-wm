@@ -9,6 +9,7 @@
 //! store's (`chats`, `names`, `messages/`) and `wa.log` (what was done, never
 //! a message's text).
 
+pub mod avatars;
 pub mod check;
 pub mod governor;
 pub mod log;
@@ -103,6 +104,113 @@ fn wipe_session(dir: &std::path::Path) {
     }
 }
 
+/// Waits for the governor's leave to make a call of `kind` without telling
+/// the window (for what the person did not ask for).
+async fn ask_quietly(gov: &Mutex<Governor>, kind: Kind) {
+    loop {
+        let verdict = gov.lock().unwrap().ask(kind, Instant::now());
+        match verdict {
+            Verdict::Now => return,
+            Verdict::After(d) => tokio::time::sleep(d).await,
+            Verdict::Refused(d) => tokio::time::sleep(d.min(Duration::from_secs(30))).await,
+            Verdict::Banned(_) => tokio::time::sleep(Duration::from_secs(60)).await,
+        }
+    }
+}
+
+/// Asks the phone for a chat's latest messages again, for their media.
+async fn refresh_descriptors(client: &Arc<Client>, store: &Mutex<Store>, gov: &Mutex<Governor>, shared: &Shared, out: &Out, chat: &str) {
+    let newest = store.lock().unwrap().messages(chat, 1).into_iter().next();
+    let Some(newest) = newest else { return };
+    let Ok(jid) = chat.parse::<Jid>() else { return };
+    if allow(gov, Kind::Lookup, false, out).await.is_err() {
+        return;
+    }
+    if shared.asking.lock().unwrap().replace(Instant::now()).is_some_and(|t| t.elapsed() < ASKING_FOR) {
+        note!("refresh {chat}: another request is still out");
+        return;
+    }
+    {
+        let mut r = shared.refreshed.lock().unwrap();
+        r.insert(chat.to_string());
+        let _ = std::fs::write(shared.dir.join("refreshed"), r.iter().map(|c| format!("{c}\n")).collect::<String>());
+    }
+    if let Err(e) = call("fetch_message_history", chat, client.fetch_message_history(&jid, &newest.id, newest.mine, newest.time * 1000, 50)).await {
+        out.send(Event::Notice(format!("cronologia: {e}")));
+    }
+}
+
+/// Looks up the queued pictures, one at a time, at the governor's pace.
+async fn avatar_worker(client: Arc<Client>, gov: Arc<Mutex<Governor>>, shared: Arc<Shared>, out: Arc<Out>) {
+    use whatsapp_rust::features::{ProfilePictureLookup, ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType};
+    loop {
+        let next = shared.avatar_queue.lock().unwrap().pop_front();
+        let Some(jid_str) = next else {
+            shared.avatar_wake.notified().await;
+            continue;
+        };
+        while !ONLINE.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+        let Ok(jid) = jid_str.parse::<Jid>() else { continue };
+        ask_quietly(&gov, Kind::Lookup).await;
+        let t = Instant::now();
+        let old = shared.avatars.lock().unwrap().id(&jid_str).map(str::to_string);
+        let target = if jid_str.ends_with("@g.us") { ProfilePictureTarget::Group(&jid) } else { ProfilePictureTarget::Contact(&jid) };
+        let request = ProfilePictureRequest::new(target, ProfilePictureType::Preview).existing_id(old.as_deref().filter(|_| shared.avatars.lock().unwrap().file(&jid_str).is_some()));
+        let answer = tokio::time::timeout(CALL_LIMIT, client.pictures().lookup(request)).await;
+        let now = now_secs();
+        let ms = t.elapsed().as_millis();
+        use avatars::State;
+        match answer {
+            Ok(Ok(ProfilePictureLookup::Found(pic))) => {
+                let got = tokio::time::timeout(CALL_LIMIT, client.http_client().execute(whatsapp_rust::http::HttpRequest::get(pic.url.clone()))).await;
+                match got {
+                    Ok(Ok(r)) if r.status_code == 200 && !r.body.is_empty() && r.body.len() < (1 << 20) => {
+                        let mut c = shared.avatars.lock().unwrap();
+                        match c.put(&jid_str, &r.body) {
+                            Ok(path) => {
+                                c.set(&jid_str, &pic.id, State::Ok, now);
+                                drop(c);
+                                note!("avatar {jid_str}: found, {} bytes, {ms} ms", r.body.len());
+                                out.send(Event::Avatar { jid: jid_str, path });
+                            }
+                            Err(e) => note!("avatar {jid_str}: not kept: {e}"),
+                        }
+                    }
+                    other => {
+                        note!("avatar {jid_str}: the picture was not fetched ({})", match &other { Ok(Ok(r)) => format!("status {}", r.status_code), Ok(Err(e)) => e.to_string(), Err(_) => "no answer".into() });
+                        shared.avatars.lock().unwrap().set(&jid_str, "", State::Failed, now);
+                    }
+                }
+            }
+            Ok(Ok(ProfilePictureLookup::Unchanged)) => {
+                note!("avatar {jid_str}: unchanged, {ms} ms");
+                shared.avatars.lock().unwrap().set(&jid_str, "", State::Ok, now);
+            }
+            Ok(Ok(ProfilePictureLookup::NotFound)) => {
+                note!("avatar {jid_str}: none, {ms} ms");
+                shared.avatars.lock().unwrap().set(&jid_str, "", State::None, now);
+            }
+            Ok(Ok(ProfilePictureLookup::NotAuthorized)) => {
+                note!("avatar {jid_str}: hidden, {ms} ms");
+                shared.avatars.lock().unwrap().set(&jid_str, "", State::Hidden, now);
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => {
+                note!("avatar {jid_str}: failed in {ms} ms: {e} ({e:?})");
+                shared.avatars.lock().unwrap().set(&jid_str, "", State::Failed, now);
+                // A refusal to answer so many: wait before the next.
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+            Err(_) => {
+                note!("avatar {jid_str}: no answer after {ms} ms");
+                shared.avatars.lock().unwrap().set(&jid_str, "", State::Failed, now);
+            }
+        }
+    }
+}
+
 /// What the commands share: the time of the last request for older messages,
 /// the data directory and the two places for downloads.
 struct Shared {
@@ -111,7 +219,17 @@ struct Shared {
     downloads: tokio::sync::Semaphore,
     /// The person whose presence is followed: the open private chat's, one at a time.
     followed: Mutex<Option<Jid>>,
+    /// The pictures asked for and not yet looked up, in order.
+    avatar_queue: Mutex<std::collections::VecDeque<String>>,
+    avatar_wake: tokio::sync::Notify,
+    avatars: Mutex<avatars::Cache>,
+    /// The chats whose recent messages were asked of the phone again to get
+    /// their media descriptors (once each, ever).
+    refreshed: Mutex<std::collections::HashSet<String>>,
 }
+
+/// Whether the connection is up (the pictures wait while it is not).
+static ONLINE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The most of the cache (`media/`) kept; the oldest folders go first.
 const CACHE_LIMIT: u64 = 2 << 30;
@@ -369,6 +487,9 @@ const PAGE: usize = 80;
 pub enum Cmd {
     /// A text message the person wrote.
     Send { chat: String, text: String, reply: Option<String> },
+    /// The chats and people whose pictures the window shows: asked for one at
+    /// a time, slowly, never twice before their time is up.
+    Avatars(Vec<String>),
     /// A sticker (a WebP file) to send.
     SendSticker { chat: String, path: PathBuf },
     /// Something done to a message of a chat.
@@ -403,6 +524,7 @@ impl Cmd {
     fn describe(&self) -> String {
         match self {
             Cmd::Send { chat, text, reply } => format!("Send {chat} ({} chars, a reply {})", text.chars().count(), reply.is_some()),
+            Cmd::Avatars(j) => format!("Avatars ({} people)", j.len()),
             Cmd::SendSticker { chat, .. } => format!("SendSticker {chat}"),
             Cmd::Msg { chat, id, act } => format!("Msg {chat} {id} {}", match act { MsgAct::Edit(t) => format!("Edit ({} chars)", t.chars().count()), a => format!("{a:?}") }),
             Cmd::Open(c) => format!("Open {c}"),
@@ -480,6 +602,8 @@ pub enum Event {
     SendFailed { chat: String, text: String, reason: String },
     /// A message left (it shows in the chat as a message of ours).
     Sent,
+    /// The picture of a chat or a person is on the disk.
+    Avatar { jid: String, path: PathBuf },
     /// A message was changed (edited, deleted) here.
     Amended(Msg),
     /// The reactions of a chat's messages: target, who, emoji.
@@ -893,7 +1017,7 @@ fn keep_history(store: &mut Store, h: &proto::HistorySync) -> Kept {
         store.set_pinned(&id, pinned > 0, pinned as i64);
         store.set_archived(&id, archived);
         store.set_muted(&id, muted > 0, muted as i64);
-        let before = k.kept;
+        let (before, ups) = (k.kept, store.upgrades);
         for hm in &c.messages {
             k.messages += 1;
             let Some(w) = hm.message.as_option() else {
@@ -940,7 +1064,7 @@ fn keep_history(store: &mut Store, h: &proto::HistorySync) -> Kept {
                 Err(e) => note!("store: add failed for {}: {e}", m.chat),
             }
         }
-        if k.kept > before {
+        if k.kept > before || store.upgrades > ups {
             k.touched.push(id);
         }
     }
@@ -1241,10 +1365,12 @@ async fn run(dir: PathBuf, mut cmds: UnboundedReceiver<Cmd>, out: Out) {
                     Wa::PairingQrCode(qr) => sink.send(Event::Qr(qr.code.clone())),
                     Wa::PairSuccess(_) => sink.send(Event::Paired),
                     Wa::Connected(_) => {
+                        ONLINE.store(true, std::sync::atomic::Ordering::SeqCst);
                         gov.lock().unwrap().unban();
                         sink.send(Event::Ready)
                     }
                     Wa::Disconnected(d) => {
+                        ONLINE.store(false, std::sync::atomic::Ordering::SeqCst);
                         note!("disconnected: {:?}", d.reason);
                         sink.send(Event::Offline)
                     }
@@ -1378,7 +1504,8 @@ async fn run(dir: PathBuf, mut cmds: UnboundedReceiver<Cmd>, out: Out) {
         flush(&mut s);
         out.send(Event::Chats(s.chats()));
     }
-    let shared = Arc::new(Shared { asking: Mutex::new(None), dir: dir.clone(), downloads: tokio::sync::Semaphore::new(2), followed: Mutex::new(None) });
+    let shared = Arc::new(Shared { asking: Mutex::new(None), dir: dir.clone(), downloads: tokio::sync::Semaphore::new(2), followed: Mutex::new(None), avatar_queue: Mutex::new(Default::default()), avatar_wake: tokio::sync::Notify::new(), avatars: Mutex::new(avatars::Cache::open(&dir)), refreshed: Mutex::new(std::fs::read_to_string(dir.join("refreshed")).unwrap_or_default().lines().map(str::to_string).collect()) });
+    tokio::spawn(avatar_worker(client.clone(), gov.clone(), shared.clone(), out.clone()));
     let main = bot.run();
     tokio::pin!(main);
     note!("running");
@@ -1465,6 +1592,27 @@ async fn handle(cmd: Cmd, client: Arc<Client>, store: Arc<Mutex<Store>>, gov: Ar
                 Err(e) => fail(e),
             }
         }
+        Cmd::Avatars(jids) => {
+            let now = now_secs();
+            let mut queued = 0;
+            for jid in jids {
+                let (file, fresh) = {
+                    let c = shared.avatars.lock().unwrap();
+                    (c.file(&jid), c.fresh(&jid, now))
+                };
+                if let Some(path) = file {
+                    out.send(Event::Avatar { jid: jid.clone(), path });
+                }
+                if !fresh && !shared.avatar_queue.lock().unwrap().contains(&jid) {
+                    shared.avatar_queue.lock().unwrap().push_back(jid);
+                    queued += 1;
+                }
+            }
+            if queued > 0 {
+                note!("avatars: {queued} to look up");
+                shared.avatar_wake.notify_one();
+            }
+        }
         Cmd::SendSticker { chat, path } => {
             if let Err(reason) = send_sticker(&client, &store, &gov, &shared, &out, &chat, &path).await {
                 note!("send of a sticker to {chat} not sent: {reason}");
@@ -1496,6 +1644,14 @@ async fn handle(cmd: Cmd, client: Arc<Client>, store: Arc<Mutex<Store>>, gov: Ar
             out.send(Event::History { chat: chat.clone(), msgs });
             let list = store.lock().unwrap().reactions(&chat);
             out.send(Event::Reactions { chat: chat.clone(), list });
+            // Pictures and files of messages stored before descriptors were kept:
+            // the phone is asked once for this chat's latest messages, which come
+            // with them (a bounded request, behind the Lookup budget).
+            let bare = store.lock().unwrap().undescribed(&chat, PAGE);
+            if bare > 0 && !shared.refreshed.lock().unwrap().contains(&chat) {
+                note!("open {chat}: {bare} of the last {PAGE} messages are media with no descriptor");
+                refresh_descriptors(&client, &store, &gov, &shared, &out, &chat).await;
+            }
             // Online and last seen: for the chat in front only, one at a time.
             if chat.ends_with("@s.whatsapp.net") && allow(&gov, Kind::Lookup, false, &out).await.is_ok() {
                 if let Ok(jid) = chat.parse::<Jid>() {

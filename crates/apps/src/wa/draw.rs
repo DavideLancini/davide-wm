@@ -8,6 +8,7 @@ use super::{Focus, Level, Menu, Shown, Step, Wa};
 use crate::canvas::{corner, Canvas, Color};
 use crate::chatui::*;
 use crate::glyphs::Glyphs;
+use files::png::Image;
 use crate::textedit::{cells, wrap};
 use crate::theme;
 
@@ -271,7 +272,10 @@ pub fn first_row(n: usize, view: usize, scroll: usize) -> usize {
     n.saturating_sub(view + scroll)
 }
 
-fn avatar(c: &mut Canvas, g: &mut Glyphs, name: &str, key: &str, (x, y, d): (i32, i32, i32)) {
+fn avatar(c: &mut Canvas, g: &mut Glyphs, name: &str, key: &str, (x, y, d): (i32, i32, i32), pic: Option<&Image>) {
+    if let Some(img) = pic {
+        return c.disc(x, y, d, Some(img), theme::BG);
+    }
     c.disc(x, y, d, None, person(key));
     let initial = name.chars().find(|ch| ch.is_alphanumeric()).map_or('?', |ch| ch.to_uppercase().next().unwrap_or(ch));
     let size = d * 11 / 20;
@@ -280,10 +284,10 @@ fn avatar(c: &mut Canvas, g: &mut Glyphs, name: &str, key: &str, (x, y, d): (i32
     }
 }
 
-fn entry(c: &mut Canvas, g: &mut Glyphs, chat: &Chat, (x, y, w, h): Rect, now: i64) {
+fn entry(c: &mut Canvas, g: &mut Glyphs, chat: &Chat, (x, y, w, h): Rect, now: i64, pic: Option<&Image>) {
     let (cw, ch) = g.cell;
     let av = h - 12;
-    avatar(c, g, &chat.name, &chat.id, (x + PAD, y + 6, av));
+    avatar(c, g, &chat.name, &chat.id, (x + PAD, y + 6, av), pic);
     let tx = x + 2 * PAD + av;
     let cols = ((w - PAD - (tx - x)) / cw).max(1) as usize;
     let date = if chat.time > 0 { short_date(chat.time, now) } else { String::new() };
@@ -440,7 +444,7 @@ fn draw_body(c: &mut Canvas, g: &mut Glyphs, wa: &Wa, size: (i32, i32), focused:
         if lit {
             c.fill_round(l.list.0 + 4, y + 2, l.list.2 - 8, l.entry_h - 4, RADIUS, corner::ALL, SKIN.selected);
         }
-        entry(c, g, chat, (l.list.0, y, l.list.2, l.entry_h), now);
+        entry(c, g, chat, (l.list.0, y, l.list.2, l.entry_h), now, wa.avatars.get(&chat.id).and_then(|p| p.as_deref()));
     }
     if wa.chats.is_empty() {
         g.draw_text(c, (l.list.0 + PAD, l.list.1 + 4), "caricamento delle chat…", usize::MAX, theme::DIM, false);
@@ -452,7 +456,7 @@ fn draw_body(c: &mut Canvas, g: &mut Glyphs, wa: &Wa, size: (i32, i32), focused:
     let mut tx = hx + PAD;
     if let Some(chat) = open {
         let d = hh - 2 * PAD + 4;
-        avatar(c, g, &chat.name, &chat.id, (tx, PAD - 2, d));
+        avatar(c, g, &chat.name, &chat.id, (tx, PAD - 2, d), wa.avatars.get(&chat.id).and_then(|p| p.as_deref()));
         tx += d + PAD;
     }
     let hroom = ((hx + hw - PAD - tx) / cw).max(1) as usize;
@@ -567,7 +571,7 @@ fn draw_body(c: &mut Canvas, g: &mut Glyphs, wa: &Wa, size: (i32, i32), focused:
             }
         }
         if let Some((name, key)) = &r.sender {
-            avatar(c, g, name, key, (vx, y + 2, AVATAR_MSG));
+            avatar(c, g, name, key, (vx, y + 2, AVATAR_MSG), wa.avatars.get(key).and_then(|p| p.as_deref()));
         }
     }
 

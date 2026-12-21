@@ -69,6 +69,13 @@ pub struct Msg {
     pub reply: String,
 }
 
+/// Whether a message's text is the word for a picture, a video, a voice note,
+/// a file or a sticker: what a message with media shows (the file itself is in
+/// its descriptor, if it has one).
+pub fn is_media_text(text: &str) -> bool {
+    ["📷", "🎬", "🎤", "🎵", "📄", "Sticker"].iter().any(|p| text.starts_with(p))
+}
+
 /// A JID's part before the `@`: the number, for a person.
 pub fn user_of(jid: &str) -> &str {
     jid.split(['@', ':']).next().unwrap_or(jid)
@@ -185,6 +192,8 @@ pub struct Store {
     /// The ids whose line carries media, per chat whose file was read.
     with_media: HashMap<String, HashSet<String>>,
     dirty: bool,
+    /// How many known messages got their media added (see `add`).
+    pub upgrades: usize,
     /// Message files appended to since the last `sync`, and whether one of
     /// them is new.
     unsynced: HashSet<PathBuf>,
@@ -248,7 +257,7 @@ impl Store {
         };
         let (names, saved, titles, lids, ends, pins, mutes) = (pairs("names"), pairs("saved"), pairs("titles"), pairs("lids"), pairs("ends"), pairs("pins"), pairs("mutes"));
         let pns = lids.iter().map(|(l, p)| (p.clone(), l.clone())).collect();
-        Ok(Store { dir: dir.to_path_buf(), chats, names, saved, titles, lids, pns, ends, pins, mutes, seen: HashMap::new(), with_media: HashMap::new(), dirty: false, unsynced: HashSet::new(), created: false })
+        Ok(Store { dir: dir.to_path_buf(), chats, names, saved, titles, lids, pns, ends, pins, mutes, seen: HashMap::new(), with_media: HashMap::new(), upgrades: 0, dirty: false, unsynced: HashSet::new(), created: false })
     }
 
     fn file(&self, chat: &str) -> PathBuf {
@@ -529,6 +538,7 @@ impl Store {
                 let mut f = std::fs::OpenOptions::new().append(true).open(&path)?;
                 f.write_all(m.line().as_bytes())?;
                 self.unsynced.insert(path);
+                self.upgrades += 1;
             }
             return Ok(false);
         }
@@ -592,6 +602,12 @@ impl Store {
         let mut v: Vec<(String, String, String)> = latest.into_iter().filter(|(_, e)| !e.is_empty()).map(|((t, w), e)| (t, w, e)).collect();
         v.sort();
         v
+    }
+
+    /// Of a chat's last `n` messages, how many are media with no descriptor
+    /// (stored before descriptors were kept): their files cannot be fetched.
+    pub fn undescribed(&self, chat: &str, n: usize) -> usize {
+        self.messages(chat, n).iter().filter(|m| m.media.is_empty() && is_media_text(&m.text) && !m.mine).count()
     }
 
     /// One message of a chat by its id.
