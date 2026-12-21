@@ -18,6 +18,7 @@ use wire::*;
 use crate::audio::{Player, Recorder};
 use crate::client::{quote, Client, PasteKind, Program, State};
 use crate::canvas::Canvas;
+use crate::chatui;
 use crate::glyphs::Glyphs;
 use crate::keyboard::mods;
 use crate::textedit::{Editor, Effect};
@@ -80,6 +81,8 @@ pub struct Tg {
     /// The last command's failure, until the next one.
     error: Option<String>,
     chats: Chats,
+    /// When the glides last moved, for the next frame's time step.
+    frame: Option<Instant>,
     /// Chats notified about; a notification's key is the index.
     notified: Vec<ChatId>,
     notices: Vec<Notice>,
@@ -95,7 +98,7 @@ pub struct Tg {
 
 impl Default for Tg {
     fn default() -> Tg {
-        Tg { windows: Vec::new(), backend: None, step: Step::Starting, field: Editor::new(), error: None, chats: Chats::new(), notified: Vec::new(), notices: Vec::new(), player: None, recorder: None, chooser: None, drop: None }
+        Tg { windows: Vec::new(), backend: None, step: Step::Starting, field: Editor::new(), error: None, chats: Chats::new(), frame: None, notified: Vec::new(), notices: Vec::new(), player: None, recorder: None, chooser: None, drop: None }
     }
 }
 
@@ -206,6 +209,10 @@ impl Program for Tg {
         c.tg_wheel(s, i, steps);
     }
 
+    fn wheel_px(c: &mut Client<Tg>, s: &mut State, i: usize, dy: f64, precise: bool) -> bool {
+        c.tg_wheel_px(s, i, dy, precise)
+    }
+
     fn pointer_left(c: &mut Client<Tg>) {
         if !c.app.windows.is_empty() {
             c.app.editor().release();
@@ -222,10 +229,16 @@ impl Program for Tg {
 
     /// Once a second while someone is typing, to forget them in time.
     fn tick_every(&self) -> Option<Duration> {
+        if self.chats.scrolling() {
+            return Some(chatui::FRAME);
+        }
         (!self.chats.typing.is_empty()).then_some(Duration::from_secs(1))
     }
 
     fn tick(c: &mut Client<Tg>, s: &mut State) {
+        if c.app.chats.scrolling() {
+            c.tg_glide(s);
+        }
         if c.app.chats.expire_typing(Instant::now()) && !c.app.windows.is_empty() {
             c.tg_damage(s, 0);
         }
@@ -424,40 +437,47 @@ impl Client<Tg> {
         let cell @ (cw, ch) = self.cell();
         let l = self.tg_layout(i);
         let c = &mut self.app.chats;
-        c.keep_listed((l.list.3 / l.entry_h).max(1) as usize);
+        (c.row_px, c.entry_px) = (ch, l.entry_h);
         let rows = draw::rows(c, (l.view.2 / cw).max(1) as usize, cell);
-        let view = (l.view.3 / ch).max(1) as usize;
         let n = rows.len();
-        c.scroll = c.scroll.min(n.saturating_sub(view));
+        let listed = c.visible();
+        c.fit_scroll(n, l.view.3, listed.len(), l.list.3);
+        c.keep_listed(l.list.3);
         if let Some(sel) = c.selected {
             let at = rows.iter().position(|r| r.msg == Some(sel));
             let end = rows.iter().rposition(|r| r.msg == Some(sel));
             if let (Some(a), Some(e)) = (at, end) {
-                let first = draw::first_row(n, view, c.scroll);
-                if a < first {
-                    c.scroll = n.saturating_sub(view).saturating_sub(a.saturating_sub(1));
-                } else if e >= first + view {
-                    c.scroll = n.saturating_sub(e + 1);
+                // The selected message between the view's edges, gliding there.
+                let from_bottom = |k: usize| ((n - 1 - k) as i32 * ch) as f32;
+                let (low, high) = (from_bottom(e), from_bottom(a.saturating_sub(1)) + ch as f32);
+                let at_px = c.msgs.target();
+                if high > at_px + l.view.3 as f32 {
+                    c.msgs.go_to(high - l.view.3 as f32);
+                } else if low < at_px {
+                    c.msgs.go_to(low);
                 }
             }
         }
-        let first = draw::first_row(n, view, c.scroll);
-        let visible = &rows[first..(first + view).min(n)];
+        let pos = draw::scroll_offset(c, n, l.view.3, ch);
+        let (first, end) = draw::visible_rows(n, pos, l.view.3, ch);
+        let visible = &rows[first..end];
         let shown: Vec<i32> = visible.iter().filter(|r| r.picture.is_some()).filter_map(|r| r.msg).collect();
         let mut cmds = c.want_pictures(shown);
         cmds.extend(c.want_extras());
-        let listed = c.visible();
         let top = c.list_top.min(listed.len().saturating_sub(1));
-        let entries = (l.list.3 / l.entry_h).max(1) as usize + 1;
+        let entries = (l.list.3 / l.entry_h).max(1) as usize + 2;
         let mut faces: Vec<::tg::ChatId> = listed.iter().skip(top).take(entries).map(|i| c.list[*i].id).collect();
         faces.extend(c.open);
         faces.extend(visible.iter().filter_map(|r| r.avatar));
         cmds.extend(c.want_avatars(faces));
-        if first == 0 {
+        if first == 0 && pos + ch >= (n as i32 * ch - l.view.3).max(0) {
             cmds.extend(c.older());
         }
         for cmd in cmds {
             self.tg_send(cmd);
+        }
+        if self.app.chats.scrolling() {
+            self.arm();
         }
     }
 
@@ -880,7 +900,7 @@ impl Client<Tg> {
                 self.app.chats.open_menu(id, (x as i32, y as i32));
             } else if draw::contains(l.list, x, y) {
                 let c = &mut self.app.chats;
-                let k = c.list_top + ((y - l.list.1 as f64) / l.entry_h as f64) as usize;
+                let k = draw::list_entry_at(l.list, l.entry_h, c.list_px().round() as i32, y);
                 if let Some(&at) = c.visible().get(k) {
                     let chat = c.list[at].id;
                     c.open_chat_menu(chat, (x as i32, y as i32));
@@ -1036,11 +1056,8 @@ impl Client<Tg> {
         }
         let c = &self.app.chats;
         let mut rows = draw::rows(c, (l.view.2 / cw).max(1) as usize, cell);
-        let view = (l.view.3 / ch).max(1) as usize;
-        let shown_rows = rows.len().min(view);
-        let first = draw::first_row(rows.len(), view, c.scroll);
-        let from_bottom = ((l.view.1 + l.view.3) as f64 - y) / ch as f64;
-        let k = usize::try_from((first + shown_rows) as isize - 1 - from_bottom.floor() as isize).ok().filter(|k| *k < rows.len())?;
+        let pos = draw::scroll_offset(c, rows.len(), l.view.3, ch);
+        let k = draw::row_at(rows.len(), pos, l.view, ch, y, false)?;
         let row = rows.swap_remove(k);
         Some((row.msg?, row))
     }
@@ -1055,11 +1072,8 @@ impl Client<Tg> {
         if rows.is_empty() {
             return None;
         }
-        let view = (l.view.3 / ch).max(1) as usize;
-        let first = draw::first_row(rows.len(), view, c.scroll);
-        let y = y.clamp(l.view.1 as f64, (l.view.1 + l.view.3) as f64 - 1.0);
-        let from_bottom = ((l.view.1 + l.view.3) as f64 - y) / ch as f64;
-        let k = ((first + rows.len().min(view)) as isize - 1 - from_bottom.floor() as isize).clamp(0, rows.len() as isize - 1) as usize;
+        let pos = draw::scroll_offset(c, rows.len(), l.view.3, ch);
+        let k = draw::row_at(rows.len(), pos, l.view, ch, y, true)?;
         let at = (k..rows.len()).find(|j| rows[*j].msg.is_some()).or_else(|| (0..k).rev().find(|j| rows[*j].msg.is_some()))?;
         let (row, id) = (&rows[at], rows[at].msg?);
         let len = c.message(id)?.text.len();
@@ -1079,7 +1093,7 @@ impl Client<Tg> {
         }
         if draw::contains(l.list, x, y) {
             let c = &mut self.app.chats;
-            let k = c.list_top + ((y - l.list.1 as f64) / l.entry_h as f64) as usize;
+            let k = draw::list_entry_at(l.list, l.entry_h, c.list_px().round() as i32, y);
             let shown = c.visible();
             if let Some(&at) = shown.get(k) {
                 let to = c.list[at].id;
@@ -1248,6 +1262,66 @@ impl Client<Tg> {
         }
     }
 
+    /// The wheel over the list or the messages moves their glides (`dy`
+    /// positive: down; pixels when `precise`, else notches). False when the
+    /// pointer is over something else.
+    fn tg_scroll(&mut self, s: &mut State, i: usize, dy: f64, precise: bool) -> bool {
+        let (x, y) = self.mouse.pos;
+        let (l, ch) = (self.tg_layout(i), self.cell().1);
+        let (over_list, over_view) = (draw::contains(l.list, x, y), draw::contains(l.view, x, y));
+        if !over_list && !over_view {
+            return false;
+        }
+        let c = &mut self.app.chats;
+        c.menu = None;
+        c.settle_scroll();
+        let before = c.scroll;
+        if over_list {
+            c.listed.wheel(dy, precise, (2 * l.entry_h) as f32);
+        } else {
+            c.msgs.wheel(-dy, precise, (3 * ch) as f32);
+        }
+        c.mirror_scroll();
+        let moved = c.scroll != before;
+        let now = Instant::now();
+        if self.app.frame.is_none_or(|t| now.duration_since(t) > Duration::from_millis(50)) {
+            self.app.frame = Some(now);
+        }
+        if moved {
+            self.tg_scrolled(i);
+        }
+        self.tg_damage(s, i);
+        self.arm();
+        true
+    }
+
+    /// The messages' rows in view changed by scrolling: what came into view
+    /// is asked for (the selection stays where it was put, not pulled back).
+    fn tg_scrolled(&mut self, i: usize) {
+        let selected = self.app.chats.selected.take();
+        self.tg_follow(i);
+        self.app.chats.selected = selected;
+    }
+
+    /// One frame of the glides, from the timer.
+    fn tg_glide(&mut self, s: &mut State) {
+        let now = Instant::now();
+        let dt = self.app.frame.map_or(chatui::FRAME, |t| now.duration_since(t)).min(Duration::from_millis(50));
+        self.app.frame = Some(now);
+        let before = self.app.chats.scroll;
+        self.app.chats.advance(dt);
+        if self.app.chats.scroll != before && !self.app.windows.is_empty() {
+            self.tg_scrolled(0);
+        }
+        if !self.app.windows.is_empty() {
+            self.tg_damage(s, 0);
+        }
+    }
+
+    pub(crate) fn tg_wheel_px(&mut self, s: &mut State, i: usize, dy: f64, precise: bool) -> bool {
+        matches!(self.app.step, Step::Ready(_)) && self.tg_scroll(s, i, dy, precise)
+    }
+
     pub(crate) fn tg_wheel(&mut self, s: &mut State, i: usize, steps: i32) {
         let (x, y) = self.mouse.pos;
         if matches!(self.app.step, Step::Ready(_)) {
@@ -1271,17 +1345,8 @@ impl Client<Tg> {
                     return self.tg_damage(s, i);
                 }
             }
-            if draw::contains(l.list, x, y) {
-                let max = c.visible().len().saturating_sub(1);
-                c.list_top = (c.list_top as isize + steps as isize * 3).clamp(0, max as isize) as usize;
-                return self.tg_damage(s, i);
-            }
-            if draw::contains(l.view, x, y) {
-                c.scroll_by(-(steps as isize) * 3);
-                let selected = c.selected.take();
-                self.tg_follow(i);
-                self.app.chats.selected = selected;
-                return self.tg_damage(s, i);
+            if self.tg_scroll(s, i, steps as f64, false) {
+                return;
             }
             if !draw::contains(l.composer, x, y) {
                 return;
@@ -1502,6 +1567,7 @@ mod tests {
             ("tg-stickers", Step::Ready("Davide Lancini".into()), None, ""),
             ("tg-select", Step::Ready("Davide Lancini".into()), None, ""),
             ("tg-menu", Step::Ready("Davide Lancini".into()), None, ""),
+            ("tg-scrolled", Step::Ready("Davide Lancini".into()), None, ""),
         ];
         for (name, step, error, text) in shots {
             a.app.test_step(step, error);
@@ -1511,7 +1577,7 @@ mod tests {
             if name == "tg-none" {
                 a.app.test_close();
             }
-            if name == "tg-group" || name == "tg-rec" || name == "tg-drop" || name == "tg-react" || name == "tg-emoji" || name == "tg-stars" || name == "tg-search" || name == "tg-stickers" || name == "tg-select" || name == "tg-menu" {
+            if name == "tg-group" || name == "tg-rec" || name == "tg-drop" || name == "tg-react" || name == "tg-emoji" || name == "tg-stars" || name == "tg-search" || name == "tg-stickers" || name == "tg-select" || name == "tg-menu" || name == "tg-scrolled" {
                 a.app.test_close();
                 a.app.test_group();
             }
@@ -1535,6 +1601,13 @@ mod tests {
                 (c.stars_open, c.dropping, c.note, c.focus, c.filter, c.stickers) = (false, false, None, Focus::Composer, Editor::new(), None);
                 c.sel = Some(chats::Sel { anchor: (1, 9), head: (4, 21) });
                 c.scroll = 999;
+            }
+            if name == "tg-scrolled" {
+                let c = &mut a.app.chats;
+                (c.stars_open, c.dropping, c.note, c.focus, c.filter, c.stickers, c.sel, c.menu) = (false, false, None, Focus::Composer, Editor::new(), None, None, None);
+                c.list.extend((10..24).map(|k| chats::tests::chat(k, &format!("Chat {k}"), 0)));
+                c.scroll = 3;
+                c.list_top = 1;
             }
             if name == "tg-menu" {
                 let c = &mut a.app.chats;
@@ -1579,6 +1652,15 @@ mod tests {
             }
             a.tg_configure(&mut s, 0, 1);
             a.app.test_type(text);
+            if name == "tg-scrolled" {
+                // Half a row (and half an entry) past a whole one: both views cut a row at their edges.
+                let c = &mut a.app.chats;
+                let (h, e) = ((c.row_px / 2) as f32, (c.entry_px / 2) as f32);
+                c.msgs.set(c.msgs.pos() + h);
+                c.listed.set(c.listed.pos() + e);
+                c.mirror_scroll();
+                assert!(c.msgs_px().fract() == 0.0 && c.msgs_px() as i32 % c.row_px != 0, "scrolled by a part of a row");
+            }
             let mut px = vec![0u32; 1100 * 760];
             a.draw_tg(&mut Canvas::new(&mut px, 1100, 760), surface, true);
             let rgba: Vec<u8> = px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();
@@ -1597,6 +1679,39 @@ mod tests {
                 assert!(far * 50 < px.len(), "{name}: {far} pixels differ a lot on the GPU");
             }
         }
+    }
+
+    /// The cost of one frame of a glide: the whole window drawn, CPU target
+    /// (the GPU's is batched shapes, cheaper still). Prints the mean.
+    #[test]
+    fn a_scrolling_frame_is_cheap() {
+        let (ours, _theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut a = Client::with_stream(ours, Tg::default()).unwrap();
+        (a.compositor, a.wm_base, a.shm) = (100, 101, 102);
+        let mut s = State::default();
+        a.request(Open);
+        let surface = a.app.windows[0].surface;
+        a.app.set_pending(a.app.windows[0].toplevel(), (1100, 760));
+        a.tg_configure(&mut s, 0, 1);
+        a.app.test_step(Step::Ready("Davide Lancini".into()), None);
+        a.app.test_group();
+        a.tg_configure(&mut s, 0, 1);
+        let mut px = vec![0u32; 1100 * 760];
+        let frames = 60;
+        let start = Instant::now();
+        for f in 0..frames {
+            a.app.chats.msgs.set((f * 3) as f32);
+            a.app.chats.mirror_scroll();
+            a.draw_tg(&mut Canvas::new(&mut px, 1100, 760), surface, true);
+        }
+        let mean = start.elapsed() / frames;
+        let t = Instant::now();
+        for _ in 0..frames {
+            let _ = draw::rows(&a.app.chats, 60, a.cell());
+        }
+        eprintln!("tg: of which laying the rows out {:?}", t.elapsed() / frames);
+        eprintln!("tg: a frame of a scroll takes {mean:?} on the CPU");
+        assert!(mean < Duration::from_millis(250), "{mean:?} a frame");
     }
 
     fn tg(step: Step, text: &str) -> Tg {

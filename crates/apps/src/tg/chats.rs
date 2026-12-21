@@ -11,6 +11,7 @@ use ::tg::{Chat, ChatId, Cmd, Doing, Event, Folder, Kind, Msg, Pack, Sticker};
 use files::png::Image;
 
 use crate::audio::{PlayEvent, RecordEvent};
+use crate::chatui::Scroller;
 use crate::keyboard::mods;
 use crate::textedit::{Editor, Effect};
 
@@ -369,6 +370,17 @@ pub struct Chats {
     pub stickers: Option<StickerPanel>,
     /// The text selected across the messages.
     pub sel: Option<Sel>,
+    /// The messages' scroll, in pixels up from the bottom; `scroll` (whole
+    /// rows) is what it comes to, and whoever sets `scroll` moves it there.
+    pub msgs: Scroller,
+    /// The chat list's, in pixels down from the top, likewise with `list_top`.
+    pub listed: Scroller,
+    /// Pixels in a row of the messages and in an entry of the list.
+    pub row_px: i32,
+    pub entry_px: i32,
+    /// The newest message and number of rows last laid out, to keep the view
+    /// still when content comes in below it.
+    anchor: (Option<ChatId>, Option<i32>, usize),
     /// Where the button went down on text: dragging extends the selection from here.
     pub drag_from: Option<(i32, usize)>,
     /// What a download asked for is to be followed by.
@@ -436,6 +448,11 @@ impl Chats {
             emojis: None,
             stickers: None,
             sel: None,
+            msgs: Scroller::new(),
+            listed: Scroller::new(),
+            row_px: 16,
+            entry_px: 44,
+            anchor: (None, None, 0),
             drag_from: None,
             follow: HashMap::new(),
             sticker_sets: None,
@@ -653,17 +670,79 @@ impl Chats {
         self.open_chat(id)
     }
 
-    /// Keeps the open (or highlighted) chat between `top` and `top + rows`.
-    pub fn keep_listed(&mut self, rows: usize) {
+    /// Whether either view is still gliding.
+    pub fn scrolling(&self) -> bool {
+        self.msgs.moving() || self.listed.moving()
+    }
+
+    /// Where the messages are scrolled, in pixels up from the bottom: the
+    /// scroller's, unless `scroll` was set to something else since.
+    pub fn msgs_px(&self) -> f32 {
+        let (p, r) = (self.msgs.pos(), self.row_px.max(1) as f32);
+        if (p / r) as usize == self.scroll { p } else { self.scroll as f32 * r }
+    }
+
+    /// Where the list is scrolled, in pixels from the top.
+    pub fn list_px(&self) -> f32 {
+        let (p, e) = (self.listed.pos(), self.entry_px.max(1) as f32);
+        if (p / e) as usize == self.list_top { p } else { self.list_top as f32 * e }
+    }
+
+    /// Takes what was assigned to `scroll` and `list_top` into the scrollers.
+    pub fn settle_scroll(&mut self) {
+        let (r, e) = (self.row_px.max(1) as f32, self.entry_px.max(1) as f32);
+        if (self.msgs.pos() / r) as usize != self.scroll {
+            self.msgs.set(self.scroll as f32 * r);
+        }
+        if (self.listed.pos() / e) as usize != self.list_top {
+            self.listed.set(self.list_top as f32 * e);
+        }
+    }
+
+    /// `scroll` and `list_top` as the scrollers have them.
+    pub fn mirror_scroll(&mut self) {
+        self.scroll = (self.msgs.pos() / self.row_px.max(1) as f32) as usize;
+        self.list_top = (self.listed.pos() / self.entry_px.max(1) as f32) as usize;
+    }
+
+    /// Moves both glides on by `dt`; true while either still moves.
+    pub fn advance(&mut self, dt: Duration) -> bool {
+        self.settle_scroll();
+        let (a, b) = (self.msgs.step(dt), self.listed.step(dt));
+        self.mirror_scroll();
+        a || b
+    }
+
+    /// Lays out `n` rows of messages in a view `view_h` pixels high (and the
+    /// list's `entries` in `list_h`): the ranges, and the view kept still
+    /// when messages arrive below it while it is scrolled up.
+    pub fn fit_scroll(&mut self, n: usize, view_h: i32, entries: usize, list_h: i32) {
+        self.settle_scroll();
+        let newest = self.shown().last().map(|m| m.id);
+        let same_chat = self.anchor.0 == self.open;
+        self.msgs.set_max((n as i32 * self.row_px - view_h).max(0) as f32);
+        if same_chat && newest != self.anchor.1 && n > self.anchor.2 && self.anchor.2 > 0 && !self.msgs.at_origin() {
+            self.msgs.shift(((n - self.anchor.2) as i32 * self.row_px) as f32);
+        }
+        self.anchor = (self.open, newest, n);
+        self.listed.set_max((entries as i32 * self.entry_px - list_h).max(0) as f32);
+        self.mirror_scroll();
+    }
+
+    /// Brings the open (or highlighted) chat into the list's view, `view_h`
+    /// pixels high, gliding.
+    pub fn keep_listed(&mut self, view_h: i32) {
         let at = match self.open {
             Some(o) if self.focus != Focus::Filter => self.visible().iter().position(|i| self.list[*i].id == o),
             _ => Some(self.picked),
         };
         let Some(at) = at else { return };
-        if at < self.list_top {
-            self.list_top = at;
-        } else if rows > 0 && at >= self.list_top + rows {
-            self.list_top = at + 1 - rows;
+        let e = self.entry_px as f32;
+        let (top, bottom, at_px) = (at as f32 * e, (at + 1) as f32 * e, self.listed.target());
+        if top < at_px {
+            self.listed.go_to(top);
+        } else if view_h > 0 && bottom > at_px + view_h as f32 {
+            self.listed.go_to(bottom - view_h as f32);
         }
     }
 
@@ -1769,8 +1848,10 @@ impl Chats {
         Chats::edit(&mut self.composer, sym, text, m)
     }
 
+    /// Scrolls the messages `rows` up (negative: down), gliding.
     pub fn scroll_by(&mut self, rows: isize) {
-        self.scroll = (self.scroll as isize + rows).max(0) as usize;
+        self.settle_scroll();
+        self.msgs.notch(rows as f32, self.row_px as f32);
     }
 }
 
@@ -2312,6 +2393,52 @@ pub mod tests {
         let r = c.act(9, Act::Show);
         assert!(matches!(&r.cmds[..], [Cmd::Download { id: 9, .. }]) && c.note.is_some());
         assert_eq!(c.follow.get(&(a, 9)), Some(&Follow::Show));
+    }
+
+    #[test]
+    fn the_view_keeps_still_unless_it_is_at_the_bottom() {
+        let mut c = Chats::new();
+        c.apply(Event::Chats(vec![chat(1, "Anna", 0)]));
+        c.open_chat(c.list[0].id);
+        let a = c.list[0].id;
+        let say = |c: &mut Chats, ids: std::ops::RangeInclusive<i32>| {
+            for id in ids {
+                c.apply(Event::Message(msg(a, id, false, "x")));
+            }
+        };
+        say(&mut c, 1..=30);
+        // 3 rows a message; a view 100 px high.
+        c.row_px = 16;
+        c.fit_scroll(60, 100, 1, 400);
+        assert!(c.msgs.at_origin());
+        say(&mut c, 31..=31);
+        c.fit_scroll(62, 100, 1, 400);
+        assert!(c.msgs.at_origin(), "at the bottom it follows");
+        c.msgs.set(200.0);
+        c.mirror_scroll();
+        say(&mut c, 32..=32);
+        c.fit_scroll(64, 100, 1, 400);
+        assert_eq!(c.msgs.pos(), 232.0, "scrolled up it stays on what it showed");
+        // Older messages come in at the top: nothing moves.
+        c.apply(Event::History { chat: a, messages: (-9..=0).map(|id| msg(a, id, false, "old")).collect(), older: true });
+        c.fit_scroll(100, 100, 1, 400);
+        assert_eq!(c.msgs.pos(), 232.0);
+    }
+
+    #[test]
+    fn page_keys_glide_and_whole_row_assignments_jump() {
+        let mut c = Chats::new();
+        c.row_px = 16;
+        c.msgs.set_max(1000.0);
+        c.scroll_by(10);
+        assert_eq!((c.msgs.pos(), c.msgs.target()), (0.0, 160.0));
+        assert!(c.scrolling());
+        c.advance(Duration::from_millis(500));
+        assert_eq!((c.msgs.pos(), c.scroll), (160.0, 10));
+        // Code that sets `scroll` (a message sent: back to the bottom) is obeyed at once.
+        c.scroll = 0;
+        c.settle_scroll();
+        assert_eq!((c.msgs.pos(), c.msgs_px()), (0.0, 0.0));
     }
 
     #[test]

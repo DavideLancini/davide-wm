@@ -25,7 +25,6 @@ enum Target<'a> {
 pub struct Canvas<'a> {
     target: Target<'a>,
     w: i32,
-    h: i32,
     /// Drawing is limited to this box (x0, y0, x1, y1): the canvas, or what
     /// `with_clip` set.
     bounds: (i32, i32, i32, i32),
@@ -47,12 +46,12 @@ fn blend(dst: u32, src: u32, a: u32) -> u32 {
 
 impl<'a> Canvas<'a> {
     pub fn new(px: &'a mut [u32], w: i32, h: i32) -> Canvas<'a> {
-        Canvas { target: Target::Pixels(px), w, h, bounds: (0, 0, w, h) }
+        Canvas { target: Target::Pixels(px), w, bounds: (0, 0, w, h) }
     }
 
     /// A canvas of `w`×`h` on the GPU: a brush of that size.
     pub fn gpu(brush: ui::Brush<'a>, w: i32, h: i32) -> Canvas<'a> {
-        Canvas { target: Target::Gpu(brush), w, h, bounds: (0, 0, w, h) }
+        Canvas { target: Target::Gpu(brush), w, bounds: (0, 0, w, h) }
     }
 
     /// The part of a rectangle inside the canvas (and the clip in force).

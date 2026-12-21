@@ -123,3 +123,12 @@ the real clients accept them is what this checks. If something fails, note at wh
 - [ ] On a photo: "Copia immagine" then paste in an image editor or the file manager; on a sticker the same.
 - [ ] On a photo, file, voice note or video: "Apri", "Salva con nome…", "Mostra nella cartella" (the header says "scarico il file…", then the file manager shows the folder with the file under the cursor), "Copia percorso" (paste it in a terminal).
 - [ ] `~/.cache/davide-apps/tg/files/<chat>_<id>/` holds files named as in Telegram, voice notes `vocale-<id>.ogg`, videos `video-<id>.mp4`, photos `foto-<id>.jpg`; nothing else is downloaded unasked.
+
+## Smooth scrolling (2026-12-21)
+
+- [ ] The mouse wheel over the messages and over the list glides (about a tenth of a second) instead of jumping by rows; several notches in a row add up.
+- [ ] On the touchpad two fingers follow the movement exactly, with no lag, in both views; rows cut by the top or bottom edge are drawn cut, bubble corners and pictures included.
+- [ ] PageUp/PageDown in the chat, and the arrows moving the selected message past the edge, glide.
+- [ ] Scrolling to the top loads older messages without the view jumping; a new message arrives at the bottom: the view follows if it was at the bottom, stays where it was if scrolled up.
+- [ ] Clicks, the right-button menu and text selection by dragging land on the right row while it glides and when it stops half a row up; dragging past the edge scrolls.
+- [ ] While scrolling the compositor does not use much CPU (look at `top`).

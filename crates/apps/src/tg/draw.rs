@@ -569,10 +569,39 @@ pub fn rows(c: &Chats, cols: usize, (cw, ch): (i32, i32)) -> Vec<Row> {
     rows
 }
 
-/// The first row on screen, for `n` rows in a view of `view` rows
-/// scrolled `scroll` rows up from the bottom.
-pub fn first_row(n: usize, view: usize, scroll: usize) -> usize {
-    n.saturating_sub(view).saturating_sub(scroll)
+/// How far the messages are scrolled, in whole pixels, kept inside the
+/// `n` rows of `ch` pixels in a view `vh` high.
+pub fn scroll_offset(chats: &Chats, n: usize, vh: i32, ch: i32) -> i32 {
+    (chats.msgs_px().round() as i32).clamp(0, (n as i32 * ch - vh).max(0))
+}
+
+/// The rows (from, to) at least partly in a view `vh` high, `n` rows of
+/// `ch` pixels scrolled `pos` pixels up from the bottom.
+pub fn visible_rows(n: usize, pos: i32, vh: i32, ch: i32) -> (usize, usize) {
+    let (n, ch) = (n as i32, ch.max(1));
+    let start = (n - (vh + pos) / ch - 1).max(0);
+    let end = (n - pos / ch).clamp(0, n);
+    (start as usize, end.max(start) as usize)
+}
+
+/// The top of row `k` of `n` in a view at (`vy`, `vh`) scrolled `pos` up.
+pub fn row_top(n: usize, k: usize, pos: i32, (vy, vh): (i32, i32), ch: i32) -> i32 {
+    vy + vh - (n as i32 - k as i32) * ch + pos
+}
+
+/// The row under pixel `y` (`clamp`: the nearest one, for a point outside).
+pub fn row_at(n: usize, pos: i32, view: Rect, ch: i32, y: f64, clamp: bool) -> Option<usize> {
+    if n == 0 || (!clamp && !(y >= view.1 as f64 && y < (view.1 + view.3) as f64)) {
+        return None;
+    }
+    let below = ((view.1 + view.3 + pos) as f64 - y) / ch.max(1) as f64;
+    let k = n as isize - below.ceil() as isize;
+    if clamp { Some(k.clamp(0, n as isize - 1) as usize) } else { usize::try_from(k).ok().filter(|k| *k < n) }
+}
+
+/// The entry of the list under pixel `y`, the list scrolled `pos` pixels.
+pub fn list_entry_at(list: Rect, entry_h: i32, pos: i32, y: f64) -> usize {
+    (((y - list.1 as f64) + pos as f64) / entry_h.max(1) as f64).max(0.0) as usize
 }
 
 fn draw_pieces(c: &mut Canvas, g: &mut Glyphs, (x, y): (i32, i32), pieces: &[(String, Look)], room: usize) {
@@ -1042,20 +1071,23 @@ pub fn draw(c: &mut Canvas, g: &mut Glyphs, chats: &Chats, size: (i32, i32), err
     }
     chats.filter.draw_round(c, g, l.filter, focused && chats.focus == Focus::Filter, if chats.forward.is_some() { "inoltra a…" } else { "cerca una chat…" });
     let shown = chats.visible();
-    let entries = (l.list.3 / l.entry_h).max(1) as usize;
-    let top = chats.list_top.min(shown.len().saturating_sub(1));
-    for (k, &i) in shown.iter().enumerate().skip(top).take(entries + 1) {
-        let y = l.list.1 + (k - top) as i32 * l.entry_h;
-        let chat = &chats.list[i];
-        let lit = match chats.open {
-            Some(o) if chats.focus != Focus::Filter => o == chat.id,
-            _ => k == chats.picked,
-        };
-        if lit {
-            c.fill_round(l.list.0 + 4, y + 2, l.list.2 - 8, l.entry_h - 4, RADIUS, corner::ALL, theme::SELECTED);
+    let list_pos = (chats.list_px().round() as i32).clamp(0, (shown.len() as i32 * l.entry_h - l.list.3).max(0));
+    let first_entry = (list_pos / l.entry_h) as usize;
+    let on_screen = (l.list.3 / l.entry_h + 2) as usize;
+    c.with_clip(l.list, |c| {
+        for (k, &i) in shown.iter().enumerate().skip(first_entry).take(on_screen) {
+            let y = l.list.1 + k as i32 * l.entry_h - list_pos;
+            let chat = &chats.list[i];
+            let lit = match chats.open {
+                Some(o) if chats.focus != Focus::Filter => o == chat.id,
+                _ => k == chats.picked,
+            };
+            if lit {
+                c.fill_round(l.list.0 + 4, y + 2, l.list.2 - 8, l.entry_h - 4, RADIUS, corner::ALL, theme::SELECTED);
+            }
+            entry(c, g, chats, chat, (l.list.0, y, l.list.2, l.entry_h), now);
         }
-        entry(c, g, chats, chat, (l.list.0, y, l.list.2, l.entry_h), now);
-    }
+    });
     if chats.list.is_empty() {
         g.draw_text(c, (l.list.0 + PAD, l.list.1 + 4), "caricamento delle chat…", usize::MAX, theme::DIM, false);
     }
@@ -1111,12 +1143,14 @@ pub fn draw(c: &mut Canvas, g: &mut Glyphs, chats: &Chats, size: (i32, i32), err
     let cols = (vw / cw).max(1) as usize;
     let all = rows(chats, cols, g.cell);
     let marks = chats.sel_spans();
-    let view_rows = (vh / ch).max(0) as usize;
-    let first = first_row(all.len(), view_rows, chats.scroll);
+    let n = all.len();
+    let pos = scroll_offset(chats, n, vh, ch);
+    let (first, end) = visible_rows(n, pos, vh, ch);
     let loading = chats.open.and_then(|o| chats.history.get(&o)).is_some_and(|h| h.loading);
     let mut badges: Vec<Badge> = Vec::new();
-    for (k, row) in all.iter().enumerate().skip(first).take(view_rows) {
-        let y = vy + vh - (all.len().min(first + view_rows) - k) as i32 * ch;
+    c.with_clip(l.view, |c| {
+    for (k, row) in all.iter().enumerate().skip(first).take(end - first) {
+        let y = row_top(n, k, pos, (vy, vh), ch);
         if let Some(b) = &row.bubble {
             let armed = row.msg.is_some() && row.msg == chats.confirm;
             let picked = row.msg.is_some() && row.msg == chats.selected;
@@ -1198,10 +1232,11 @@ pub fn draw(c: &mut Canvas, g: &mut Glyphs, chats: &Chats, size: (i32, i32), err
             }
         }
     }
+    });
     if all.is_empty() && chats.open.is_some() {
         let text = if loading { "caricamento…" } else { "nessun messaggio" };
         g.draw_text(c, (vx, vy + 4), text, cols, theme::DIM, false);
-    } else if first == 0 && loading {
+    } else if first == 0 && pos >= (n as i32 * ch - vh).max(0) && loading {
         g.draw_text(c, (vx, vy), "caricamento…", cols, theme::DIM, false);
     }
 
