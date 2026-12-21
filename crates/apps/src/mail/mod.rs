@@ -14,6 +14,7 @@ use ::mail::{AccountInfo, Addr, Cmd, Draft, Event, Flags, Folder, Header, Kind, 
 use wire::*;
 
 use crate::canvas::Canvas;
+use crate::chatui::Scroller;
 use crate::client::{Client, PasteKind, Program, State};
 use crate::glyphs::Glyphs;
 use crate::keyboard::mods;
@@ -25,6 +26,8 @@ const TEXT_TYPES: [&str; 3] = ["text/plain;charset=utf-8", "text/plain", "UTF8_S
 /// A message chosen with the arrows is fetched when the choice rests this long.
 const SETTLE: Duration = Duration::from_millis(220);
 const SUGGESTIONS: usize = 5;
+/// Spacing of the rail, as in `chatui::PAD`.
+const PAD_RAIL: i32 = crate::chatui::PAD;
 
 mod key {
     pub const RETURN: u32 = 0xff0d;
@@ -120,11 +123,16 @@ pub struct Mail {
     filter: Editor,
     /// The chosen message of the open folder.
     sel: Option<u32>,
-    list_top: usize,
-    /// The first rail entry on screen.
-    rail_top: usize,
+    /// The three columns' scroll positions, in pixels.
+    list_scroll: Scroller,
+    rail_scroll: Scroller,
+    /// What the columns last scrolled to show (so that wheeling away is not undone).
+    followed: (Option<u32>, Option<(usize, String)>),
+    last_tick: Option<Instant>,
+    /// A list row's height, from the last layout.
+    row_h: i32,
     shown: Option<(u32, Shown)>,
-    body_scroll: usize,
+    body_scroll: Scroller,
     /// A message to fetch once the choice rests: when, and which.
     settle: Option<(Instant, u32)>,
     mode: Mode,
@@ -155,10 +163,13 @@ impl Default for Mail {
             threaded: true,
             filter: Editor::new(),
             sel: None,
-            list_top: 0,
-            rail_top: 0,
+            list_scroll: Scroller::new(),
+            rail_scroll: Scroller::new(),
+            followed: (None, None),
+            last_tick: None,
+            row_h: 40,
             shown: None,
-            body_scroll: 0,
+            body_scroll: Scroller::new(),
             settle: None,
             mode: Mode::Browse,
             addresses: Vec::new(),
@@ -227,7 +238,6 @@ impl Mail {
     pub(crate) fn rebuild(&mut self) {
         let shown: Vec<usize> = (0..self.headers.len()).filter(|&i| self.matches(&self.headers[i])).collect();
         self.rows = rows(&self.headers, &shown, self.threaded);
-        self.list_top = self.list_top.min(self.rows.len().saturating_sub(1));
     }
 
     pub(crate) fn current(&self) -> Option<&Header> {
@@ -271,8 +281,9 @@ impl Mail {
         self.rows.clear();
         self.sel = None;
         self.shown = None;
-        self.list_top = 0;
-        self.body_scroll = 0;
+        self.list_scroll.set(0.0);
+        self.body_scroll.set(0.0);
+        self.followed.0 = None;
         self.settle = None;
         self.filter = Editor::new();
         self.show = Show::All;
@@ -298,8 +309,18 @@ impl Mail {
             Event::Headers { account, folder, headers } => {
                 if Some(account) == self.account_id() && folder == self.folder {
                     let was = self.position();
+                    // What the view shows stays where it is when rows come or go above it.
+                    let rh = self.row_h.max(1) as f32;
+                    let first = (self.list_scroll.pos() / rh) as usize;
+                    let anchor = self.rows.get(first).map(|r| (self.headers[r.at].uid, self.list_scroll.pos() - first as f32 * rh));
                     self.headers = headers;
                     self.rebuild();
+                    if let Some((uid, frac)) = anchor.filter(|_| self.list_scroll.pos() > 0.0) {
+                        if let Some(k) = self.rows.iter().position(|r| self.headers[r.at].uid == uid) {
+                            let moved = k as f32 * rh + frac - self.list_scroll.pos();
+                            self.list_scroll.shift(moved);
+                        }
+                    }
                     if self.sel.is_some_and(|u| !self.headers.iter().any(|h| h.uid == u)) {
                         // The chosen message left the folder: the one that took its place.
                         self.sel = was.and_then(|p| self.rows.get(p.min(self.rows.len().saturating_sub(1)))).map(|r| self.headers[r.at].uid);
@@ -314,7 +335,7 @@ impl Mail {
             Event::Shown { account, folder, uid, shown } => {
                 if Some(account) == self.account_id() && folder == self.folder && self.sel == Some(uid) {
                     self.shown = Some((uid, *shown));
-                    self.body_scroll = 0;
+                    self.body_scroll.set(0.0);
                 }
             }
             Event::Draft { account, draft } => {
@@ -444,6 +465,10 @@ impl Mail {
         hits.into_iter().take(SUGGESTIONS).cloned().collect()
     }
 
+    fn scrolling(&self) -> bool {
+        self.list_scroll.moving() || self.rail_scroll.moving() || self.body_scroll.moving()
+    }
+
     fn timed(&self) -> bool {
         self.settle.is_some() || self.notice.is_some()
     }
@@ -543,7 +568,15 @@ impl Program for Mail {
     }
 
     fn tick_every(&self) -> Option<Duration> {
-        self.timed().then_some(Duration::from_millis(100))
+        if self.scrolling() {
+            Some(crate::chatui::FRAME)
+        } else {
+            self.timed().then_some(Duration::from_millis(100))
+        }
+    }
+
+    fn wheel_px(c: &mut Client<Mail>, s: &mut State, i: usize, dy: f64, precise: bool) -> bool {
+        c.mail_wheel_px(s, i, dy, precise)
     }
 
     fn tick(c: &mut Client<Mail>, s: &mut State) {
@@ -681,7 +714,7 @@ impl Client<Mail> {
         if self.app.shown.as_ref().is_some_and(|(u, _)| *u != uid) {
             self.app.shown = None;
         }
-        self.app.body_scroll = 0;
+        self.app.body_scroll.set(0.0);
         let cached = self.app.headers.iter().find(|h| h.uid == uid).is_some_and(|h| h.cached);
         if at_once || cached {
             self.app.settle = None;
@@ -708,6 +741,14 @@ impl Client<Mail> {
         if self.app.notice.as_ref().is_some_and(|(_, t)| t.elapsed() > Duration::from_secs(8)) {
             self.app.notice = None;
         }
+        let now = Instant::now();
+        let dt = self.app.last_tick.map_or(crate::chatui::FRAME, |t| now.duration_since(t)).min(Duration::from_millis(100));
+        self.app.last_tick = Some(now);
+        let a = &mut self.app;
+        let moved = [a.rail_scroll.step(dt), a.list_scroll.step(dt), a.body_scroll.step(dt)];
+        if !moved.contains(&true) {
+            a.last_tick = None;
+        }
         if !self.app.windows.is_empty() {
             self.mail_damage(s, 0);
         }
@@ -716,33 +757,46 @@ impl Client<Mail> {
     /// The list scrolled so the chosen message shows.
     fn mail_follow(&mut self, i: usize) {
         let l = self.mail_layout(i);
-        let shown = (l.list.3 / l.entry_h).max(1) as usize;
-        let at = self.app.position();
-        let ch = self.cell().1;
-        let avail = l.rail_avail;
+        let cell = self.cell();
+        let body_total = draw::body_total(&self.app, &l, cell);
         let rail = self.app.rail();
         let cur = rail.iter().position(|e| match e {
             Entry::Folder(a, f) => *a == self.app.account && self.app.folders[*a][*f].name == self.app.folder,
             Entry::Account(a) => *a == self.app.account && self.app.folders.get(*a).is_none_or(Vec::is_empty),
         });
-        if let Some(cur) = cur {
-            let t = &mut self.app;
-            t.rail_top = t.rail_top.min(rail.len().saturating_sub(1));
-            if cur < t.rail_top {
-                t.rail_top = cur;
-            }
-            while t.rail_top < cur && draw::rail_view(t, ch, avail, t.rail_top).1 <= cur {
-                t.rail_top += 1;
-            }
-        }
+        let at = self.app.position();
         let t = &mut self.app;
-        t.list_top = t.list_top.min(t.rows.len().saturating_sub(1));
-        if let Some(at) = at {
-            if at < t.list_top {
-                t.list_top = at;
-            } else if at >= t.list_top + shown {
-                t.list_top = at + 1 - shown;
+        t.row_h = l.entry_h;
+        let view = l.rail_clip.3 as f32;
+        t.rail_scroll.set_max(l.rail_total as f32 - view);
+        t.list_scroll.set_max(l.list_total as f32 - l.list.3 as f32);
+        t.body_scroll.set_max(body_total as f32 - l.body.3 as f32);
+        // Only a new choice brings itself into view: wheeling away stays away.
+        let key = cur.map(|_| (t.account, t.folder.clone()));
+        if let (Some(cur), true) = (cur, key != t.followed.1) {
+            let off = t.rail_scroll.pos().round() as i32;
+            let r = l.rail_items[cur].1;
+            let (top, bottom) = (r.1 + off, r.1 + off + r.3);
+            let margin = draw::rail_height(&Entry::Account(0), cell.1) + 2 * PAD_RAIL;
+            if (top as f32) < t.rail_scroll.target() + margin as f32 {
+                t.rail_scroll.go_to((top - margin) as f32);
+            } else if bottom as f32 > t.rail_scroll.target() + view - PAD_RAIL as f32 {
+                t.rail_scroll.go_to((bottom as f32) - view + PAD_RAIL as f32);
             }
+            t.followed.1 = key;
+        }
+        let sel = t.sel;
+        if sel != t.followed.0 {
+            if let Some(at) = at {
+                let (top, bottom) = ((at as i32 * l.entry_h) as f32, ((at as i32 + 1) * l.entry_h) as f32);
+                let lh = l.list.3 as f32;
+                if top < t.list_scroll.target() {
+                    t.list_scroll.go_to(top);
+                } else if bottom > t.list_scroll.target() + lh {
+                    t.list_scroll.go_to(bottom - lh);
+                }
+            }
+            t.followed.0 = sel;
         }
     }
 
@@ -909,8 +963,8 @@ impl Client<Mail> {
         if ctrl && matches!(base, Some(0x77 | 0x71)) {
             return self.mail_close(s, i);
         }
-        let body_rows = (self.mail_layout(i).body.3 / self.cell().1).max(1) as isize;
-        let body_max = draw::body_max(&self.app, self.app.windows[i].size, self.cell());
+        let body_view = self.mail_layout(i).body.3 as f32;
+        let line = self.cell().1 as f32;
         let t = &mut self.app;
         match &mut t.mode {
             Mode::Auth(_) | Mode::SignIn { .. } | Mode::NoClient { .. } if sym == key::ESCAPE => t.mode = Mode::Browse,
@@ -1047,8 +1101,8 @@ impl Client<Mail> {
                                 self.mail_want(uid, false);
                             }
                         }
-                        key::PAGE_UP => t.body_scroll = t.body_scroll.saturating_sub((body_rows as usize).max(2) - 1),
-                        key::PAGE_DOWN => t.body_scroll = (t.body_scroll + (body_rows as usize).max(2) - 1).min(body_max),
+                        key::PAGE_UP => t.body_scroll.go_to(t.body_scroll.target() - (body_view - line).max(line)),
+                        key::PAGE_DOWN => t.body_scroll.go_to(t.body_scroll.target() + (body_view - line).max(line)),
                         key::HOME if ctrl => {
                             if let Some(uid) = t.pick(isize::MIN / 2) {
                                 self.mail_want(uid, false);
@@ -1059,8 +1113,8 @@ impl Client<Mail> {
                                 self.mail_want(uid, false);
                             }
                         }
-                        key::HOME if t.filter.text().is_empty() => t.body_scroll = 0,
-                        key::END if t.filter.text().is_empty() => t.body_scroll = body_max,
+                        key::HOME if t.filter.text().is_empty() => t.body_scroll.go_to(0.0),
+                        key::END if t.filter.text().is_empty() => t.body_scroll.go_to(t.body_scroll.max()),
                         key::ESCAPE => {
                             t.filter = Editor::new();
                             t.rebuild();
@@ -1068,7 +1122,7 @@ impl Client<Mail> {
                         _ => match t.filter.key(sym, text, m) {
                             Effect::Unhandled => return,
                             Effect::Done => {
-                                t.list_top = 0;
+                                t.list_scroll.go_to(0.0);
                                 t.rebuild();
                             }
                             Effect::Copy(text) => self.set_text_clipboard(text),
@@ -1095,15 +1149,16 @@ impl Client<Mail> {
         let l = self.mail_layout(i);
         let rail = self.app.rail();
         let editing = matches!(self.app.mode, Mode::Compose(_));
-        if let Some((k, _)) = l.rail_items.iter().find(|(_, r)| contains(*r, x, y)) {
-            self.mail_select_entry(rail[*k]);
+        let in_rail = |r: crate::chatui::Rect| contains(r, x, y) && contains(l.rail_clip, x, y);
+        if let Some((k, _)) = l.rail_pin.filter(|(_, r)| in_rail(*r)).or_else(|| l.rail_items.iter().find(|(_, r)| in_rail(*r)).copied()) {
+            self.mail_select_entry(rail[k]);
         } else if contains(l.compose, x, y) {
             self.mail_compose(None);
         } else if let Some(k) = l.chips.iter().position(|r| contains(*r, x, y)) {
             self.app.show = [Show::All, Show::Unread, Show::Starred][k];
             self.app.rebuild();
         } else if contains(l.list, x, y) {
-            let k = self.app.list_top + ((y - l.list.1 as f64) / l.entry_h as f64) as usize;
+            let k = ((y - l.list.1 as f64 + self.app.list_scroll.pos().round() as f64) / l.entry_h as f64) as usize;
             if let Some(uid) = self.app.rows.get(k).map(|r| self.app.headers[r.at].uid) {
                 self.app.sel = Some(uid);
                 if matches!(self.app.mode, Mode::Confirm) {
@@ -1199,28 +1254,36 @@ impl Client<Mail> {
         }
     }
 
+    /// The wheel, in whole steps: only the editor's body takes it (the
+    /// columns scroll by pixels, in `mail_wheel_px`).
     pub(crate) fn mail_wheel(&mut self, s: &mut State, i: usize, steps: i32) {
         use crate::chatui::contains;
         let (x, y) = self.mouse.pos;
         let l = self.mail_layout(i);
+        if let (Mode::Compose(c), true) = (&mut self.app.mode, contains(l.body, x, y)) {
+            c.editors[3].wheel(steps);
+            self.mail_damage(s, i);
+        }
+    }
+
+    /// The wheel or a touchpad over a column: scrolls it by pixels.
+    pub(crate) fn mail_wheel_px(&mut self, s: &mut State, i: usize, dy: f64, precise: bool) -> bool {
+        use crate::chatui::contains;
+        let (x, y) = self.mouse.pos;
+        let l = self.mail_layout(i);
+        let ch = self.cell().1 as f32;
+        let a = &mut self.app;
         if contains(l.rail, x, y) && x < l.list.0 as f64 {
-            let ch = self.cell().1;
-            let last = draw::rail_last_top(&self.app, ch, l.rail_avail);
-            self.app.rail_top = (self.app.rail_top as isize + steps as isize).clamp(0, last as isize) as usize;
+            a.rail_scroll.wheel(dy, precise, 3.0 * ch);
         } else if contains(l.list, x, y) {
-            let max = self.app.rows.len().saturating_sub(1);
-            self.app.list_top = (self.app.list_top as isize + steps as isize * 3).clamp(0, max as isize) as usize;
-        } else if contains(l.body, x, y) {
-            if let Mode::Compose(c) = &mut self.app.mode {
-                c.editors[3].wheel(steps);
-            } else {
-                let max = draw::body_max(&self.app, self.app.windows[i].size, self.cell());
-                self.app.body_scroll = ((self.app.body_scroll as isize + steps as isize * 3).max(0) as usize).min(max);
-            }
+            a.list_scroll.wheel(dy, precise, l.entry_h as f32);
+        } else if contains(l.body, x, y) && !matches!(a.mode, Mode::Compose(_)) {
+            a.body_scroll.wheel(dy, precise, 3.0 * ch);
         } else {
-            return;
+            return false;
         }
         self.mail_damage(s, i);
+        true
     }
 
     pub(crate) fn draw_mail(&self, c: &mut Canvas, surface: u32, focused: bool) {
@@ -1364,6 +1427,20 @@ mod tests {
     }
 
     #[test]
+    fn the_list_keeps_what_it_shows_when_rows_come_above_it() {
+        let mut a = app();
+        a.account = 0;
+        a.row_h = 40;
+        a.list_scroll.set_max(10_000.0);
+        a.list_scroll.set(2.0 * 40.0 + 10.0);
+        let mut more = headers();
+        more.push(msg(7, "Nuovo <n@example.com>", "Appena arrivato", "<7@x>", "", 0, 10));
+        a.apply(Event::Headers { account: "personale".into(), folder: "INBOX".into(), headers: more });
+        assert_eq!(a.list_scroll.pos(), 3.0 * 40.0 + 10.0, "one row more above: the view moved down by a row, to the same message and offset");
+        assert!(!a.list_scroll.moving());
+    }
+
+    #[test]
     fn events_drive_the_prompts() {
         let mut a = app();
         a.apply(Event::NeedPassword { account: "personale".into(), wrong: true });
@@ -1408,7 +1485,7 @@ mod tests {
         a.mail_configure(&mut s, 0, 1);
         let mut gpu = render::Renderer::new("/dev/dri/renderD128").ok();
         let mut shapes = ui::Shapes::new();
-        for name in ["mail-list", "mail-compose", "mail-password", "mail-signin", "mail-noclient", "mail-none", "mail-confirm", "mail-small", "mail-small-scrolled"] {
+        for name in ["mail-list", "mail-compose", "mail-password", "mail-signin", "mail-noclient", "mail-none", "mail-confirm", "mail-small", "mail-small-scrolled", "mail-half", "mail-small-half"] {
             let (sw, sh) = if name.starts_with("mail-small") { (700, 400) } else { (1200, 760) };
             a.app.set_pending(a.app.windows[0].toplevel, (sw, sh));
             let w = a.app.windows.remove(0);
@@ -1446,7 +1523,6 @@ mod tests {
             }
             if name == "mail-small-scrolled" {
                 let ch = a.cell().1;
-                a.app.rail_top = 8;
                 a.app.needs[1].1 = Need::Ready;
                 a.app.sel = Some(1);
                 a.app.account = 1;
@@ -1454,6 +1530,14 @@ mod tests {
                 let _ = ch;
             }
             a.mail_configure(&mut s, 0, 1);
+            if name.ends_with("half") || name.ends_with("scrolled") {
+                // Scrolled by half a row in each column: partial rows at the edges.
+                a.mail_follow(0);
+                let ch = a.cell().1 as f32;
+                a.app.rail_scroll.set(if name.ends_with("scrolled") { 3.5 * (ch + 16.0) } else { (ch + 16.0) / 2.0 });
+                a.app.list_scroll.set(a.app.row_h as f32 * 0.5);
+                a.app.body_scroll.set(ch / 2.0);
+            }
             if let Mode::Password { editor, .. } = &mut a.app.mode {
                 editor.insert_text("abc");
             }

@@ -31,13 +31,19 @@ const ATTACH_ROWS: usize = 4;
 
 pub struct Layout {
     pub rail: Rect,
-    /// The rail's entries on screen: their index in `Mail::rail()` and where.
+    /// Every rail entry: its index in `Mail::rail()` and where (the scroll
+    /// offset applied; those outside `rail_clip` are not drawn).
     pub rail_items: Vec<(usize, Rect)>,
+    /// Where the rail's entries show, and the height of all of them.
+    pub rail_clip: Rect,
+    pub rail_total: i32,
+    /// The account heading held at the top while its folders pass under it.
+    pub rail_pin: Option<(usize, Rect)>,
     /// The rail's scrollbar thumb, if it scrolls, and the list's.
     pub rail_bar: Option<Rect>,
-    /// Pixels the rail's entries may fill.
-    pub rail_avail: i32,
     pub list_bar: Option<Rect>,
+    /// The height of all the list's rows.
+    pub list_total: i32,
     pub compose: Rect,
     pub filter: Rect,
     pub chips: [Rect; 3],
@@ -67,38 +73,6 @@ pub fn rail_height(e: &Entry, ch: i32) -> i32 {
     }
 }
 
-/// What the rail shows from entry `top` in `avail` pixels: the account
-/// heading pinned above when `top` is one of its folders, and the end
-/// (exclusive) of the entries that fit.
-pub fn rail_view(app: &Mail, ch: i32, avail: i32, top: usize) -> (Option<usize>, usize) {
-    let rail = app.rail();
-    let top = top.min(rail.len().saturating_sub(1));
-    let mut y = 0;
-    let pin = match rail.get(top) {
-        Some(Entry::Folder(a, _)) => rail.iter().position(|e| matches!(e, Entry::Account(x) if x == a)),
-        _ => None,
-    };
-    if let Some(p) = pin {
-        y += rail_height(&rail[p], ch) + 4;
-    }
-    let mut end = top;
-    while end < rail.len() {
-        let hgt = rail_height(&rail[end], ch) + 4;
-        if y + hgt > avail && end > top {
-            break;
-        }
-        y += hgt;
-        end += 1;
-    }
-    (pin, end)
-}
-
-/// The first entry from which the rest of the rail fits.
-pub fn rail_last_top(app: &Mail, ch: i32, avail: i32) -> usize {
-    let n = app.rail().len();
-    (0..n).find(|&t| rail_view(app, ch, avail, t).1 >= n).unwrap_or(n.saturating_sub(1))
-}
-
 fn rail_width(app: &Mail, cw: i32) -> i32 {
     let mut longest = 8;
     for (a, acc) in app.accounts.iter().enumerate() {
@@ -117,20 +91,24 @@ pub fn layout(app: &Mail, (w, h): (i32, i32), (cw, ch): (i32, i32)) -> Layout {
     let icon = ch + 14;
     let compose = (PAD, h - PAD - (ch + 14), rw - 2 * PAD, ch + 14);
     let rail = app.rail();
-    let avail = compose.1 - PAD - PAD;
-    let (pin, end) = rail_view(app, ch, avail, app.rail_top);
-    let top = app.rail_top.min(rail.len().saturating_sub(1));
+    let rail_clip = (0, 0, rw - 1, compose.1 - PAD);
+    let off = app.rail_scroll.pos().round() as i32;
     let mut rail_items = Vec::new();
-    let mut y = PAD;
-    for k in pin.into_iter().chain(top..end) {
-        let hgt = rail_height(&rail[k], ch);
+    let (mut y, mut rail_total) = (PAD - off, PAD);
+    for (k, e) in rail.iter().enumerate() {
+        let hgt = rail_height(e, ch);
         rail_items.push((k, (4, y, rw - 8, hgt)));
         y += hgt + 4;
+        rail_total += hgt + 4;
     }
-    let rail_bar = (top > 0 || end < rail.len()).then(|| {
-        let n = rail.len() as i32;
-        let (th, ty) = (avail * (end - top) as i32 / n, PAD + avail * top as i32 / n);
-        (rw - 5, ty, 3, th.max(12))
+    let rail_pin = rail_items.iter().find(|(_, r)| r.1 + r.3 > 0).and_then(|(k, _)| match rail[*k] {
+        Entry::Folder(a, _) => rail_items.iter().find(|(j, r)| matches!(rail[*j], Entry::Account(x) if x == a) && r.1 < PAD).map(|(j, r)| (*j, (4, PAD, r.2, r.3))),
+        _ => None,
+    });
+    let view = rail_clip.3;
+    let rail_bar = (rail_total > view).then(|| {
+        let th = (view * view / rail_total).max(12);
+        (rw - 5, (view - th) * off.max(0) / (rail_total - view).max(1), 3, th)
     });
     let filter = search_rect(list_x, lw, ch);
     let cy = filter.1 + filter.3 + 6;
@@ -184,13 +162,13 @@ pub fn layout(app: &Mail, (w, h): (i32, i32), (cw, ch): (i32, i32)) -> Layout {
         _ => Vec::new(),
     };
     let link = (rx + PAD, header_h + PAD + 2 * ch, 30 * cw, ch + 12);
-    let shown = (list_h / (2 * ch + 14)).max(1) as usize;
-    let list_bar = (app.rows.len() > shown).then(|| {
-        let n = app.rows.len() as i32;
-        let top = app.list_top.min(app.rows.len() - 1) as i32;
-        (list_x + lw - 4, list_y + list_h * top / n, 3, (list_h * shown as i32 / n).max(12))
+    let list_total = app.rows.len() as i32 * (2 * ch + 14);
+    let list_bar = (list_total > list_h).then(|| {
+        let th = (list_h * list_h / list_total).max(12);
+        let off = app.list_scroll.pos().round() as i32;
+        (list_x + lw - 4, list_y + (list_h - th) * off / (list_total - list_h).max(1), 3, th)
     });
-    Layout { rail: (0, 0, rw, h), rail_items, rail_bar, rail_avail: avail, list_bar, compose, filter, chips, list: (list_x, list_y, lw, list_h), entry_h: 2 * ch + 14, header, buttons, narrow, attach, body, fields, suggest, send, draft, cancel, link }
+    Layout { rail: (0, 0, rw, h), rail_items, rail_clip, rail_total, rail_pin, rail_bar, list_bar, list_total, compose, filter, chips, list: (list_x, list_y, lw, list_h), entry_h: 2 * ch + 14, header, buttons, narrow, attach, body, fields, suggest, send, draft, cancel, link }
 }
 
 fn person(key: &str) -> Color {
@@ -243,6 +221,39 @@ fn size_of(n: usize) -> String {
     }
 }
 
+fn rail_entry(c: &mut Canvas, g: &mut Glyphs, app: &Mail, e: Entry, r: Rect) {
+    let (cw, ch) = g.cell;
+    match e {
+        Entry::Account(a) => {
+            let acc = &app.accounts[a];
+            let (_, warn) = need_text(app.need(a));
+            let room = ((r.2 - if warn.is_some() { ch } else { 0 }) / cw).max(1) as usize;
+            g.draw_text(c, (r.0 + cw / 2 + 2, r.1 + 5), &acc.address, room, SKIN.accent, true);
+            if let Some(color) = warn {
+                glyph(c, g, WARN, (r.0 + r.2 - ch - 2, r.1 + 4, ch), ch * 3 / 4, color);
+            }
+        }
+        Entry::Folder(a, f) => {
+            let folder = &app.folders[a][f];
+            let here = a == app.account && folder.name == app.folder;
+            if here {
+                c.fill_round(r.0, r.1, r.2, r.3, RADIUS, corner::ALL, SKIN.selected);
+            }
+            let badge = if folder.unread > 0 { folder.unread.to_string() } else { String::new() };
+            let bw = if badge.is_empty() { 0 } else { (cells(&badge) as i32 + 1) * cw };
+            let room = ((r.2 - bw) / cw - 1).max(1) as usize;
+            let ty = r.1 + (r.3 - ch) / 2;
+            g.draw_text(c, (r.0 + cw / 2 + 2 + cw, ty), &folder.title(), room.saturating_sub(1), if here { theme::FG } else { theme::DIM }, here || folder.unread > 0);
+            if bw > 0 {
+                let bx = r.0 + r.2 - bw - 4;
+                let (fill, ink) = if here { (theme::FG, theme::BG) } else { (theme::LINE, theme::FG) };
+                c.fill_round(bx, ty + 2, bw, ch - 4, (ch - 4) / 2, corner::ALL, fill);
+                g.draw_text(c, (bx + cw / 2, ty + 1), &badge, usize::MAX, ink, true);
+            }
+        }
+    }
+}
+
 fn entry(c: &mut Canvas, g: &mut Glyphs, app: &Mail, row: &::mail::model::Row, (x, y, w, h): Rect, now: i64) {
     let (cw, ch) = g.cell;
     let m = &app.headers[row.at];
@@ -283,39 +294,20 @@ pub fn draw(c: &mut Canvas, g: &mut Glyphs, app: &Mail, size: (i32, i32), focuse
     c.fill(l.rail.2 - 1, 0, 1, h, theme::LINE);
     c.fill(l.list.0 + l.list.2, 0, 1, h, theme::LINE);
 
-    // The rail.
+    // The rail, clipped to its column; the heading of the account whose
+    // folders are passing stays on top of them.
     let rail = app.rail();
-    for (k, r) in &l.rail_items {
-        match &rail[*k] {
-            Entry::Account(a) => {
-                let acc = &app.accounts[*a];
-                let (_, warn) = need_text(app.need(*a));
-                let room = ((r.2 - if warn.is_some() { ch } else { 0 }) / cw).max(1) as usize;
-                g.draw_text(c, (r.0 + cw / 2 + 2, r.1 + 5), &acc.address, room, SKIN.accent, true);
-                if let Some(color) = warn {
-                    glyph(c, g, WARN, (r.0 + r.2 - ch - 2, r.1 + 4, ch), ch * 3 / 4, color);
-                }
-            }
-            Entry::Folder(a, f) => {
-                let folder = &app.folders[*a][*f];
-                let here = *a == app.account && folder.name == app.folder;
-                if here {
-                    c.fill_round(r.0, r.1, r.2, r.3, RADIUS, corner::ALL, SKIN.selected);
-                }
-                let badge = if folder.unread > 0 { folder.unread.to_string() } else { String::new() };
-                let bw = if badge.is_empty() { 0 } else { (cells(&badge) as i32 + 1) * cw };
-                let room = ((r.2 - bw) / cw - 1).max(1) as usize;
-                let ty = r.1 + (r.3 - ch) / 2;
-                g.draw_text(c, (r.0 + cw / 2 + 2 + cw, ty), &folder.title(), room.saturating_sub(1), if here { theme::FG } else { theme::DIM }, here || folder.unread > 0);
-                if bw > 0 {
-                    let bx = r.0 + r.2 - bw - 4;
-                    let (fill, ink) = if here { (theme::FG, theme::BG) } else { (theme::LINE, theme::FG) };
-                    c.fill_round(bx, ty + 2, bw, ch - 4, (ch - 4) / 2, corner::ALL, fill);
-                    g.draw_text(c, (bx + cw / 2, ty + 1), &badge, usize::MAX, ink, true);
-                }
+    c.with_clip(l.rail_clip, |c| {
+        for (k, r) in &l.rail_items {
+            if r.1 + r.3 > 0 && r.1 < l.rail_clip.3 {
+                rail_entry(c, g, app, rail[*k], *r);
             }
         }
-    }
+        if let Some((k, r)) = l.rail_pin {
+            c.fill(0, 0, l.rail_clip.2, r.1 + r.3 + 4, theme::RAIL);
+            rail_entry(c, g, app, rail[k], r);
+        }
+    });
     if let Some((x, y, w, hh)) = l.rail_bar {
         c.fill_round(x, y, w, hh, 1, corner::ALL, theme::LINE);
     }
@@ -342,18 +334,21 @@ pub fn draw(c: &mut Canvas, g: &mut Glyphs, app: &Mail, size: (i32, i32), focuse
         let tw = cells(label) as i32 * cw;
         g.draw_text(c, (r.0 + (r.2 - tw) / 2, r.1 + 3), label, cells(label), if on { theme::FG } else { theme::DIM }, on);
     }
-    let entries = (l.list.3 / l.entry_h).max(1) as usize;
     if let Some((x, y, w, hh)) = l.list_bar {
         c.fill_round(x, y, w, hh, 1, corner::ALL, theme::LINE);
     }
-    let top = app.list_top.min(app.rows.len().saturating_sub(1));
-    for (k, row) in app.rows.iter().enumerate().skip(top).take(entries) {
-        let y = l.list.1 + (k - top) as i32 * l.entry_h;
-        if app.sel == Some(app.headers[row.at].uid) {
-            c.fill_round(l.list.0 + 4, y + 2, l.list.2 - 8, l.entry_h - 4, RADIUS, corner::ALL, SKIN.selected);
+    let off = app.list_scroll.pos().round() as i32;
+    c.with_clip(l.list, |c| {
+        let first = (off / l.entry_h) as usize;
+        let last = ((off + l.list.3) / l.entry_h + 1) as usize;
+        for (k, row) in app.rows.iter().enumerate().skip(first).take(last - first + 1) {
+            let y = l.list.1 + k as i32 * l.entry_h - off;
+            if app.sel == Some(app.headers[row.at].uid) {
+                c.fill_round(l.list.0 + 4, y + 2, l.list.2 - 8, l.entry_h - 4, RADIUS, corner::ALL, SKIN.selected);
+            }
+            entry(c, g, app, row, (l.list.0, y, l.list.2, l.entry_h), now);
         }
-        entry(c, g, app, row, (l.list.0, y, l.list.2, l.entry_h), now);
-    }
+    });
     if app.rows.is_empty() {
         let t = if app.accounts.is_empty() { "" } else if app.headers.is_empty() { if app.busy { "" } else { "nessun messaggio" } } else { "nessun risultato" };
         g.draw_text(c, (l.list.0 + PAD, l.list.1 + 4), t, usize::MAX, theme::DIM, false);
@@ -498,17 +493,20 @@ pub fn draw(c: &mut Canvas, g: &mut Glyphs, app: &Mail, size: (i32, i32), focuse
     let cols = ((bw / cw) as usize).max(1);
     let text = if s.text.trim().is_empty() { "(nessun testo)" } else { s.text.as_str() };
     let lines = wrap(text, cols);
-    let rows = (bh / ch).max(1) as usize;
-    let top = app.body_scroll.min(lines.len().saturating_sub(rows));
-    for (k, line) in lines.iter().enumerate().skip(top).take(rows) {
-        let t = &text[line.start..line.end];
-        let color = if t.starts_with('>') { theme::DIM } else { theme::FG };
-        g.draw_text(c, (bx, by + (k - top) as i32 * ch), t, usize::MAX, color, false);
-    }
-    if lines.len() > rows {
+    let total = lines.len() as i32 * ch;
+    let off = app.body_scroll.pos().round() as i32;
+    c.with_clip((bx, by, bw, bh), |c| {
+        let first = (off / ch) as usize;
+        for (k, line) in lines.iter().enumerate().skip(first).take((bh / ch + 2) as usize) {
+            let t = &text[line.start..line.end];
+            let color = if t.starts_with('>') { theme::DIM } else { theme::FG };
+            g.draw_text(c, (bx, by + k as i32 * ch - off), t, usize::MAX, color, false);
+        }
+    });
+    if total > bh {
         let (tx, tw) = (bx + bw + PAD / 2, 3);
-        let th = (bh * rows as i32 / lines.len() as i32).max(16);
-        let ty = by + (bh - th) * top as i32 / (lines.len() - rows).max(1) as i32;
+        let th = (bh * bh / total).max(16);
+        let ty = by + (bh - th) * off / (total - bh).max(1);
         c.fill_round(tx, ty, tw, th, 1, corner::ALL, theme::LINE);
     }
     if s.from_html {
@@ -558,12 +556,10 @@ fn draw_compose(c: &mut Canvas, g: &mut Glyphs, app: &Mail, comp: &Compose, l: &
     }
 }
 
-/// How far the message text can scroll (lines) in this window.
-pub fn body_max(app: &Mail, size: (i32, i32), cell: (i32, i32)) -> usize {
-    let l = layout(app, size, cell);
+/// The height of the message text, wrapped for this window.
+pub fn body_total(app: &Mail, l: &Layout, cell: (i32, i32)) -> i32 {
     let Some((_, s)) = &app.shown else { return 0 };
     let cols = ((l.body.2 / cell.0) as usize).max(1);
     let text = if s.text.trim().is_empty() { "(nessun testo)" } else { s.text.as_str() };
-    let rows = (l.body.3 / cell.1).max(1) as usize;
-    wrap(text, cols).len().saturating_sub(rows)
+    wrap(text, cols).len() as i32 * cell.1
 }
