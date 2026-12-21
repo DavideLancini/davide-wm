@@ -668,7 +668,11 @@ impl Client<Mail> {
     /// Opens a folder: its cache, then the server's news.
     fn mail_open_folder(&mut self, account: usize, folder: &str) {
         let Some(id) = self.app.accounts.get(account).map(|a| a.id.clone()) else { return };
-        self.app.set_folder(account, folder);
+        // The folder already open stays as it is (messages, choice, scroll): the
+        // server is only asked again, and what it says is merged into the list.
+        if account != self.app.account || folder != self.app.folder {
+            self.app.set_folder(account, folder);
+        }
         if !matches!(self.app.mode, Mode::Compose(_)) && self.app.prompt(account) {
             return;
         }
@@ -1438,6 +1442,59 @@ mod tests {
         a.apply(Event::Headers { account: "personale".into(), folder: "INBOX".into(), headers: more });
         assert_eq!(a.list_scroll.pos(), 3.0 * 40.0 + 10.0, "one row more above: the view moved down by a row, to the same message and offset");
         assert!(!a.list_scroll.moving());
+    }
+
+    /// A window with the sample mailbox, no back end.
+    fn open_window(a: Mail) -> (Client<Mail>, State) {
+        let (ours, _theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut c = Client::with_stream(ours, Mail::default()).unwrap();
+        (c.compositor, c.wm_base, c.shm) = (100, 101, 102);
+        let mut s = State::default();
+        c.request(Open { import: false });
+        c.app.set_pending(c.app.windows[0].toplevel, (1200, 760));
+        c.mail_configure(&mut s, 0, 1);
+        let w = c.app.windows.remove(0);
+        c.app = a;
+        c.app.windows.push(w);
+        c.mail_follow(0);
+        (c, s)
+    }
+
+    #[test]
+    fn choosing_the_open_folder_again_keeps_its_messages_and_scroll() {
+        let mut a = app();
+        a.sel = Some(3);
+        let (mut c, _s) = open_window(a);
+        c.app.list_scroll.set_max(500.0);
+        c.app.list_scroll.set(37.0);
+        let (rows, scroll) = (c.app.rows.len(), c.app.list_scroll.pos());
+        // Two clicks, a double click: every selection of the same folder.
+        for _ in 0..3 {
+            c.mail_select_entry(Entry::Folder(0, 0));
+            assert_eq!((c.app.rows.len(), c.app.sel, c.app.list_scroll.pos(), c.app.headers.len()), (rows, Some(3), scroll, 6));
+        }
+        // The heading of the account opens its first folder: the same one.
+        c.mail_select_entry(Entry::Account(0));
+        c.mail_select_entry(Entry::Account(0));
+        assert_eq!((c.app.rows.len(), c.app.sel), (rows, Some(3)));
+        // What the server says meanwhile is merged without a flicker.
+        c.app.apply(Event::Headers { account: "personale".into(), folder: "INBOX".into(), headers: headers() });
+        assert_eq!((c.app.rows.len(), c.app.list_scroll.pos()), (rows, scroll));
+    }
+
+    #[test]
+    fn a_late_answer_for_the_folder_left_does_not_replace_the_current_list() {
+        let (mut c, _s) = open_window(app());
+        c.mail_select_entry(Entry::Folder(0, 2));
+        assert_eq!((c.app.folder.as_str(), c.app.headers.len()), ("Sent", 0), "another folder starts empty");
+        c.app.apply(Event::Headers { account: "personale".into(), folder: "INBOX".into(), headers: headers() });
+        assert!(c.app.headers.is_empty(), "the old folder's answer is ignored");
+        c.mail_select_entry(Entry::Folder(0, 0));
+        c.mail_select_entry(Entry::Folder(0, 2));
+        c.app.apply(Event::Headers { account: "personale".into(), folder: "Sent".into(), headers: headers()[..2].to_vec() });
+        assert_eq!((c.app.folder.as_str(), c.app.headers.len()), ("Sent", 2));
+        c.app.apply(Event::Headers { account: "personale".into(), folder: "INBOX".into(), headers: headers() });
+        assert_eq!(c.app.headers.len(), 2);
     }
 
     #[test]
