@@ -126,6 +126,8 @@ struct Hit {
 }
 
 enum HitKind {
+    /// The line that asks the phone for older messages.
+    Load,
     Pic,
     /// The lines of a document's card.
     Card,
@@ -369,6 +371,14 @@ pub struct Wa {
     /// What the messages' extent was and what the last message was, to keep
     /// the view in place when content comes.
     extent: (f32, String),
+    /// What the list last followed (the selection, the folder, the filter): it
+    /// follows again only when that changes, never while the person scrolls.
+    follow_key: String,
+    /// All the stored messages of the open chat are shown.
+    exhausted: bool,
+    /// What came of asking the phone for older ones, and since when it is asked.
+    phone_line: Option<String>,
+    phone_asked: Option<Instant>,
     /// How many messages were shown when older ones were last asked for.
     asked: Option<usize>,
     composer: Editor,
@@ -428,7 +438,7 @@ pub struct Wa {
 
 impl Default for Wa {
     fn default() -> Wa {
-        Wa { windows: Vec::new(), backend: None, step: Step::Starting, notice: None, failure: None, drafts: Vec::new(), held: None, ban: None, sending: Vec::new(), chats: Vec::new(), open: None, msgs: Vec::new(), list_scroll: Scroller::new(), folder: 0, filter: Editor::new(), picked: 0, focus: Focus::Filter, scroll: Scroller::new(), extent: (0.0, String::new()), asked: None, composer: Editor::new(), active: false, typing: None, menu: None, media: HashMap::new(), acks: HashMap::new(), reactions: HashMap::new(), typing_in: HashMap::new(), online: HashMap::new(), replying: None, editing: None, forwarding: None, files: HashMap::new(), follow: HashMap::new(), fetching: HashSet::new(), fetch_failed: HashSet::new(), playing: None, player: None, recorder: None, recording: None, dropping: false, drop: None, emojis: None, stickers: None, sticker_pics: HashMap::new(), avatars: HashMap::new(), avatars_asked: HashSet::new(), sel: None, selecting: false, chooser: None, note: None, notices: Vec::new(), notified: Vec::new() }
+        Wa { windows: Vec::new(), backend: None, step: Step::Starting, notice: None, failure: None, drafts: Vec::new(), held: None, ban: None, sending: Vec::new(), chats: Vec::new(), open: None, msgs: Vec::new(), list_scroll: Scroller::new(), folder: 0, filter: Editor::new(), picked: 0, focus: Focus::Filter, scroll: Scroller::new(), extent: (0.0, String::new()), follow_key: String::new(), exhausted: false, phone_line: None, phone_asked: None, asked: None, composer: Editor::new(), active: false, typing: None, menu: None, media: HashMap::new(), acks: HashMap::new(), reactions: HashMap::new(), typing_in: HashMap::new(), online: HashMap::new(), replying: None, editing: None, forwarding: None, files: HashMap::new(), follow: HashMap::new(), fetching: HashSet::new(), fetch_failed: HashSet::new(), playing: None, player: None, recorder: None, recording: None, dropping: false, drop: None, emojis: None, stickers: None, sticker_pics: HashMap::new(), avatars: HashMap::new(), avatars_asked: HashSet::new(), sel: None, selecting: false, chooser: None, note: None, notices: Vec::new(), notified: Vec::new() }
     }
 }
 
@@ -561,7 +571,19 @@ impl Wa {
     }
 
     pub fn ctx(&self) -> draw::Ctx<'_> {
-        draw::Ctx { media: &self.media, acks: &self.acks, reactions: &self.reactions }
+        draw::Ctx { media: &self.media, acks: &self.acks, reactions: &self.reactions, top: self.top_line() }
+    }
+
+    /// The line at the top of a chat whose stored messages are all shown.
+    fn top_line(&self) -> Option<String> {
+        if !self.exhausted || self.open.is_none() {
+            return None;
+        }
+        Some(match (&self.phone_asked, &self.phone_line) {
+            (Some(_), _) => "Richiesta al telefono: attendo la risposta…".to_string(),
+            (None, Some(t)) => format!("{t} · clicca per riprovare"),
+            (None, None) => "Carica messaggi più vecchi dal telefono".to_string(),
+        })
     }
 
     pub fn take_notices(&mut self) -> Vec<Notice> {
@@ -649,7 +671,7 @@ impl Wa {
 
     /// Something in the indicator changes with time.
     fn timed(&self) -> bool {
-        self.held.is_some() || self.ban.is_some() || self.failure.is_some() || !self.sending.is_empty() || !self.typing_in.is_empty()
+        self.held.is_some() || self.ban.is_some() || self.failure.is_some() || !self.sending.is_empty() || !self.typing_in.is_empty() || self.phone_asked.is_some()
     }
 
     /// Forgets what ran out.
@@ -658,6 +680,10 @@ impl Wa {
         self.ban = self.ban.filter(|t| *t > now);
         self.failure = self.failure.take().filter(|(_, t)| *t > now);
         self.typing_in.retain(|_, t| *t > now);
+        if self.phone_asked.is_some_and(|t| now.duration_since(t) > Duration::from_secs(60)) {
+            self.phone_asked = None;
+            self.phone_line = Some("il telefono non ha risposto (o non ha altro)".into());
+        }
     }
 
     /// Opens a chat: its messages are asked for, the view goes to the end.
@@ -670,6 +696,7 @@ impl Wa {
         self.extent = (0.0, String::new());
         self.asked = None;
         (self.replying, self.editing, self.sel) = (None, None, None);
+        (self.exhausted, self.phone_line, self.phone_asked) = (false, None, None);
         self.composer = Editor::new();
         if let Some(k) = self.drafts.iter().position(|(c, _)| c == id) {
             let (_, text) = self.drafts.remove(k);
@@ -1007,8 +1034,11 @@ impl Client<Wa> {
             (Some(o), Focus::Composer) => ids.iter().position(|i| i == o),
             _ => Some(t.picked),
         };
-        // The chosen or open chat comes into view, gliding.
-        if let Some(at) = at {
+        // The list follows the selection only when the selection (or the folder, or
+        // the filter) changes: never while the person scrolls the list.
+        let key = format!("{:?}|{}|{}|{}", t.open.as_ref().filter(|_| t.focus == Focus::Composer), t.picked, t.folder, t.filter.text());
+        let changed = std::mem::replace(&mut t.follow_key, key.clone()) != key;
+        if let Some(at) = at.filter(|_| changed) {
             let (top, bottom) = ((at as i32 * eh) as f32, ((at as i32 + 1) * eh) as f32);
             let (pos, view) = (t.list_scroll.target(), l.list.3 as f32);
             if top < pos {
@@ -1150,8 +1180,18 @@ impl Client<Wa> {
                     note!("window: limit shown: {what}, {wait_ms} ms, refused {refused}");
                     t.held = Some(Held { what, refused, ready: now + wait, shown: now + wait.max(SHOWN) });
                 }
+                Event::PhoneAnswer { chat, text } => {
+                    if t.open.as_deref() == Some(chat.as_str()) {
+                        if !text.contains("attendo") {
+                            t.phone_asked = None;
+                        }
+                        t.phone_line = Some(text);
+                    }
+                }
                 Event::Fresh(chat) => {
                     if t.open.as_deref() == Some(chat.as_str()) {
+                        (t.phone_asked, t.phone_line) = (None, Some("ricevuti dal telefono altri messaggi".into()));
+                        t.exhausted = false;
                         t.asked = None;
                         more.push(Cmd::Older { chat, have: t.msgs.len() });
                     }
@@ -1248,11 +1288,9 @@ impl Client<Wa> {
                         }
                         t.learn(&msgs);
                         t.msgs = msgs;
-                        // A chat the phone never sent messages for: ask it, once.
-                        if t.msgs.is_empty() && t.asked.is_none() {
-                            t.asked = Some(0);
-                            more.push(Cmd::Older { chat: chat.clone(), have: 0 });
-                        }
+                        // A page that came back short was the last of what we hold.
+                        let want = t.asked.map_or(::wa::PAGE, |h| h + ::wa::LOCAL_PAGE);
+                        t.exhausted = t.msgs.len() < want;
                         if t.active {
                             reads.push(chat);
                         }
@@ -1485,7 +1523,8 @@ impl Client<Wa> {
         let (_, ch) = self.cell();
         let t = &mut self.app;
         let Some(chat) = t.open.clone() else { return };
-        if t.scroll.pos() >= t.scroll.max() - ch as f32 && t.asked != Some(t.msgs.len()) {
+        // Twenty rows from the top: the next page of what is on our disk is read.
+        if !t.exhausted && t.scroll.pos() >= t.scroll.max() - 20.0 * ch as f32 && t.asked != Some(t.msgs.len()) {
             t.asked = Some(t.msgs.len());
             let have = t.msgs.len();
             self.wa_send(Cmd::Older { chat, have });
@@ -1537,7 +1576,7 @@ impl Client<Wa> {
                     let acts = self.app.chat_acts(&chat);
                     self.app.menu = Some(Menu { chat, msg: None, at: (x as i32, y as i32), acts, hover: None, armed: None });
                 }
-            } else if let (Some(chat), Some(hit)) = (self.app.open.clone(), self.wa_hit(i, x, y)) {
+            } else if let (Some(chat), Some(hit)) = (self.app.open.clone(), self.wa_hit(i, x, y).filter(|h| !matches!(h.kind, HitKind::Load))) {
                 let id = self.app.msgs[hit.msg].id.clone();
                 let acts = self.app.message_acts(&id);
                 if !acts.is_empty() {
@@ -1784,6 +1823,9 @@ impl Client<Wa> {
         let seen = draw::visible_rows(all.len(), l.view, ch, t.scroll.pos().round() as i32);
         let (k, _) = *seen.iter().find(|(_, top)| (*top as f64) <= y && y < (*top + ch) as f64)?;
         let r = all.get(k)?;
+        if r.load {
+            return Some(Hit { msg: 0, byte: None, kind: HitKind::Load });
+        }
         if r.day {
             return None;
         }
@@ -1819,8 +1861,17 @@ impl Client<Wa> {
 
     /// A left click on a message: its media, or the start of a selection.
     fn wa_click(&mut self, i: usize, hit: Hit, shift: bool) {
+        if let HitKind::Load = hit.kind {
+            if let (Some(chat), None) = (self.app.open.clone(), self.app.phone_asked) {
+                (self.app.phone_asked, self.app.phone_line) = (Some(Instant::now()), None);
+                self.wa_send(Cmd::Phone(chat));
+                self.arm();
+            }
+            return;
+        }
         let id = self.app.msgs[hit.msg].id.clone();
         match hit.kind {
+            HitKind::Load => {}
             HitKind::Pic | HitKind::Card => {
                 self.app.sel = None;
                 let kind = self.app.media.get(&id).map(|s| s.info.kind);
@@ -2215,6 +2266,37 @@ mod tests {
     }
 
     #[test]
+    fn the_list_follows_the_selection_only_when_it_changes() {
+        let (ours, _theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut a = Client::with_stream(ours, Wa::default()).unwrap();
+        (a.compositor, a.wm_base, a.shm) = (100, 101, 102);
+        let mut s = State::default();
+        a.request(Open { window: true });
+        a.app.set_pending(a.app.windows[0].toplevel, (1100, 760));
+        a.wa_configure(&mut s, 0, 1);
+        a.app.step = Step::Ready;
+        a.app.chats = (0..60).map(|k| chat(&format!("{k:02}@s.whatsapp.net"), &format!("Chat {k}"), 1000 - k, "x", 0)).collect();
+        a.app.picked = 2;
+        a.wa_follow(0);
+        let eh = a.wa_layout(0).entry_h as f32;
+        // The person scrolls forty entries down, with the third still selected.
+        a.app.list_scroll.set(40.0 * eh);
+        for _ in 0..5 {
+            a.wa_follow(0);
+        }
+        assert_eq!(a.app.list_scroll.pos(), 40.0 * eh, "the list fought the wheel");
+        // The wheel goes on from where it is.
+        a.mouse.pos = (300.0, 300.0);
+        a.wa_wheel_px(&mut s, 0, 3.0, false);
+        a.wa_follow(0);
+        assert!(a.app.list_scroll.target() > 40.0 * eh);
+        // Choosing another chat brings it into view.
+        a.app.picked = 5;
+        a.wa_follow(0);
+        assert!(a.app.list_scroll.target() < 40.0 * eh);
+    }
+
+    #[test]
     fn rows_show_at_a_pixel_offset_with_the_edge_rows_partly() {
         let view = (0, 100, 200, 100);
         // At rest: the last four rows of ten, 25 px each.
@@ -2325,6 +2407,7 @@ mod tests {
                 a.app.scroll.set(1.5 * ch);
                 a.app.list_scroll.set_max(300.0);
                 a.app.list_scroll.set(30.0);
+                a.app.exhausted = true;
             }
             if name == "wa-panels" {
                 a.app.open = Some(group.into());

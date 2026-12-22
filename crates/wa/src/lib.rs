@@ -104,6 +104,14 @@ fn wipe_session(dir: &std::path::Path) {
     }
 }
 
+/// One look at the governor for what the program does on its own: yes (and it
+/// is counted) or no, with nothing said to the window.
+fn permit(gov: &Mutex<Governor>, kind: Kind) -> bool {
+    let verdict = gov.lock().unwrap().ask(kind, Instant::now());
+    note!("governor {kind:?}: {verdict:?}");
+    verdict == Verdict::Now
+}
+
 /// Waits for the governor's leave to make a call of `kind` without telling
 /// the window (for what the person did not ask for).
 async fn ask_quietly(gov: &Mutex<Governor>, kind: Kind) {
@@ -123,7 +131,7 @@ async fn refresh_descriptors(client: &Arc<Client>, store: &Mutex<Store>, gov: &M
     let newest = store.lock().unwrap().messages(chat, 1).into_iter().next();
     let Some(newest) = newest else { return };
     let Ok(jid) = chat.parse::<Jid>() else { return };
-    if allow(gov, Kind::Lookup, false, out).await.is_err() {
+    if !permit(gov, Kind::Lookup) {
         return;
     }
     if shared.asking.lock().unwrap().replace(Instant::now()).is_some_and(|t| t.elapsed() < ASKING_FOR) {
@@ -135,9 +143,8 @@ async fn refresh_descriptors(client: &Arc<Client>, store: &Mutex<Store>, gov: &M
         r.insert(chat.to_string());
         let _ = std::fs::write(shared.dir.join("refreshed"), r.iter().map(|c| format!("{c}\n")).collect::<String>());
     }
-    if let Err(e) = call("fetch_message_history", chat, client.fetch_message_history(&jid, &newest.id, newest.mine, newest.time * 1000, 50)).await {
-        out.send(Event::Notice(format!("cronologia: {e}")));
-    }
+    let _ = call("fetch_message_history", chat, client.fetch_message_history(&jid, &newest.id, newest.mine, newest.time * 1000, 50)).await;
+    let _ = out;
 }
 
 /// Looks up the queued pictures, one at a time, at the governor's pace.
@@ -431,6 +438,9 @@ async fn fetch_media(client: &Client, store: &Mutex<Store>, gov: &Mutex<Governor
     Ok(path)
 }
 
+/// Stored messages sent to the window at a time when it scrolls back.
+pub const LOCAL_PAGE: usize = 200;
+
 /// How long one request for older messages is waited for before another is
 /// made.
 const ASKING_FOR: Duration = Duration::from_secs(60);
@@ -481,7 +491,7 @@ pub fn autostart() -> bool {
 }
 
 /// Messages sent to the window when a chat is opened.
-const PAGE: usize = 80;
+pub const PAGE: usize = 80;
 
 /// What the window asks for.
 pub enum Cmd {
@@ -497,9 +507,11 @@ pub enum Cmd {
     /// The chat is open: its latest messages, and its unread count back to
     /// zero here.
     Open(String),
-    /// The person scrolled to the top of the `have` messages shown: more of
-    /// the stored ones, or, with none left, a request to the phone for older.
+    /// The person scrolled near the top of the `have` messages shown: more of
+    /// the stored ones (from our disk only).
     Older { chat: String, have: usize },
+    /// The person asked the phone for older messages than ours, once.
+    Phone(String),
     /// The person looked at the chat's new messages (the window is in front):
     /// the read receipts go out, at a human pace.
     Read(String),
@@ -529,6 +541,7 @@ impl Cmd {
             Cmd::Msg { chat, id, act } => format!("Msg {chat} {id} {}", match act { MsgAct::Edit(t) => format!("Edit ({} chars)", t.chars().count()), a => format!("{a:?}") }),
             Cmd::Open(c) => format!("Open {c}"),
             Cmd::Older { chat, have } => format!("Older {chat} ({have} shown)"),
+            Cmd::Phone(c) => format!("Phone {c}"),
             Cmd::Read(c) => format!("Read {c}"),
             Cmd::Typing(c) => format!("Typing {c}"),
             Cmd::Fetch { chat, id } => format!("Fetch {chat} {id}"),
@@ -620,6 +633,9 @@ pub enum Event {
     MediaFailed { chat: String, id: String, reason: String },
     /// A chat has older messages than the window shows: the phone sent more.
     Fresh(String),
+    /// What came of asking the phone for older messages (for the line at the
+    /// top of the chat).
+    PhoneAnswer { chat: String, text: String },
     /// Something the person should know: a call refused by the governor, a
     /// failure.
     Notice(String),
@@ -1653,7 +1669,7 @@ async fn handle(cmd: Cmd, client: Arc<Client>, store: Arc<Mutex<Store>>, gov: Ar
                 refresh_descriptors(&client, &store, &gov, &shared, &out, &chat).await;
             }
             // Online and last seen: for the chat in front only, one at a time.
-            if chat.ends_with("@s.whatsapp.net") && allow(&gov, Kind::Lookup, false, &out).await.is_ok() {
+            if chat.ends_with("@s.whatsapp.net") && permit(&gov, Kind::Lookup) {
                 if let Ok(jid) = chat.parse::<Jid>() {
                     let before = shared.followed.lock().unwrap().replace(jid.clone());
                     if let Some(old) = before.filter(|o| *o != jid) {
@@ -1664,37 +1680,42 @@ async fn handle(cmd: Cmd, client: Arc<Client>, store: Arc<Mutex<Store>>, gov: Ar
             }
         }
         Cmd::Older { chat, have } => {
-            let (msgs, total, oldest, listed) = {
+            // What is on our disk, a page at a time: no network, no budget.
+            let (msgs, total) = {
                 let s = store.lock().unwrap();
-                let all = s.messages(&chat, usize::MAX);
-                (shown(&s, &chat, have + PAGE), all.len(), all.into_iter().next(), s.chat(&chat).map_or(0, |c| c.time))
+                (shown(&s, &chat, have + LOCAL_PAGE), s.count(&chat))
             };
-            if total > have {
-                note!("older {chat}: {} of {total} stored messages", msgs.len());
-                return out.send(Event::History { chat, msgs });
-            }
+            note!("older {chat}: {} of {total} stored messages to the window", msgs.len());
+            out.send(Event::History { chat: chat.clone(), msgs });
+            let list = store.lock().unwrap().reactions(&chat);
+            out.send(Event::Reactions { chat, list });
+        }
+        Cmd::Phone(chat) => {
+            // The person asked, once: the phone is asked for 50 messages older
+            // than the oldest we hold.
+            let (oldest, listed) = {
+                let s = store.lock().unwrap();
+                (s.messages(&chat, usize::MAX).into_iter().next(), s.chat(&chat).map_or(0, |c| c.time))
+            };
             // A chat the phone listed without sending its messages has nothing
             // to start from: its last message's time stands in for one.
             let anchor = match oldest {
                 Some(m) => (m.id, m.mine, m.time),
                 None if listed > 0 => (String::new(), false, listed + 1),
-                None => {
-                    note!("older {chat}: nothing stored, no time to ask from");
-                    return;
-                }
+                None => return out.send(Event::PhoneAnswer { chat, text: "nessun messaggio da cui partire".into() }),
             };
             if let Err(reason) = allow(&gov, Kind::Lookup, false, &out).await {
-                note!("older {chat}: not asked: {reason}");
-                return out.send(Event::Notice(format!("cronologia: {reason}")));
+                note!("phone {chat}: not asked: {reason}");
+                return out.send(Event::PhoneAnswer { chat, text: reason });
             }
             if shared.asking.lock().unwrap().replace(Instant::now()).is_some_and(|t| t.elapsed() < ASKING_FOR) {
-                note!("older {chat}: another request is still out");
-                return;
+                note!("phone {chat}: another request is still out");
+                return out.send(Event::PhoneAnswer { chat, text: "un'altra richiesta è ancora in corso".into() });
             }
             let Ok(jid) = chat.parse::<Jid>() else { return };
-            out.send(Event::Limit { what: "cronologia dal telefono".into(), wait_ms: ASKING_FOR.as_millis() as u64, refused: false });
-            if let Err(e) = call("fetch_message_history", &chat, client.fetch_message_history(&jid, &anchor.0, anchor.1, anchor.2 * 1000, 50)).await {
-                out.send(Event::Notice(format!("cronologia: {e}")));
+            match call("fetch_message_history", &chat, client.fetch_message_history(&jid, &anchor.0, anchor.1, anchor.2 * 1000, 50)).await {
+                Ok(_) => out.send(Event::PhoneAnswer { chat, text: "richiesta inviata al telefono, attendo la risposta…".into() }),
+                Err(e) => out.send(Event::PhoneAnswer { chat, text: format!("richiesta non riuscita: {e}") }),
             }
         }
         Cmd::SendFile { chat, path, caption, voice } => {
@@ -1776,7 +1797,6 @@ async fn handle(cmd: Cmd, client: Arc<Client>, store: Arc<Mutex<Store>>, gov: Ar
                 return out.send(Event::Notice(format!("risincronizzazione: {reason}")));
             }
             use whatsapp_rust::{AppStateResyncMode, WAPatchName};
-            out.send(Event::Limit { what: "stato della chat dal telefono".into(), wait_ms: 8000, refused: false });
             match call("resync_app_state", "", client.resync_app_state([WAPatchName::Regular, WAPatchName::CriticalUnblockLow], AppStateResyncMode::Snapshot)).await {
                 Ok(report) => note!("resync: synced {:?}, not synced {:?}", report.synced, report.unsynced().collect::<Vec<_>>()),
                 Err(e) => {
@@ -1804,7 +1824,10 @@ async fn allow(gov: &Mutex<Governor>, kind: Kind, wait: bool, out: &Out) -> Resu
         match verdict {
             Verdict::Now => return Ok(()),
             Verdict::After(d) if wait => {
-                limit(d, false);
+                // A short gap between two messages is routine; a long wait is told.
+                if d > Duration::from_secs(3) {
+                    limit(d, false);
+                }
                 tokio::time::sleep(d).await;
             }
             Verdict::After(d) => return Err(format!("troppo presto, ancora {} ms", d.as_millis())),

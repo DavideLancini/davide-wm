@@ -39,6 +39,8 @@ Sending was checked on the real account on 2026-12-17 (the log showed verdict No
 
 24. Scrolling: the wheel glides in short steps; two fingers on the touchpad move the list or the messages exactly as far as the fingers go; the rows at the edges are cut, not jumped; when a message arrives while you read older ones the view does not move; Page Up/Down glide; selecting with the mouse beyond the view scrolls.
 
+25. Scroll the chat list far past the open chat with the wheel or touchpad: it stays where you put it (it only follows when you change the selection with the arrows or open a chat). Scroll back in a chat: older messages appear from our disk without any triangle; at the very top a green line offers to ask the phone, and says the result.
+
 If something does not work, `~/.local/share/davide-apps/wa/wa.log` says what was asked, what the governor and the library answered and how long it took (no message texts).
 
 Known gaps: media (shown as 📷 Foto, 🎤 Messaggio vocale…), replies, reactions, voice, calls, group members, notifications, the profile pictures.

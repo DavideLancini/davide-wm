@@ -101,6 +101,8 @@ pub struct Row {
     pub voice: Option<(usize, usize)>,
     /// Our message was read: its ticks are lit.
     pub read: bool,
+    /// The line at the top that asks the phone for older messages.
+    pub load: bool,
 }
 
 /// What the rows need besides the messages.
@@ -110,6 +112,8 @@ pub struct Ctx<'a> {
     pub acks: &'a std::collections::HashMap<String, u8>,
     /// The reactions of the open chat's messages: who, emoji.
     pub reactions: &'a std::collections::HashMap<String, Vec<(String, String)>>,
+    /// The line at the top of the chat, when what is stored is all shown.
+    pub top: Option<String>,
 }
 
 /// The size a picture is shown at: its own shape, within a box that fits the view.
@@ -135,13 +139,17 @@ pub fn rows(msgs: &[Msg], ctx: &Ctx, group: bool, cols: usize, cell @ (cw, ch): 
     let maxw = cols.saturating_sub(gutter + 3).clamp(8, BUBBLE_COLS);
     let mut out = Vec::new();
     let mut day = None;
+    if let Some(t) = ctx.top.as_deref() {
+        let width = cells(t) + 2;
+        out.push(Row { mine: false, msg: 0, left: cols.saturating_sub(width) / 2, width, text: t.to_string(), start: None, name: None, sender: None, first: true, last: true, time: None, day: true, pic: None, voice: None, read: false, load: true });
+    }
     for (mi, m) in msgs.iter().enumerate() {
         let (y, mo, d, _, _) = local(m.time);
         if day != Some((y, mo, d)) {
             day = Some((y, mo, d));
             let text = format!("{d} {} {y}", MONTHS[(mo as usize).clamp(1, 12) - 1]);
             let width = cells(&text) + 2;
-            out.push(Row { mine: false, msg: mi, left: cols.saturating_sub(width) / 2, width, text, start: None, name: None, sender: None, first: true, last: true, time: None, day: true, pic: None, voice: None, read: false });
+            out.push(Row { mine: false, msg: mi, left: cols.saturating_sub(width) / 2, width, text, start: None, name: None, sender: None, first: true, last: true, time: None, day: true, pic: None, voice: None, read: false, load: false });
         }
         let name = (group && !m.mine).then(|| {
             let n = if m.name.is_empty() { super::name_of(&m.from) } else { m.name.clone() };
@@ -219,7 +227,7 @@ pub fn rows(msgs: &[Msg], ctx: &Ctx, group: bool, cols: usize, cell @ (cw, ch): 
         let width = inner + 2;
         let left = if m.mine { cols.saturating_sub(width) } else { gutter };
         let sender = (group && !m.mine).then(|| (if m.name.is_empty() { super::name_of(&m.from) } else { m.name.clone() }, m.from.clone()));
-        let plain = |text: String, start: Option<usize>, first: bool, last: bool| Row { mine: m.mine, msg: mi, text, start, name: None, sender: None, first, last, left, width, time: None, day: false, pic: None, voice: None, read: false };
+        let plain = |text: String, start: Option<usize>, first: bool, last: bool| Row { mine: m.mine, msg: mi, text, start, name: None, sender: None, first, last, left, width, time: None, day: false, pic: None, voice: None, read: false, load: false };
         let named_row = name.is_some();
         if let Some(nm) = name {
             let mut r = plain(String::new(), None, true, false);
@@ -525,7 +533,7 @@ fn draw_body(c: &mut Canvas, g: &mut Glyphs, wa: &Wa, size: (i32, i32), focused:
         let bw = r.width as i32 * cw;
         if r.day {
             c.fill_round(x, y + 1, bw, ch - 2, RADIUS, corner::ALL, theme::PILL);
-            g.draw_text(c, (x + cw, y), &r.text, r.width.saturating_sub(2), theme::DIM, false);
+            g.draw_text(c, (x + cw, y), &r.text, r.width.saturating_sub(2), if r.load { SKIN.accent } else { theme::DIM }, r.load);
             continue;
         }
         let corners = if r.first { corner::TOP } else { 0 } | if r.last { corner::BOTTOM } else { 0 };

@@ -610,6 +610,11 @@ impl Store {
         self.messages(chat, n).iter().filter(|m| m.media.is_empty() && is_media_text(&m.text) && !m.mine).count()
     }
 
+    /// How many messages of a chat are stored.
+    pub fn count(&self, chat: &str) -> usize {
+        self.messages(chat, usize::MAX).len()
+    }
+
     /// One message of a chat by its id.
     pub fn find(&self, chat: &str, id: &str) -> Option<Msg> {
         let text = std::fs::read_to_string(self.file(chat)).ok()?;
