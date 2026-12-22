@@ -7,6 +7,17 @@ const BTN_MIDDLE: u32 = 0x112;
 const BTN_STYLUS: u32 = 0x14b;
 const BTN_STYLUS2: u32 = 0x14c;
 
+/// A pen position and pad proportions as seen by someone looking at a pad
+/// turned `degrees` (0, 90, 180 or 270) clockwise on the desk.
+pub fn rotate(nx: f64, ny: f64, aspect: f64, degrees: u32) -> (f64, f64, f64) {
+    match degrees % 360 {
+        90 => (1.0 - ny, nx, if aspect > 0.0 { 1.0 / aspect } else { 0.0 }),
+        180 => (1.0 - nx, 1.0 - ny, aspect),
+        270 => (ny, 1.0 - nx, if aspect > 0.0 { 1.0 / aspect } else { 0.0 }),
+        _ => (nx, ny, aspect),
+    }
+}
+
 /// Where a pen at (`nx`, `ny`), 0 to 1 over a pad of proportions `aspect`
 /// (width over height, 0 when unknown), lands on a `w` by `h` screen.
 pub fn map(nx: f64, ny: f64, aspect: f64, w: i32, h: i32, keep_aspect: bool) -> (f64, f64) {
@@ -165,6 +176,24 @@ mod tests {
         assert_eq!(map(0.25, 0.75, 1.6, 1000, 500, false), (0.25 * 999.0, 0.75 * 499.0));
         assert_eq!(map(0.25, 0.75, 0.0, 1000, 500, true), (0.25 * 999.0, 0.75 * 499.0));
         assert_eq!(map(0.5, 0.5, 1.6, 0, 0, true), (0.0, 0.0));
+    }
+
+    #[test]
+    fn rotations() {
+        // A pen moved towards the user's right/down must go right/down.
+        // Pad turned 180: its own left is the user's right.
+        assert_eq!(rotate(0.2, 0.3, 1.6, 180), (0.8, 0.7, 1.6));
+        // Turned 90 clockwise: the pad's top is the user's right, its right the user's down.
+        assert_eq!(rotate(0.5, 0.0, 1.6, 90), (1.0, 0.5, 1.0 / 1.6));
+        assert_eq!(rotate(1.0, 0.5, 1.6, 90), (0.5, 1.0, 1.0 / 1.6));
+        // Turned 270: the pad's bottom is the user's right, its left the user's down.
+        assert_eq!(rotate(0.5, 1.0, 1.6, 270), (1.0, 0.5, 1.0 / 1.6));
+        assert_eq!(rotate(0.0, 0.5, 1.6, 270), (0.5, 1.0, 1.0 / 1.6));
+        assert_eq!(rotate(0.2, 0.3, 1.6, 0), (0.2, 0.3, 1.6));
+        assert_eq!(rotate(0.2, 0.3, 0.0, 90).2, 0.0);
+        // Rotated 180 then mapped: a pen at the pad's left edge lands on the right.
+        let (x, y, a) = rotate(0.0, 0.5, 1.6, 180);
+        assert_eq!(map(x, y, a, 2560, 1440, true).0, 2559.0);
     }
 
     #[test]

@@ -300,6 +300,9 @@ pub const SWIPE_DISTANCE: f64 = 60.0;
 /// proportions, so a pad of another shape leaves a strip unused (the pen
 /// there stays on the edge). False stretches the pad over the screen.
 pub const PEN_KEEP_ASPECT: bool = true;
+/// How far the tablet is turned clockwise on the desk: 0, 90, 180 or 270
+/// degrees (180: the cable towards the user).
+pub const PEN_ROTATION: u32 = 180;
 /// Pressure (0 to 1) at which the tip counts as touching, and the lower one
 /// at which it lifts again, so a light stroke does not stutter.
 pub const PEN_PRESSURE_DOWN: f64 = 0.02;

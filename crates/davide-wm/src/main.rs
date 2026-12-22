@@ -1894,6 +1894,7 @@ impl App {
 
     fn backend_event(&mut self, e: Event) {
         if let Event::PenMotion(nx, ny, aspect) = e {
+            let (nx, ny, aspect) = backend::pen::rotate(nx, ny, aspect, config::PEN_ROTATION);
             let o = &self.state.output;
             let (x, y) = backend::pen::map(nx, ny, aspect, o.width, o.height, config::PEN_KEEP_ASPECT);
             return self.backend_event(Event::PointerMotion(x, y));
