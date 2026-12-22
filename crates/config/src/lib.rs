@@ -296,6 +296,18 @@ pub const BATTERY_THRESHOLDS: (u32, u32, u32) = (15, 5, 3);
 /// swipe needs to switch workspace.
 pub const SWIPE_DISTANCE: f64 = 60.0;
 
+/// Graphics tablet pen: the screen is covered whole and the pad keeps its
+/// proportions, so a pad of another shape leaves a strip unused (the pen
+/// there stays on the edge). False stretches the pad over the screen.
+pub const PEN_KEEP_ASPECT: bool = true;
+/// Pressure (0 to 1) at which the tip counts as touching, and the lower one
+/// at which it lifts again, so a light stroke does not stutter.
+pub const PEN_PRESSURE_DOWN: f64 = 0.02;
+pub const PEN_PRESSURE_UP: f64 = 0.01;
+/// Click made by the eraser end of a pen (evdev code): middle, or `None` to
+/// ignore the eraser.
+pub const PEN_ERASER_BUTTON: Option<u32> = Some(0x112);
+
 /// Mouse wheel scrolling multiplier (touchpads are left alone): the
 /// receiver's wheel scrolled far too slowly at 1.
 pub const WHEEL_SPEED: f64 = 5.0;

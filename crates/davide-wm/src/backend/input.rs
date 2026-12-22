@@ -8,6 +8,7 @@ use std::os::fd::{IntoRawFd, RawFd};
 use sys::input as li;
 
 use super::logind::{device_numbers, Logind};
+use super::pen::Pen;
 use super::Event;
 
 struct Ctx {
@@ -54,6 +55,9 @@ pub struct Input {
     swipe: (i32, f64, f64),
     /// Each keyboard's key swaps, from `config::KEY_REMAP`.
     remaps: HashMap<*mut li::libinput_device, &'static [(u32, u32)]>,
+    /// Width over height of each tablet.
+    pads: HashMap<*mut li::libinput_device, f64>,
+    pen: Pen,
 }
 
 impl Input {
@@ -76,7 +80,11 @@ impl Input {
                 li::udev_unref(udev);
                 return Err(io::Error::other("libinput cannot assign seat0"));
             }
-            Ok(Input { li: l, udev, _ctx: ctx, swipe: (0, 0.0, 0.0), remaps: HashMap::new() })
+            Ok(Input { li: l, udev, _ctx: ctx, swipe: (0, 0.0, 0.0),
+                remaps: HashMap::new(),
+                pads: HashMap::new(),
+                pen: Pen::new(config::PEN_PRESSURE_DOWN, config::PEN_PRESSURE_UP, config::PEN_ERASER_BUTTON),
+            })
         }
     }
 
@@ -108,9 +116,18 @@ impl Input {
                         if let Some(remap) = remap_for(dev) {
                             self.remaps.insert(dev, remap);
                         }
+                        if li::libinput_device_has_capability(dev, li::DEVICE_CAP_TABLET_TOOL) != 0 {
+                            let (mut w, mut h) = (0.0, 0.0);
+                            let known = li::libinput_device_get_size(dev, &mut w, &mut h) == 0 && h > 0.0;
+                            self.pads.insert(dev, if known { w / h } else { 0.0 });
+                        }
                     }
                     li::EVENT_DEVICE_REMOVED => {
-                        self.remaps.remove(&li::libinput_event_get_device(ev));
+                        let dev = li::libinput_event_get_device(ev);
+                        self.remaps.remove(&dev);
+                        if self.pads.remove(&dev).is_some() {
+                            out.extend(self.pen.proximity(false, false));
+                        }
                     }
                     li::EVENT_KEYBOARD_KEY => {
                         let k = li::libinput_event_get_keyboard_event(ev);
@@ -163,6 +180,32 @@ impl Input {
                         // A deliberate horizontal three-finger swipe.
                         if li::libinput_event_gesture_get_cancelled(g) == 0 && fingers == 3 && dx.abs() > 2.0 * dy.abs() && dx.abs() > config::SWIPE_DISTANCE {
                             out.push(Event::Swipe(if dx < 0.0 { 1 } else { -1 }));
+                        }
+                    }
+                    kind @ (li::EVENT_TABLET_TOOL_AXIS | li::EVENT_TABLET_TOOL_PROXIMITY | li::EVENT_TABLET_TOOL_TIP | li::EVENT_TABLET_TOOL_BUTTON) => {
+                        let t = li::libinput_event_get_tablet_tool_event(ev);
+                        let tool = li::libinput_event_tablet_tool_get_tool(t);
+                        let aspect = self.pads.get(&li::libinput_event_get_device(ev)).copied().unwrap_or(0.0);
+                        let pressure = (li::libinput_tablet_tool_has_pressure(tool) != 0).then(|| li::libinput_event_tablet_tool_get_pressure(t));
+                        let (x, y) = (li::libinput_event_tablet_tool_get_x_transformed(t, 1), li::libinput_event_tablet_tool_get_y_transformed(t, 1));
+                        match kind {
+                            li::EVENT_TABLET_TOOL_AXIS => out.extend(self.pen.axis(x, y, aspect, pressure)),
+                            li::EVENT_TABLET_TOOL_PROXIMITY => {
+                                let inside = li::libinput_event_tablet_tool_get_proximity_state(t) == li::TABLET_TOOL_PROXIMITY_IN;
+                                let eraser = li::libinput_tablet_tool_get_type(tool) == li::TABLET_TOOL_TYPE_ERASER;
+                                out.extend(self.pen.proximity(inside, eraser));
+                                if inside {
+                                    out.extend(self.pen.axis(x, y, aspect, pressure));
+                                }
+                            }
+                            li::EVENT_TABLET_TOOL_TIP if pressure.is_none() => {
+                                out.extend(self.pen.tip(li::libinput_event_tablet_tool_get_tip_state(t) == li::TABLET_TOOL_TIP_DOWN));
+                            }
+                            li::EVENT_TABLET_TOOL_BUTTON => {
+                                let pressed = li::libinput_event_tablet_tool_get_button_state(t) == li::BUTTON_STATE_PRESSED;
+                                out.extend(self.pen.button(li::libinput_event_tablet_tool_get_button(t), pressed));
+                            }
+                            _ => {}
                         }
                     }
                     li::EVENT_SWITCH_TOGGLE => {

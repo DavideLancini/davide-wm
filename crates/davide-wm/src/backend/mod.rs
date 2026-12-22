@@ -4,6 +4,7 @@
 mod input;
 mod kms;
 pub mod logind;
+pub mod pen;
 pub mod nested;
 pub mod outputs;
 
@@ -18,6 +19,9 @@ pub enum Event {
     Close,
     PointerMotion(f64, f64),
     PointerMotionRelative(f64, f64),
+    /// A graphics tablet pen: position over the pad (0 to 1) and the pad's
+    /// width over height (0 when unknown).
+    PenMotion(f64, f64, f64),
     PointerButton(u32, bool),
     PointerAxis(u32, f64),
     /// Where the next `PointerAxis` events come from (`wl_pointer` axis_source: wheel, finger, continuous).

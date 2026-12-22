@@ -5,6 +5,7 @@ use std::ffi::{c_char, c_void};
 pub type libinput = c_void;
 pub type libinput_event = c_void;
 pub type libinput_device = c_void;
+pub type libinput_tablet_tool = c_void;
 pub type udev = c_void;
 
 #[repr(C)]
@@ -21,6 +22,10 @@ pub const EVENT_POINTER_BUTTON: u32 = 402;
 pub const EVENT_POINTER_SCROLL_WHEEL: u32 = 404;
 pub const EVENT_POINTER_SCROLL_FINGER: u32 = 405;
 pub const EVENT_POINTER_SCROLL_CONTINUOUS: u32 = 406;
+pub const EVENT_TABLET_TOOL_AXIS: u32 = 600;
+pub const EVENT_TABLET_TOOL_PROXIMITY: u32 = 601;
+pub const EVENT_TABLET_TOOL_TIP: u32 = 602;
+pub const EVENT_TABLET_TOOL_BUTTON: u32 = 603;
 pub const EVENT_SWITCH_TOGGLE: u32 = 900;
 pub const EVENT_GESTURE_SWIPE_BEGIN: u32 = 800;
 pub const EVENT_GESTURE_SWIPE_UPDATE: u32 = 801;
@@ -31,6 +36,11 @@ pub const POINTER_AXIS_SCROLL_HORIZONTAL: u32 = 1;
 
 pub const KEY_STATE_PRESSED: u32 = 1;
 pub const BUTTON_STATE_PRESSED: u32 = 1;
+
+pub const DEVICE_CAP_TABLET_TOOL: u32 = 3;
+pub const TABLET_TOOL_TYPE_ERASER: u32 = 2;
+pub const TABLET_TOOL_PROXIMITY_IN: u32 = 1;
+pub const TABLET_TOOL_TIP_DOWN: u32 = 1;
 
 pub const CONFIG_ACCEL_PROFILE_FLAT: u32 = 1;
 pub const SWITCH_LID: u32 = 1;
@@ -68,6 +78,20 @@ extern "C" {
     pub fn libinput_event_pointer_get_button_state(ev: *mut libinput_event) -> u32;
     pub fn libinput_event_pointer_has_axis(ev: *mut libinput_event, axis: u32) -> i32;
     pub fn libinput_event_pointer_get_scroll_value(ev: *mut libinput_event, axis: u32) -> f64;
+
+    pub fn libinput_event_get_tablet_tool_event(ev: *mut libinput_event) -> *mut libinput_event;
+    pub fn libinput_event_tablet_tool_get_x_transformed(ev: *mut libinput_event, width: u32) -> f64;
+    pub fn libinput_event_tablet_tool_get_y_transformed(ev: *mut libinput_event, height: u32) -> f64;
+    pub fn libinput_event_tablet_tool_get_pressure(ev: *mut libinput_event) -> f64;
+    pub fn libinput_event_tablet_tool_get_proximity_state(ev: *mut libinput_event) -> u32;
+    pub fn libinput_event_tablet_tool_get_tip_state(ev: *mut libinput_event) -> u32;
+    pub fn libinput_event_tablet_tool_get_button(ev: *mut libinput_event) -> u32;
+    pub fn libinput_event_tablet_tool_get_button_state(ev: *mut libinput_event) -> u32;
+    pub fn libinput_event_tablet_tool_get_tool(ev: *mut libinput_event) -> *mut libinput_tablet_tool;
+    pub fn libinput_tablet_tool_get_type(tool: *mut libinput_tablet_tool) -> u32;
+    pub fn libinput_tablet_tool_has_pressure(tool: *mut libinput_tablet_tool) -> i32;
+    pub fn libinput_device_has_capability(dev: *mut libinput_device, cap: u32) -> i32;
+    pub fn libinput_device_get_size(dev: *mut libinput_device, width: *mut f64, height: *mut f64) -> i32;
 
     pub fn libinput_event_get_switch_event(ev: *mut libinput_event) -> *mut libinput_event;
     pub fn libinput_event_get_gesture_event(ev: *mut libinput_event) -> *mut libinput_event;

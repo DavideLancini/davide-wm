@@ -1893,6 +1893,11 @@ impl App {
     }
 
     fn backend_event(&mut self, e: Event) {
+        if let Event::PenMotion(nx, ny, aspect) = e {
+            let o = &self.state.output;
+            let (x, y) = backend::pen::map(nx, ny, aspect, o.width, o.height, config::PEN_KEEP_ASPECT);
+            return self.backend_event(Event::PointerMotion(x, y));
+        }
         let input = matches!(e, Event::PointerMotion(..) | Event::PointerMotionRelative(..) | Event::PointerButton(..) | Event::PointerAxis(..) | Event::Key(..));
         if input && self.display.input() {
             // Releases go through: a key held when the screen blanked must
@@ -2006,6 +2011,8 @@ impl App {
                 self.sleep_after_frame = true;
             }
             Event::Sleep(false) => self.take_sleep_inhibitor(),
+            // Turned into pointer motion on entry.
+            Event::PenMotion(..) => {}
         }
     }
 }
