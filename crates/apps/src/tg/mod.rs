@@ -34,7 +34,7 @@ const PAD: i32 = 8;
 /// Clipboard types read as text, best first.
 const TEXT_TYPES: [&str; 3] = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING"];
 /// Width of the login column, in cells.
-const LOGIN_COLS: i32 = 56;
+const LOGIN_COLS: i32 = 56 * crate::chatui::K;
 
 mod key {
     pub const RETURN: u32 = 0xff0d;
@@ -137,6 +137,10 @@ pub struct Open;
 impl Program for Tg {
     type Request = Open;
     type Done = ();
+
+    fn font_points() -> f32 {
+        crate::chatui::SMALL_POINTS
+    }
 
     fn index(&self, surface: u32) -> Option<usize> {
         self.windows.iter().position(|w| w.surface == surface)
@@ -1363,7 +1367,7 @@ impl Client<Tg> {
         let login = self.tg_login_rect(i);
         let mut g = self.glyphs.borrow_mut();
         if g.is_none() {
-            *g = Glyphs::new();
+            *g = Glyphs::sized(crate::chatui::SMALL_POINTS);
         }
         let Some(g) = g.as_mut() else { return };
         let t = &self.app;

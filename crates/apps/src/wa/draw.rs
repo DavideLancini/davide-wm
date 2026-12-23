@@ -35,20 +35,20 @@ pub struct Layout {
 /// Width of the folders' column: the longest name, and room for the badge.
 fn rail_width(tabs: &[(String, u32)], cw: i32) -> i32 {
     let longest = tabs.iter().map(|t| cells(&t.0) as i32).max().unwrap_or(5);
-    (longest + 5).clamp(RAIL_COLS, 20) * cw
+    (longest + 5).clamp(RAIL_COLS * K, 20 * K) * cw
 }
 
 pub fn layout(wa: &Wa, (w, h): (i32, i32), (cw, ch): (i32, i32)) -> Layout {
     let tabs = wa.tabs();
     let rw = rail_width(&tabs, cw);
-    let lw = (LIST_COLS * cw).min((w - rw) / 3).max(14 * cw);
+    let lw = (LIST_COLS * K * cw).min((w - rw) / 3).max(14 * K * cw);
     let list_x = rw;
     let rail_items = (0..tabs.len() as i32).map(|k| (4, PAD + k * (ch + 16), rw - 8, ch + 12)).collect();
     let filter = search_rect(list_x, lw, ch);
     let list_y = list_top(ch);
     let (rx, rwid) = (list_x + lw + 1, w - list_x - lw - 1);
     let header = (rx, 0, rwid, 2 * ch + 2 * PAD);
-    let composer_h = COMPOSER_ROWS * ch + 4;
+    let composer_h = (COMPOSER_ROWS + 1) * ch + 4;
     let attach = (rx + PAD, h - PAD - BUTTON, BUTTON, BUTTON);
     let composer = (rx + 2 * PAD + BUTTON, h - PAD - composer_h, rwid - 4 * PAD - 2 * BUTTON, composer_h);
     let action = (composer.0 + composer.2 + PAD, h - PAD - BUTTON, BUTTON, BUTTON);
@@ -125,7 +125,7 @@ pub fn pic_size(s: &Shown, cols: usize, (cw, ch): (i32, i32)) -> (i32, i32) {
         _ => (4, 3),
     };
     let sticker = s.info.kind == Kind::Sticker;
-    let max_w = (if sticker { 12 } else { 28 }).min(cols.saturating_sub(4).max(6)) as i32 * cw;
+    let max_w = (if sticker { 12 * K as usize } else { 28 * K as usize }).min(cols.saturating_sub(4).max(6)) as i32 * cw;
     let max_h = (if sticker { 7 } else { 14 }) * ch;
     let scale = (max_w as f64 / sw as f64).min(max_h as f64 / sh as f64);
     let (w, h) = ((sw as f64 * scale) as i32, (sh as f64 * scale) as i32);
@@ -136,7 +136,7 @@ pub fn pic_size(s: &Shown, cols: usize, (cw, ch): (i32, i32)) -> (i32, i32) {
 pub fn rows(msgs: &[Msg], ctx: &Ctx, group: bool, cols: usize, cell @ (cw, ch): (i32, i32)) -> Vec<Row> {
     use ::wa::media::Kind;
     let gutter = if group { ((AVATAR_MSG + 8 + cw - 1) / cw) as usize } else { 0 };
-    let maxw = cols.saturating_sub(gutter + 3).clamp(8, BUBBLE_COLS);
+    let maxw = cols.saturating_sub(gutter + 3).clamp(8, BUBBLE_COLS * K as usize);
     let mut out = Vec::new();
     let mut day = None;
     if let Some(t) = ctx.top.as_deref() {

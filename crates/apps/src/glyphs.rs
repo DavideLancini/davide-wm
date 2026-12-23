@@ -18,7 +18,7 @@ const FONTS: &[&str] = &[
     "/usr/share/fonts/noto/NotoSansMath-Regular.ttf",
 ];
 const BOLD: &str = "/usr/share/fonts/noto/NotoSansMono-ExtraCondensedBold.ttf";
-const POINTS: f32 = 18.0;
+pub const POINTS: f32 = 18.0;
 
 /// A font file mapped read-only.
 struct Face {
@@ -87,9 +87,14 @@ pub struct Glyphs {
 
 impl Glyphs {
     pub fn new() -> Option<Glyphs> {
+        Glyphs::sized(POINTS)
+    }
+
+    /// The same fonts at `points` (the body text of tg, wa and the mail is `chatui::SMALL_POINTS`).
+    pub fn sized(points: f32) -> Option<Glyphs> {
         let faces: Vec<Face> = FONTS.iter().filter_map(|p| Face::open(p)).collect();
         let main = faces.first()?;
-        let scale = main.font.pt_to_px_scale(POINTS)?;
+        let scale = main.font.pt_to_px_scale(points)?;
         let scaled = main.font.as_scaled(scale);
         let advance = scaled.h_advance(main.font.glyph_id('M'));
         let height = scaled.ascent() - scaled.descent() + scaled.line_gap();

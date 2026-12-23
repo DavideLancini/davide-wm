@@ -57,6 +57,10 @@ pub trait Program: Sized + 'static {
     /// A toplevel's configure: the size to take at the surface's.
     fn set_pending(&mut self, toplevel: u32, size: (i32, i32));
     fn size_of(&self, surface: u32) -> Option<(i32, i32)>;
+    /// The point size of the app's text.
+    fn font_points() -> f32 {
+        crate::glyphs::POINTS
+    }
     /// Windows open or work running: the process must stay.
     fn busy(&self) -> bool;
 
@@ -284,7 +288,7 @@ impl<A: Program> Client<A> {
     pub(crate) fn cell(&self) -> (i32, i32) {
         let mut g = self.glyphs.borrow_mut();
         if g.is_none() {
-            *g = Glyphs::new();
+            *g = Glyphs::sized(A::font_points());
         }
         g.as_ref().map_or((10, 20), |g| g.cell)
     }

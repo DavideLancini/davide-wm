@@ -740,6 +740,10 @@ impl Program for Wa {
     type Request = Open;
     type Done = ();
 
+    fn font_points() -> f32 {
+        crate::chatui::SMALL_POINTS
+    }
+
     fn index(&self, surface: u32) -> Option<usize> {
         self.windows.iter().position(|w| w.surface == surface)
     }
@@ -2225,7 +2229,7 @@ impl Client<Wa> {
         let Some(i) = self.app.index(surface) else { return };
         let mut g = self.glyphs.borrow_mut();
         if g.is_none() {
-            *g = Glyphs::new();
+            *g = Glyphs::sized(crate::chatui::SMALL_POINTS);
         }
         let Some(g) = g.as_mut() else { return };
         let size = self.app.windows[i].size;

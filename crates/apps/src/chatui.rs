@@ -9,6 +9,11 @@ use crate::theme::{self, rgb};
 
 pub type Rect = (i32, i32, i32, i32);
 
+/// The text of tg, wa and the mail is half the size it was (9 pt: cells of 6x16 pixels
+/// instead of 12x33): what was counted in cells is counted `K` times as many.
+pub const K: i32 = 2;
+/// Point size of the text of those apps; the other apps keep `glyphs::POINTS`.
+pub const SMALL_POINTS: f32 = 9.0;
 /// Padding around the panes' content.
 pub const PAD: i32 = 8;
 /// Widest the chat list gets, in cells.
