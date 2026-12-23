@@ -34,7 +34,7 @@ const PAD: i32 = 8;
 /// Clipboard types read as text, best first.
 const TEXT_TYPES: [&str; 3] = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING"];
 /// Width of the login column, in cells.
-const LOGIN_COLS: i32 = 56 * crate::chatui::K;
+const LOGIN_COLS: i32 = crate::chatui::sc(56);
 
 mod key {
     pub const RETURN: u32 = 0xff0d;

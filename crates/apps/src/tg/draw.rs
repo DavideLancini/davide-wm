@@ -18,7 +18,7 @@ pub use crate::chatui::*;
 const PICTURE_W: i32 = 400;
 const PICTURE_H: i32 = 300;
 /// Cells an audio message's player spans.
-const AUDIO_COLS: usize = 30 * K as usize;
+const AUDIO_COLS: usize = sc(30) as usize;
 
 // Font Awesome glyphs of the Nerd Font.
 const PLAY: char = '\u{f04b}';
@@ -68,12 +68,12 @@ pub struct Layout {
 /// Width of the folders' column: the longest name, and room for the badge.
 fn rail_width(c: &Chats, cw: i32) -> i32 {
     let longest = c.tabs().iter().map(|t| cells(&t.0) as i32).max().unwrap_or(5);
-    (longest + 5).clamp(RAIL_COLS * K, 20 * K) * cw
+    (longest + 5).clamp(sc(RAIL_COLS), sc(20)) * cw
 }
 
 pub fn layout(c: &Chats, (w, h): (i32, i32), (cw, ch): (i32, i32)) -> Layout {
     let rw = rail_width(c, cw);
-    let lw = (LIST_COLS * K * cw).min((w - rw) / 3).max(14 * K * cw);
+    let lw = (sc(LIST_COLS) * cw).min((w - rw) / 3).max(sc(14) * cw);
     let list_x = rw;
     let field_h = ch + 4;
     let rail_items = (0..c.tabs().len() as i32).map(|k| (4, PAD + k * (ch + 16), rw - 8, ch + 12)).collect();
@@ -439,7 +439,7 @@ pub fn rows(c: &Chats, cols: usize, (cw, ch): (i32, i32)) -> Vec<Row> {
     let mut rows: Vec<Row> = Vec::new();
     let group = c.open.and_then(|o| c.chat(o)).is_some_and(|x| x.kind == Kind::Group);
     let gutter = if group { ((AVATAR_MSG + 8 + cw - 1) / cw) as usize } else { 0 };
-    let maxw = cols.saturating_sub(gutter + 3).clamp(8, BUBBLE_COLS * K as usize);
+    let maxw = cols.saturating_sub(gutter + 3).clamp(8, sc(BUBBLE_COLS as i32) as usize);
     let mut day = None;
     let mut prev: Option<&Msg> = None;
     for m in c.shown() {

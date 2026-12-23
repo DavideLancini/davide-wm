@@ -81,12 +81,12 @@ fn rail_width(app: &Mail, cw: i32) -> i32 {
             longest = longest.max(cells(&f.title()) as i32 + 4);
         }
     }
-    (longest + 5).clamp(RAIL_COLS * K, 24 * K) * cw
+    (longest + 5).clamp(sc(RAIL_COLS), sc(24)) * cw
 }
 
 pub fn layout(app: &Mail, (w, h): (i32, i32), (cw, ch): (i32, i32)) -> Layout {
     let rw = rail_width(app, cw);
-    let lw = (40 * K * cw).min((w - rw) * 2 / 5).max(14 * K * cw);
+    let lw = (sc(40) * cw).min((w - rw) * 2 / 5).max(sc(14) * cw);
     let list_x = rw;
     let icon = ch + 14;
     let compose = (PAD, h - PAD - (ch + 14), rw - 2 * PAD, ch + 14);
@@ -131,7 +131,7 @@ pub fn layout(app: &Mail, (w, h): (i32, i32), (cw, ch): (i32, i32)) -> Layout {
     let header_h = if composing { 2 * ch + 2 * PAD } else { 4 * ch + 2 * PAD + 12 };
     let header = (rx, 0, rwid, header_h);
     let mut buttons = [(0, 0, 0, 0); 6];
-    let narrow = rwid - 2 * PAD - 6 * (icon + 6) < 14 * K * cw;
+    let narrow = rwid - 2 * PAD - 6 * (icon + 6) < sc(14) * cw;
     for (k, b) in buttons.iter_mut().enumerate() {
         *b = if narrow { (rx + PAD + k as i32 * (ch + 4), PAD + 3 * ch + 8, ch + 8, ch + 8) } else { (rx + rwid - PAD - (6 - k as i32) * (icon + 6) + 6, PAD - 4, icon, icon) };
     }
@@ -139,7 +139,7 @@ pub fn layout(app: &Mail, (w, h): (i32, i32), (cw, ch): (i32, i32)) -> Layout {
     let body_y = header_h + PAD + if attachments > 0 { attachments as i32 * (ch + 8) + PAD } else { 0 };
     let body = (rx + PAD, body_y, rwid - 2 * PAD, (h - body_y - PAD).max(0));
     // The editor.
-    let label = 9 * K * cw;
+    let label = sc(9) * cw;
     let mut fields = [(0, 0, 0, 0); 4];
     let mut fy = header_h + PAD + ch + 8;
     let fw = rwid - 2 * PAD - label;
@@ -148,20 +148,20 @@ pub fn layout(app: &Mail, (w, h): (i32, i32), (cw, ch): (i32, i32)) -> Layout {
         fy += ch + 4 + PAD;
     }
     let buttons_y = h - PAD - (ch + 12);
-    let bw = 12 * K * cw;
+    let bw = sc(12) * cw;
     let body_h = (buttons_y - PAD - fy).max(ch + 4);
     fields[3] = (rx + PAD, fy, rwid - 2 * PAD, body_h);
     let send = (rx + PAD, buttons_y, bw, ch + 12);
     let draft = (send.0 + bw + PAD, buttons_y, bw + 2 * cw, ch + 12);
     let cancel = (draft.0 + draft.2 + PAD, buttons_y, bw, ch + 12);
     if matches!(app.mode, Mode::Password { .. }) {
-        fields[0] = (rx + PAD, header_h + PAD, (rwid - 2 * PAD).min(50 * K * cw), ch + 4);
+        fields[0] = (rx + PAD, header_h + PAD, (rwid - 2 * PAD).min(sc(50) * cw), ch + 4);
     }
     let suggest = match &app.mode {
         Mode::Compose(c) => (0..c.suggest.len() as i32).map(|k| (fields[c.field.min(2)].0, fields[c.field.min(2)].1 + ch + 6 + k * (ch + 6), fw.min(60 * cw), ch + 6)).collect(),
         _ => Vec::new(),
     };
-    let link = (rx + PAD, header_h + PAD + 2 * ch, 30 * K * cw, ch + 12);
+    let link = (rx + PAD, header_h + PAD + 2 * ch, sc(30) * cw, ch + 12);
     let list_total = app.rows.len() as i32 * (2 * ch + 14);
     let list_bar = (list_total > list_h).then(|| {
         let th = (list_h * list_h / list_total).max(12);
@@ -513,7 +513,7 @@ pub fn draw(c: &mut Canvas, g: &mut Glyphs, app: &Mail, size: (i32, i32), focuse
         g.draw_text(c, (l.header.0 + l.header.2 - PAD - 14 * cw, h - ch - PAD), "da HTML, come testo", 18, theme::DIM, false);
     }
     if let Mode::Confirm = app.mode {
-        let r = (bx, by + bh / 3, bw.min(60 * K * cw), 3 * ch + 24 + ch + 12);
+        let r = (bx, by + bh / 3, bw.min(sc(60) * cw), 3 * ch + 24 + ch + 12);
         c.fill_round(r.0 - 8, r.1 - 8, r.2 + 16, r.3 + 16, RADIUS, corner::ALL, theme::PILL);
         g.draw_text(c, (r.0, r.1), "Eliminare il messaggio per sempre?", usize::MAX, theme::FG, true);
         g.draw_text(c, (r.0, r.1 + ch + 4), "Sta nel cestino: non si può recuperare.", usize::MAX, theme::DIM, false);
@@ -549,7 +549,7 @@ fn draw_compose(c: &mut Canvas, g: &mut Glyphs, app: &Mail, comp: &Compose, l: &
     }
     if comp.discard {
         let (bx, by, bw, bh) = l.body;
-        let r = (bx + 2 * cw, by + bh / 4, bw.min(60 * K * cw) - 4 * cw, 3 * ch + 24);
+        let r = (bx + 2 * cw, by + bh / 4, bw.min(sc(60) * cw) - 4 * cw, 3 * ch + 24);
         c.fill_round(r.0 - 12, r.1 - 12, r.2 + 24, r.3 + 24 + ch, RADIUS, corner::ALL, theme::PILL);
         g.draw_text(c, (r.0, r.1), "Scartare il messaggio?", usize::MAX, theme::FG, true);
         g.draw_text(c, (r.0, r.1 + ch + 4), "Invio: scarta · Esc: continua a scrivere", usize::MAX, theme::DIM, false);
