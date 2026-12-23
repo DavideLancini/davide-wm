@@ -270,7 +270,7 @@ impl Kms {
                 plane.map(|(p, ..)| (self.crtcs[i], *p))
             });
             let Some((crtc, plane)) = pick else {
-                log!("no CRTC/plane left for {name}");
+                log_warn!("no CRTC/plane left for {name}");
                 continue;
             };
             used.push(crtc);
@@ -484,7 +484,7 @@ impl Kms {
                 buffers.push(ScanBuffer { target, fb, handle });
             }
             log!("output {} ({}): {}x{}@{:.2}", o.name, o.model, size.0, size.1, o.mode.refresh_mhz() as f64 / 1000.0);
-            let cursor = self.cursor_for(o.crtc).inspect_err(|e| log!("no hardware cursor on {}: {e}", o.name)).ok().flatten();
+            let cursor = self.cursor_for(o.crtc).inspect_err(|e| log_warn!("no hardware cursor on {}: {e}", o.name)).ok().flatten();
             self.heads.push(Head {
                 output: o,
                 cursor,
@@ -628,7 +628,7 @@ impl Kms {
                 }
                 // A driver that refuses the LUT must not stop the frames.
                 let crtc = self.heads[head].output.crtc;
-                log!("night light refused on CRTC {crtc}: {e}");
+                log_warn!("night light refused on CRTC {crtc}: {e}");
                 self.gamma_size.remove(&crtc);
                 if let Some(blob) = new_gamma.take().filter(|b| *b != 0) {
                     self.destroy_blob(blob);

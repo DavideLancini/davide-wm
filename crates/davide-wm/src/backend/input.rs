@@ -31,7 +31,7 @@ unsafe extern "C" fn open_restricted(path: *const c_char, _flags: i32, data: *mu
             fd
         }
         Err(e) => {
-            log!("cannot open {path}: {e}");
+            log_warn!("cannot open {path}: {e}");
             -libc::EACCES
         }
     }

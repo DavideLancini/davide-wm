@@ -137,19 +137,19 @@ impl Apps {
             match Manager::start(&[]) {
                 Ok(Some(m)) => services.push(Box::new(m)),
                 Ok(None) => {}
-                Err(e) => log!("file manager: no session bus ({e})"),
+                Err(e) => log_warn!("file manager: no session bus ({e})"),
             }
             match Chooser::start() {
                 Ok(Some(c)) => services.push(Box::new(c)),
                 Ok(None) => {}
-                Err(e) => log!("file chooser: no session bus ({e})"),
+                Err(e) => log_warn!("file chooser: no session bus ({e})"),
             }
         }
         let host = Host::new(Client::with_stream(ours, Files::default())?, services, true)?;
         let mut apps = Apps { files: Slot { host, client }, tg: None, wa: None, contacts: None, mail: None, notes: None, tasks: None, buried: Vec::new(), poisoned: Cell::new(false) };
         if bus && apps::wa::autostart() {
             if let Err(e) = apps.open_wa(s, false) {
-                log!("wa: {e}");
+                log_warn!("wa: {e}");
             }
         }
         Ok(apps)
@@ -162,7 +162,7 @@ impl Apps {
             match TgBus::start() {
                 Ok(Some(b)) => services.push(Box::new(b)),
                 Ok(None) => {}
-                Err(e) => log!("tg: no session bus ({e})"),
+                Err(e) => log_warn!("tg: no session bus ({e})"),
             }
             let host = Host::new(Client::with_stream(ours, Tg::default())?, services, true)?;
             self.tg = Some(Slot { host, client });
@@ -177,7 +177,7 @@ impl Apps {
             match WaBus::start() {
                 Ok(Some(b)) => services.push(Box::new(b)),
                 Ok(None) => {}
-                Err(e) => log!("wa: no session bus ({e})"),
+                Err(e) => log_warn!("wa: no session bus ({e})"),
             }
             let host = Host::new(Client::with_stream(ours, Wa::default())?, services, true)?;
             self.wa = Some(Slot { host, client });
@@ -282,7 +282,7 @@ impl Apps {
                     s.restoring[i].client = Some(client);
                 }
                 Err(e) => {
-                    log!("{kind:?}: cannot open its window again: {e}");
+                    log_warn!("{kind:?}: cannot open its window again: {e}");
                     s.restoring[i].since = Instant::now() - Duration::from_secs(3600);
                 }
             }

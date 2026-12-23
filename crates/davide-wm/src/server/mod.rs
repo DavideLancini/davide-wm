@@ -592,7 +592,7 @@ impl State {
                         Ok(face) => {
                             p.add_face(face);
                         }
-                        Err(e) => log!("interface font: {e}"),
+                        Err(e) => log_warn!("interface font: {e}"),
                     }
                 }
                 p
@@ -690,7 +690,7 @@ impl State {
 
     /// Sends a protocol error and schedules the disconnection.
     pub fn error(&mut self, client: ClientId, object: u32, code: u32, message: &str) {
-        log!("client {client}: protocol error on object {object}: {message}");
+        log_warn!("client {client}: protocol error on object {object}: {message}");
         if let Some(c) = self.clients.get_mut(&client) {
             c.conn.send(Msg::new(1, wl_display::evt::ERROR).obj(object).uint(code).str(message));
             c.dead = true;
@@ -743,7 +743,7 @@ impl State {
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e) => {
-                    log!("client {client}: read error: {e}");
+                    log_warn!("client {client}: read error: {e}");
                     c.dead = true;
                     return;
                 }
@@ -839,12 +839,12 @@ impl State {
             match c.conn.flush() {
                 Ok(done) => out.push((*id, !done)),
                 Err(e) => {
-                    log!("client {id}: write error: {e}");
+                    log_warn!("client {id}: write error: {e}");
                     c.dead = true;
                 }
             }
             if c.conn.overflowed() {
-                log!("client {id}: not reading its events, disconnecting");
+                log_warn!("client {id}: not reading its events, disconnecting");
                 c.dead = true;
             }
         }
@@ -857,7 +857,7 @@ impl State {
 
     pub fn remove_client(&mut self, client: ClientId) {
         if self.xwayland == Some(client) {
-            log!("Xwayland disconnected");
+            log_warn!("Xwayland disconnected");
             xwm::stop(self);
             self.xwayland = None;
             self.xwayland_serials.clear();
@@ -936,7 +936,7 @@ impl State {
                 self.launcher = Some(LauncherView { launcher: l, purpose, tex: None, dirty: true, prev_focus });
                 self.needs_redraw = true;
             }
-            Err(e) => log!("launcher: {e}"),
+            Err(e) => log_warn!("launcher: {e}"),
         }
     }
 
@@ -1618,7 +1618,7 @@ impl State {
                 match r.import_dmabuf(*width, *height, *format, *modifier, planes) {
                     Ok(t) => *tex = Some(t),
                     Err(e) => {
-                        log!("client {}: {e}", key.client);
+                        log_warn!("client {}: {e}", key.client);
                         *failed = true;
                     }
                 }
@@ -1665,7 +1665,7 @@ impl State {
                         match r.import_dmabuf(*width, *height, *format, *modifier, planes) {
                             Ok(t) => *tex = Some(t),
                             Err(e) => {
-                                log!("client {}: {e}", key.client);
+                                log_warn!("client {}: {e}", key.client);
                                 *failed = true;
                             }
                         }

@@ -58,7 +58,7 @@ impl Screensaver {
         }
         let text = format!("{} {} {}\n", self.enabled as u8, self.manual as u8, self.timeout);
         if let Err(e) = std::fs::write(&path, text) {
-            log!("cannot save {}: {e}", path.display());
+            log_warn!("cannot save {}: {e}", path.display());
         }
     }
 

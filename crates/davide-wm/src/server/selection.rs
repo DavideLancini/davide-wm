@@ -175,7 +175,7 @@ fn set(s: &mut State, which: Which, c: ClientId, source: u32, kind: Kind) {
                     s.send(c, Msg::new(id, send_op(kind)).str(&mime).fd(write));
                     s.selection.captures.push((read, generation, mime));
                 }
-                Err(e) => log!("clipboard pipe: {e}"),
+                Err(e) => log_warn!("clipboard pipe: {e}"),
             }
         }
     }
@@ -250,7 +250,7 @@ pub fn set_x11(s: &mut State, which: Which, mimes: Vec<String>) {
                     super::xwm::selection::receive(s, which, &mime, write);
                     s.selection.captures.push((read, generation, mime));
                 }
-                Err(e) => log!("clipboard pipe: {e}"),
+                Err(e) => log_warn!("clipboard pipe: {e}"),
             }
         }
     }

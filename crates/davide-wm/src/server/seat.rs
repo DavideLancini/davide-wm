@@ -68,7 +68,7 @@ pub fn seat(s: &mut State, c: ClientId, version: u32, op: u16, args: Args) {
                     let size = s.keyboard.keymap_size();
                     s.send(c, Msg::new(id, wl_keyboard::evt::KEYMAP).uint(wl_keyboard::keymap_format::XKB_V1).fd(fd).uint(size));
                 }
-                Err(e) => log!("keymap fd: {e}"),
+                Err(e) => log_warn!("keymap fd: {e}"),
             }
             if version >= 4 {
                 s.send(c, Msg::new(id, wl_keyboard::evt::REPEAT_INFO).int(config::REPEAT_RATE).int(config::REPEAT_DELAY));

@@ -228,11 +228,11 @@ fn connect() -> Option<Bus> {
     match Bus::session_owning(NAME, 4) {
         Ok(Some(bus)) => Some(bus),
         Ok(None) => {
-            log!("secrets: {NAME} is taken");
+            log_warn!("secrets: {NAME} is taken");
             None
         }
         Err(e) => {
-            log!("secrets: {e}");
+            log_warn!("secrets: {e}");
             None
         }
     }
@@ -312,7 +312,7 @@ impl Secrets {
     pub fn dispatch(&mut self) -> Vec<Action> {
         let Some(bus) = &mut self.bus else { return Vec::new() };
         if let Err(e) = bus.read() {
-            log!("secrets: {e}");
+            log_warn!("secrets: {e}");
             self.bus = None;
             return Vec::new();
         }
@@ -356,7 +356,7 @@ impl Secrets {
     fn save(&self) {
         let Some(key) = &self.key else { return };
         if let Err(e) = write(key, self.next_id, &self.items) {
-            log!("secrets: cannot save: {e}");
+            log_warn!("secrets: cannot save: {e}");
         }
     }
 
@@ -561,8 +561,8 @@ impl state::Persist for Secrets {
         if let Some(key) = key {
             match std::fs::read(file()).map_err(|e| e.to_string()).and_then(|data| open(&data, &key).map_err(|e| e.to_string())) {
                 Ok(Some((next_id, items))) => (s.key, s.next_id, s.items) = (Some(key), next_id, items),
-                Ok(None) => log!("secrets: the key no longer opens the store"),
-                Err(e) => log!("secrets: {e}"),
+                Ok(None) => log_warn!("secrets: the key no longer opens the store"),
+                Err(e) => log_warn!("secrets: {e}"),
             }
         }
         Ok(s)

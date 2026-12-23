@@ -43,7 +43,7 @@ fn send_feedback(s: &mut State, c: ClientId, id: u32) {
     let table = match format_table(&formats) {
         Ok(t) => t,
         Err(e) => {
-            log!("dmabuf format table: {e}");
+            log_warn!("dmabuf format table: {e}");
             return;
         }
     };

@@ -136,11 +136,11 @@ fn connect() -> Option<Bus> {
     match Bus::session_owning(NAME, 4) {
         Ok(Some(bus)) => Some(bus),
         Ok(None) => {
-            log!("portal: {NAME} is taken");
+            log_warn!("portal: {NAME} is taken");
             None
         }
         Err(e) => {
-            log!("portal: {e}");
+            log_warn!("portal: {e}");
             None
         }
     }
@@ -288,7 +288,7 @@ impl Portal {
         loop {
             let Some(bus) = &mut self.bus else { return actions };
             if let Err(e) = bus.read() {
-                log!("portal: {e}");
+                log_warn!("portal: {e}");
                 self.bus = None;
                 return actions;
             }
@@ -517,7 +517,7 @@ impl Portal {
         let (response, results) = match (m.kind, m.body.first().and_then(Value::as_u32), m.body.get(1)) {
             (dbus::METHOD_RETURN, Some(r), Some(Value::Array(_, entries))) => (r, entries.clone()),
             _ => {
-                log!("portal: file chooser: {}", m.body.first().and_then(Value::as_str).unwrap_or("no answer"));
+                log_warn!("portal: file chooser: {}", m.body.first().and_then(Value::as_str).unwrap_or("no answer"));
                 (FAILED, Vec::new())
             }
         };

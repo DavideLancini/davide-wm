@@ -77,7 +77,7 @@ impl Agents {
         let bus = match Bus::system() {
             Ok(b) => Some(b),
             Err(e) => {
-                log!("agents: no system bus: {e}");
+                log_warn!("agents: no system bus: {e}");
                 None
             }
         };
@@ -100,7 +100,7 @@ impl Agents {
                     vec![subject, Value::Str(locale), Value::Str(POLKIT_PATH.into())],
                 );
                 if let Err(e) = bus.call(m, Duration::from_secs(2)) {
-                    log!("polkit agent: {e}");
+                    log_warn!("polkit agent: {e}");
                 }
             }
             None => log!("polkit agent: no XDG_SESSION_ID"),
@@ -113,7 +113,7 @@ impl Agents {
             vec![Value::Str("davide-wm".into())],
         );
         if let Err(e) = bus.call(m, Duration::from_secs(2)) {
-            log!("NetworkManager secret agent: {e}");
+            log_warn!("NetworkManager secret agent: {e}");
         }
     }
 
@@ -131,7 +131,7 @@ impl Agents {
     pub fn dispatch(&mut self) -> Vec<Action> {
         let Some(bus) = &mut self.bus else { return Vec::new() };
         if let Err(e) = bus.read() {
-            log!("agents: {e}");
+            log_warn!("agents: {e}");
             self.bus = None;
             return Vec::new();
         }
@@ -345,7 +345,7 @@ pub fn polkit_check(user: &str, cookie: &str, password: String) -> bool {
     })();
     password.fill(0);
     result.unwrap_or_else(|e| {
-        log!("polkit helper: {e}");
+        log_warn!("polkit helper: {e}");
         false
     })
 }

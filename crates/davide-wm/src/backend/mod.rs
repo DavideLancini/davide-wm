@@ -206,7 +206,7 @@ impl Drm {
         self.failed.retain(|f| connected.contains(&f.as_str()));
         let before = self.kms.outputs().next().map(|o| (o.name.clone(), o.mode.hdisplay, o.mode.vdisplay));
         let Some(layout) = outputs::layout(&monitors, self.lid_closed, &self.failed) else {
-            log!("no connected output");
+            log_warn!("no connected output");
             self.kms.configure(Vec::new(), r)?;
             return Ok(Vec::new());
         };
@@ -306,7 +306,7 @@ impl Drm {
 
     /// The link of `name` did not train: fall back to the other outputs.
     pub fn link_failed(&mut self, name: &str, r: &mut Renderer) -> io::Result<Vec<Event>> {
-        log!("{name}: DP link training failed, falling back");
+        log_err!("{name}: DP link training failed, falling back");
         if !self.failed.iter().any(|f| f == name) {
             self.failed.push(name.to_string());
         }

@@ -174,7 +174,7 @@ impl History {
             Some(dir) if !is_text(&clip.mime) => match write_private(&dir.join(blob_name(hash)), &clip.data) {
                 Ok(()) => None,
                 Err(e) => {
-                    log!("clipboard: keeping an entry in memory: {e}");
+                    log_warn!("clipboard: keeping an entry in memory: {e}");
                     Some(clip.data)
                 }
             },

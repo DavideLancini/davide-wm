@@ -1,5 +1,13 @@
 macro_rules! log {
-    ($($t:tt)*) => { eprintln!("davide-wm: {}", format_args!($($t)*)) };
+    ($($t:tt)*) => { ::log::info!(target: "davide_wm", $($t)*) };
+}
+
+macro_rules! log_warn {
+    ($($t:tt)*) => { ::log::warn!(target: "davide_wm", $($t)*) };
+}
+
+macro_rules! log_err {
+    ($($t:tt)*) => { ::log::error!(target: "davide_wm", $($t)*) };
 }
 
 mod agents;
@@ -306,7 +314,7 @@ impl App {
             });
         }
         if let Err(e) = cmd.spawn() {
-            log!("cannot run {line:?}: {e}");
+            log_warn!("cannot run {line:?}: {e}");
         }
     }
 
@@ -616,7 +624,7 @@ impl App {
     fn draw_mixer(&mut self) {
         let Some(ui) = &self.mixer else { return };
         if self.cards.is_none() {
-            self.cards = launcher::card::Cards::new().inspect_err(|e| log!("{e}")).ok();
+            self.cards = launcher::card::Cards::new().inspect_err(|e| log_warn!("{e}")).ok();
         }
         let Some(cards) = &self.cards else { return };
         let mut rows = ui.rows();
@@ -669,7 +677,7 @@ impl App {
         if matches!(self.backend, Backend::Drm(_)) && self.sleep_inhibitor.is_none() {
             match backend::logind::inhibit_mode("sleep", "Lock the screen first", "delay") {
                 Ok(fd) => self.sleep_inhibitor = Some(fd),
-                Err(e) => log!("sleep inhibitor: {e}"),
+                Err(e) => log_warn!("sleep inhibitor: {e}"),
             }
         }
     }
@@ -787,7 +795,7 @@ impl App {
             }
             Ok(None) => self.password_checked(false),
             Err(e) => {
-                log!("keyring: {e}");
+                log_warn!("keyring: {e}");
                 self.prompt_done(None);
             }
         }
@@ -826,7 +834,7 @@ impl App {
             return;
         }
         if self.cards.is_none() {
-            self.cards = launcher::card::Cards::new().inspect_err(|e| log!("{e}")).ok();
+            self.cards = launcher::card::Cards::new().inspect_err(|e| log_warn!("{e}")).ok();
         }
         let Some(cards) = &self.cards else { return };
         let now = unsafe { libc::time(std::ptr::null_mut()) };
@@ -966,7 +974,7 @@ impl App {
             return;
         }
         if self.cards.is_none() {
-            self.cards = launcher::card::Cards::new().inspect_err(|e| log!("{e}")).ok();
+            self.cards = launcher::card::Cards::new().inspect_err(|e| log_warn!("{e}")).ok();
         }
         let Some(cards) = &self.cards else { return };
         for p in [&mut self.state.lock, &mut self.state.prompt].into_iter().flatten() {
@@ -1007,7 +1015,7 @@ impl App {
     /// The volume/brightness indicator, for `OSD_TIMEOUT_MS`.
     fn show_osd(&mut self, label: &str, fraction: Option<f32>) {
         if self.cards.is_none() {
-            self.cards = launcher::card::Cards::new().inspect_err(|e| log!("{e}")).ok();
+            self.cards = launcher::card::Cards::new().inspect_err(|e| log_warn!("{e}")).ok();
         }
         let Some(cards) = &self.cards else { return };
         let card = if self.state.gpu_ui {
@@ -1058,7 +1066,7 @@ impl App {
                 Some(id)
             }
             Err(e) => {
-                log!("cannot start the cast: {e}");
+                log_warn!("cannot start the cast: {e}");
                 if request != 0 {
                     self.portal.cancelled(request, true);
                 }
@@ -1130,7 +1138,7 @@ impl App {
     /// Draws the output offscreen without the pointer: RGBA, width, height.
     fn capture(&mut self, r: &mut Renderer) -> Option<(Vec<u8>, i32, i32)> {
         let (w, h) = (self.state.output.width, self.state.output.height);
-        let t = r.create_target(w, h, 0).inspect_err(|e| log!("screenshot: {e}")).ok()?;
+        let t = r.create_target(w, h, 0).inspect_err(|e| log_warn!("screenshot: {e}")).ok()?;
         self.state.hide_cursor = true;
         self.state.render(r, &t);
         self.state.hide_cursor = false;
@@ -1239,7 +1247,7 @@ impl App {
     /// Redraws the popups from the notification list.
     fn sync_notices(&mut self) {
         if self.cards.is_none() {
-            self.cards = launcher::card::Cards::new().map_err(|e| log!("notification cards: {e}")).ok();
+            self.cards = launcher::card::Cards::new().map_err(|e| log_warn!("notification cards: {e}")).ok();
         }
         let Some(cards) = &self.cards else { return };
         let gpu = self.state.gpu_ui;
@@ -1564,7 +1572,7 @@ impl App {
             }
             bar::FromBar::ToggleLid => {
                 if let Err(e) = self.toggle_lid_inhibitor() {
-                    log!("lid inhibitor: {e}");
+                    log_warn!("lid inhibitor: {e}");
                 }
             }
             bar::FromBar::Audio { mic, level, muted } => {
@@ -1618,7 +1626,7 @@ impl App {
         self.state.close_launcher();
         if let Backend::Drm(d) = &mut self.backend {
             if let Err(e) = d.set_blank(true, false) {
-                log!("blank: {e}");
+                log_warn!("blank: {e}");
             }
         }
     }
@@ -1631,7 +1639,7 @@ impl App {
         self.display.wake();
         if let Backend::Drm(d) = &mut self.backend {
             if let Err(e) = d.set_blank(false, false) {
-                log!("wake: {e}");
+                log_warn!("wake: {e}");
             }
         }
         self.last_frame = None;
@@ -1653,7 +1661,7 @@ impl App {
                 self.display.power_down();
                 if let Backend::Drm(d) = &mut self.backend {
                     if let Err(e) = d.set_blank(true, true) {
-                        log!("power down: {e}");
+                        log_warn!("power down: {e}");
                     }
                 }
             }
@@ -1684,7 +1692,7 @@ impl App {
                     self.backend_event(e);
                 }
             }
-            Err(e) => log!("output layout: {e}"),
+            Err(e) => log_warn!("output layout: {e}"),
         }
         self.outputs_changed();
     }
@@ -1851,7 +1859,7 @@ impl App {
                     // A flip is pending: again after it.
                     Ok(false) => {}
                     Err(e) => {
-                        log!("cursor: {e}");
+                        log_warn!("cursor: {e}");
                         self.cursor_moved = false;
                     }
                 }
@@ -1876,14 +1884,14 @@ impl App {
         let name = self.backend.heads().get(head).map(|h| h.name.clone()).unwrap_or_default();
         if !e.to_string().starts_with("modeset") {
             // Expected while switching VT: logind has already revoked DRM master.
-            log!("present failed: {e}");
+            log_warn!("present failed: {e}");
             return Ok(());
         }
         match &mut self.backend {
             // A monitor that refuses its mode is dropped; the laptop panel
             // refusing leaves nothing to show, so give up instead of running blind.
             Backend::Drm(d) if name != config::INTERNAL_OUTPUT => {
-                log!("{e}");
+                log_warn!("{e}");
                 let events = d.link_failed(&name, r);
                 self.layout_events(events);
                 Ok(())
@@ -2105,7 +2113,7 @@ impl App {
     fn claim_x_display(&mut self) {
         match xwayland::Xwayland::claim() {
             Ok(x) => self.xwayland = Some(x),
-            Err(e) => log!("no X display: {e}"),
+            Err(e) => log_warn!("no X display: {e}"),
         }
     }
 
@@ -2122,7 +2130,7 @@ impl App {
                 ep.add(self.state.clients[&id].conn.raw_fd(), TOKEN_CLIENT + id as u64)?;
             }
             Err(e) => {
-                log!("cannot start Xwayland: {e}");
+                log_warn!("cannot start Xwayland: {e}");
                 self.xwayland = None;
                 std::env::remove_var("DISPLAY");
             }
@@ -2157,7 +2165,7 @@ impl App {
                 ep.add(self.state.xwm.as_ref().unwrap().conn.raw_fd(), TOKEN_XWM)?;
                 self.xwm_dispatch(ep);
             }
-            Err(e) => log!("cannot manage Xwayland windows: {e}"),
+            Err(e) => log_warn!("cannot manage Xwayland windows: {e}"),
         }
         Ok(())
     }
@@ -2184,7 +2192,7 @@ impl App {
 
     fn xwm_dispatch(&mut self, ep: &Epoll) {
         if let Err(e) = xwm::dispatch(&mut self.state) {
-            log!("X connection lost: {e}");
+            log_warn!("X connection lost: {e}");
             self.xwm_stop(ep);
         }
     }
@@ -2226,7 +2234,7 @@ impl App {
             }
         }
         if back {
-            log!("session bus: names taken back");
+            log_warn!("session bus: names taken back");
             self.bus_lost = false;
         }
     }
@@ -2237,7 +2245,7 @@ impl App {
         let busy = match xwm::has_clients(&mut self.state) {
             Ok(busy) => busy,
             Err(e) => {
-                log!("X connection lost: {e}");
+                log_warn!("X connection lost: {e}");
                 self.xwm_stop(ep);
                 true
             }
@@ -2275,7 +2283,7 @@ impl App {
                 out
             }
             Err(_) => {
-                log!("the apps panicked: dropped, to start again");
+                log_err!("the apps panicked: dropped, to start again");
                 self.apps_failed = Some(Instant::now());
                 // Its connection closes with it; the server forgets the windows.
                 for id in a.clients() {
@@ -2319,17 +2327,18 @@ impl App {
         if self.state.apps.is_none() && retry {
             match apps::Apps::start(&mut self.state) {
                 Ok(a) => {
+                    log!("apps started");
                     self.state.apps = Some(a);
                     self.apps_failed = None;
                 }
                 Err(e) => {
-                    log!("apps: {e}");
+                    log_warn!("apps: {e}");
                     self.apps_failed = Some(Instant::now());
                 }
             }
         }
         if self.state.apps.as_ref().is_some_and(|a| a.poisoned.get()) {
-            log!("an app panicked while drawing: dropped, to start again");
+            log_err!("an app panicked while drawing: dropped, to start again");
             self.drop_apps();
         }
         self.apps_touched |= !self.files_open.is_empty() || self.tg_open || self.wa_open || self.contacts_open || self.notes_open || self.tasks_open || self.mail_open.is_some();
@@ -2344,44 +2353,44 @@ impl App {
         }
         if std::mem::take(&mut self.tg_open) {
             if self.state.apps.is_none() {
-                log!("tg: the apps are not running");
+                log_warn!("tg: the apps are not running");
             } else if let Some(Err(e)) = self.with_apps(|a, s| Some(a.open_tg(s))) {
-                log!("tg: {e}");
+                log_warn!("tg: {e}");
             }
         }
         if std::mem::take(&mut self.wa_open) {
             if self.state.apps.is_none() {
-                log!("wa: the apps are not running");
+                log_warn!("wa: the apps are not running");
             } else if let Some(Err(e)) = self.with_apps(|a, s| Some(a.open_wa(s, true))) {
-                log!("wa: {e}");
+                log_warn!("wa: {e}");
             }
         }
         if let Some(import) = self.mail_open.take() {
             if self.state.apps.is_none() {
-                log!("mail: the apps are not running");
+                log_warn!("mail: the apps are not running");
             } else if let Some(Err(e)) = self.with_apps(|a, s| Some(a.open_mail(s, import))) {
-                log!("mail: {e}");
+                log_warn!("mail: {e}");
             }
         }
         if std::mem::take(&mut self.contacts_open) {
             if self.state.apps.is_none() {
-                log!("contacts: the apps are not running");
+                log_warn!("contacts: the apps are not running");
             } else if let Some(Err(e)) = self.with_apps(|a, s| Some(a.open_contacts(s))) {
-                log!("contacts: {e}");
+                log_warn!("contacts: {e}");
             }
         }
         if std::mem::take(&mut self.tasks_open) {
             if self.state.apps.is_none() {
-                log!("tasks: the apps are not running");
+                log_warn!("tasks: the apps are not running");
             } else if let Some(Err(e)) = self.with_apps(|a, s| Some(a.open_tasks(s))) {
-                log!("tasks: {e}");
+                log_warn!("tasks: {e}");
             }
         }
         if std::mem::take(&mut self.notes_open) {
             if self.state.apps.is_none() {
-                log!("notes: the apps are not running");
+                log_warn!("notes: the apps are not running");
             } else if let Some(Err(e)) = self.with_apps(|a, s| Some(a.open_notes(s))) {
-                log!("notes: {e}");
+                log_warn!("notes: {e}");
             }
         }
         if self.state.restoring.iter().any(|r| r.client.is_none()) {
@@ -2436,7 +2445,7 @@ impl App {
                     self.state.terms = Some(t);
                 }
                 Err(e) => {
-                    log!("terminal: {e}");
+                    log_warn!("terminal: {e}");
                     self.term_open.clear();
                 }
             }
@@ -2481,11 +2490,11 @@ impl App {
     /// unless it died right after starting.
     fn xwayland_exited(&mut self, ep: &Epoll) -> io::Result<()> {
         let Some(p) = self.xwayland.as_mut().and_then(|x| x.process.take()) else { return Ok(()) };
-        log!("Xwayland exited");
+        log_warn!("Xwayland exited");
         self.xwm_stop(ep);
         ep.delete(p.pidfd.as_raw_fd());
         if !p.lived() {
-            log!("Xwayland died right after starting: no X display");
+            log_warn!("Xwayland died right after starting: no X display");
             self.xwayland = None;
             std::env::remove_var("DISPLAY");
             return Ok(());
@@ -2720,7 +2729,7 @@ fn keep_previous_binary() {
     let Some(prev) = prev_binary() else { return };
     let tmp = prev.with_extension("tmp");
     if std::fs::copy("/proc/self/exe", &tmp).and_then(|_| std::fs::rename(&tmp, &prev)).is_err() {
-        log!("cannot keep a copy of the binary in {}", prev.display());
+        log_warn!("cannot keep a copy of the binary in {}", prev.display());
     }
 }
 
@@ -2808,7 +2817,7 @@ fn decode(blob: &[u8]) -> io::Result<Ctx> {
     // An older state may have brought the history in the old layout.
     app.clipboard_dirty = format < BLOB_FORMAT;
     app.outputs_changed();
-    log!("live upgrade done");
+    log!("live upgrade done: now {}", build_id());
     finish(app, renderer, PathBuf::from(exe))
 }
 
@@ -2826,11 +2835,11 @@ fn exec_with_blob(exe: &std::path::Path, fd: i32) -> io::Error {
 /// restored in this process.
 fn upgrade(ctx: Ctx) -> io::Result<Ctx> {
     let exe = ctx.exe.clone();
-    log!("live upgrade to {}", exe.display());
+    log!("live upgrade from {} to {}", build_id(), exe.display());
     let e = encode(ctx);
     let blob = std::fs::File::from(memfd(&e.buf)?);
     let err = exec_with_blob(&exe, blob.as_raw_fd());
-    log!("live upgrade failed: {err}; staying on the running binary");
+    log_warn!("live upgrade failed: {err}; staying on the running binary");
     decode(&e.buf)
 }
 
@@ -2866,7 +2875,7 @@ fn resume(fd: i32) -> io::Result<Ctx> {
             Ok(ctx)
         }
         Err(e) => {
-            log!("cannot restore the state: {e}");
+            log_warn!("cannot restore the state: {e}");
             let Some(prev) = prev_binary().filter(|p| p.exists() && !fallen_back) else { return Err(e) };
             std::env::set_var(FALLBACK_ENV, "1");
             log!("falling back to {}", prev.display());
@@ -2904,7 +2913,7 @@ fn run_loop(ctx: &mut Ctx) -> io::Result<()> {
                         }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                         Err(e) => {
-                            log!("accept: {e}");
+                            log_warn!("accept: {e}");
                             break;
                         }
                     }
@@ -2945,7 +2954,7 @@ fn run_loop(ctx: &mut Ctx) -> io::Result<()> {
                             Ok(worker::Done::WifiConnect(r)) => match r {
                                 Ok(ssid) => app.show_osd(&format!("Wi-Fi: {ssid}"), None),
                                 Err(e) => {
-                                    log!("wifi: {e}");
+                                    log_warn!("wifi: {e}");
                                     app.show_osd("Wi-Fi: connessione non riuscita", None);
                                 }
                             },
@@ -2953,7 +2962,7 @@ fn run_loop(ctx: &mut Ctx) -> io::Result<()> {
                                 0 => {
                                     match &path {
                                         Ok(p) => log!("screenshot saved to {p}"),
-                                        Err(e) => log!("screenshot not saved: {e}"),
+                                        Err(e) => log_warn!("screenshot not saved: {e}"),
                                     }
                                     selection::set_server(&mut app.state, clipboard::Clip { mime: "image/png".into(), data: png });
                                     app.clipboard_dirty = true;
@@ -2968,7 +2977,7 @@ fn run_loop(ctx: &mut Ctx) -> io::Result<()> {
                                     app.layout_events(events);
                                 }
                             }
-                            Err(e) => log!("background job failed: {e}"),
+                            Err(e) => log_warn!("background job failed: {e}"),
                         }
                     }
                 }
@@ -3064,13 +3073,13 @@ fn run_loop(ctx: &mut Ctx) -> io::Result<()> {
                     app.apps_touched = true;
                     let fd = (t - TOKEN_APPS) as RawFd;
                     if let Some(Err(e)) = app.with_apps(|a, s| Some(a.ready(s, Some(fd)))) {
-                        log!("apps: {e}");
+                        log_warn!("apps: {e}");
                         app.drop_apps();
                     }
                 }
                 TOKEN_TERM => {
                     if let Some(Err(e)) = app.with_terms(|t, s| Some(t.dispatch(s))) {
-                        log!("terminal: {e}");
+                        log_warn!("terminal: {e}");
                     }
                 }
                 TOKEN_TERM_TIMER => app.with_terms(|t, s| t.timer_fired(s)),
@@ -3184,7 +3193,7 @@ fn run_loop(ctx: &mut Ctx) -> io::Result<()> {
             worker.run(move || clipboard::save(&bytes).map(|_| worker::Done::Saved).map_err(|e| format!("saving the clipboard history: {e}")));
         }
         if let Err(e) = xwm::flush(&mut app.state) {
-            log!("X connection lost: {e}");
+            log_warn!("X connection lost: {e}");
             app.xwm_stop(ep);
         }
         app.terminals(ep)?;
@@ -3231,9 +3240,19 @@ fn start_logging(mode: Option<&str>) {
     jlog::panic_hook();
 }
 
+/// Version, size and build time of the running binary: tells builds apart in the journal.
+fn build_id() -> String {
+    let m = std::env::current_exe().and_then(std::fs::metadata);
+    let secs = m.as_ref().ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+    format!("{} (built {secs}, {} bytes)", env!("CARGO_PKG_VERSION"), m.map_or(0, |m| m.len()))
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     start_logging(args.get(1).map(String::as_str));
+    if !matches!(args.get(1).map(String::as_str), Some("msg" | "outputs" | "keyring-import")) {
+        log!("start: davide-wm {} pid {} mode {}", build_id(), std::process::id(), args.get(1).map_or("default", String::as_str));
+    }
     server::install_sigbus_handler();
     let result = match args.get(1).map(String::as_str) {
         Some("msg") => ipc::client(&args[2..]),
@@ -3254,7 +3273,7 @@ fn main() {
         let _ = std::fs::remove_file(prev);
     }
     if let Err(e) = result {
-        log!("fatal: {e}");
+        log_err!("fatal: {e}");
         std::process::exit(1);
     }
 }

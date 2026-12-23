@@ -224,7 +224,7 @@ impl Terms {
         let pty = match pty::spawn(cols, rows, self.cell(), &o) {
             Ok(p) => p,
             Err(e) => {
-                log!("terminal: cannot start the shell: {e}");
+                log_warn!("terminal: cannot start the shell: {e}");
                 return;
             }
         };
@@ -279,7 +279,7 @@ impl Terms {
 
     fn event(&mut self, s: &mut State, id: u32, iface: &'static Interface, op: u16, args: Args) {
         match (iface.name, op) {
-            ("wl_display", wl_display::evt::ERROR) => log!("terminal: protocol error on {}: {}", args.obj(0), args.str(2).unwrap_or("")),
+            ("wl_display", wl_display::evt::ERROR) => log_warn!("terminal: protocol error on {}: {}", args.obj(0), args.str(2).unwrap_or("")),
             ("wl_display", wl_display::evt::DELETE_ID) => {
                 self.objects.remove(&args.uint(0));
             }
@@ -432,7 +432,7 @@ impl Terms {
                 // A bug in the engine must not take the compositor down.
                 let engine = &mut self.windows[i].engine;
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.feed(&buf[..n as usize]))).is_err() {
-                    log!("terminal: the engine failed; closing the window");
+                    log_warn!("terminal: the engine failed; closing the window");
                     closed = true;
                     break;
                 }

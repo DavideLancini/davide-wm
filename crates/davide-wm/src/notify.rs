@@ -120,7 +120,7 @@ fn connect() -> Option<Bus> {
             None
         }
         Err(e) => {
-            log!("notifications: {e}");
+            log_warn!("notifications: {e}");
             None
         }
     }
@@ -181,7 +181,7 @@ impl Notifier {
     pub fn dispatch(&mut self) -> Vec<(String, String)> {
         let Some(bus) = &mut self.bus else { return Vec::new() };
         if let Err(e) = bus.read() {
-            log!("notifications: bus lost: {e}");
+            log_warn!("notifications: bus lost: {e}");
             self.bus = None;
             return Vec::new();
         }

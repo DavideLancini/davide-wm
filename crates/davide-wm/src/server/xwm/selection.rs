@@ -177,7 +177,7 @@ fn queue(s: &mut State, t: Transfer) -> io::Result<()> {
 fn pump(s: &mut State) -> io::Result<()> {
     let x = s.xwm.as_mut().unwrap();
     while x.sel.transfers.front().and_then(|t| t.started).is_some_and(|t| t.elapsed() > TRANSFER_TIMEOUT) {
-        log!("X selection owner did not answer, giving up");
+        log_warn!("X selection owner did not answer, giving up");
         x.sel.transfers.pop_front();
     }
     let a = x.atoms;
@@ -237,7 +237,7 @@ pub fn receive(s: &mut State, which: Which, mime: &str, fd: OwnedFd) {
     };
     let t = Transfer { which, target, fd: Some(fd), data: Vec::new(), incr: false, started: None };
     if let Err(e) = queue(s, t) {
-        log!("X selection: {e}");
+        log_warn!("X selection: {e}");
     }
 }
 
@@ -307,11 +307,11 @@ pub fn answer(s: &mut State, r: Request, data: std::result::Result<Vec<u8>, Stri
     let ty = if r.target == x.atoms.TEXT { x.atoms.UTF8_STRING } else { r.target };
     let sent = match data {
         Ok(d) => x.conn.change_property8(r.requestor, r.property, ty, &d) || {
-            log!("X selection request too large ({} bytes)", d.len());
+            log_warn!("X selection request too large ({} bytes)", d.len());
             false
         },
         Err(e) => {
-            log!("X selection request: {e}");
+            log_warn!("X selection request: {e}");
             false
         }
     };

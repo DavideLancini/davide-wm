@@ -5,10 +5,10 @@
 //! (`canvas`, `glyphs`, `theme`), the keyboard, the text field and the
 //! worker.
 
-/// A line on stderr, after the program's name.
+/// A warning in the journal, after the program's name.
 #[macro_export]
 macro_rules! log {
-    ($($t:tt)*) => { eprintln!("{}: {}", $crate::program(), format_args!($($t)*)) };
+    ($($t:tt)*) => { ::log::warn!(target: "apps", "{}: {}", $crate::program(), format_args!($($t)*)) };
 }
 
 /// The name this program was started as.

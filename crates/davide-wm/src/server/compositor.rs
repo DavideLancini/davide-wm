@@ -147,7 +147,7 @@ pub fn surface(s: &mut State, c: ClientId, id: u32, op: u16, args: Args) {
             }
         }
         wl_surface::req::SET_BUFFER_SCALE if args.int(0) != 1 => {
-            log!("client {c}: buffer scale {} not supported yet", args.int(0));
+            log_warn!("client {c}: buffer scale {} not supported yet", args.int(0));
         }
         _ => {}
     }
