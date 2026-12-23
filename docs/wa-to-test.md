@@ -15,14 +15,14 @@ Needs the phone. The first time takes the QR code; everything after is on this d
 11. Send many messages quickly (hold Enter with text): after about 20 in a minute the window says to wait; nothing is sent in a burst.
 12. Ctrl+Shift+L unlinks the device (the phone's list loses it): the window says "Scollegato", Enter gives a new QR, once; the chats stay. The same when the phone removes the device from its list.
 
-13. Names: a person saved in the phone's address book shows with that name (not the number or the name they chose); the same person never appears twice (once as a number, once as a long id). Look at `wa.log`: "store: N chats, M of them with only a number".
+13. Names: a person saved in the phone's address book shows with that name (not the number or the name they chose); the same person never appears twice (once as a number, once as a long id). Look at `journalctl -t davide-wa`: "store: N chats, M of them with only a number".
 14. History: scroll to the top of a chat (wheel or Page Up): more stored messages appear; at the very top the window says "cronologia dal telefono" (orange) and, if the phone answers, older ones appear. For the whole history the phone must send it at pairing: Ctrl+Shift+L, close, open again and scan the QR once more (the chats already here stay); the log shows each chunk ("history sync: type …, N conversations, M messages").
 
 Sending was checked on the real account on 2026-12-17 (the log showed verdict Now, call ok, server ack without error); the governor's limits stay as they are.
 
 15. Close the window and leave wa: a message sent to you from the phone makes a notification (not for muted or archived chats), a click opens the window on that chat; `ps -o rss` of davide-wm barely changes with the window closed. After a restart of the compositor wa connects by itself (the log shows `start in` with no window).
 
-16. `davide-wm msg wa-check` prints the counts of the store; `~/.local/share/davide-apps/wa/backup/` has one folder a day (last 7). Open a chat that shows no messages: the header says "cronologia dal telefono" (orange) and `wa.log` has `call fetch_message_history` and, if the phone answers, `history sync ... type ON_DEMAND`. Tell what the log shows.
+16. `davide-wm msg wa-check` prints the counts of the store; `~/.local/share/davide-apps/wa/backup/` has one folder a day (last 7). Open a chat that shows no messages: the header says "cronologia dal telefono" (orange) and `journalctl -t davide-wa` has `call fetch_message_history` and, if the phone answers, `history sync ... type ON_DEMAND`. Tell what the log shows.
 
 17. Pinned chats lead the list with the pin; silenced ones show the bell; the Archiviate folder holds the archived. If they are missing (they came with the first pairing and were not applied then), Ctrl+Shift+R asks the phone again: a few seconds later they appear, and so do the saved names. Right button on a chat: Segna come letta/non letta, Fissa/Non fissare, Silenzia/Attiva le notifiche, Archivia/Estrai (Ctrl+U/P/M/E): the phone follows (tell me if it does not).
 
@@ -35,12 +35,12 @@ Sending was checked on the real account on 2026-12-17 (the log showed verdict No
 
 22. The smile (or Ctrl+.) opens the emoji panel: a click inserts the emoji; the sticker button (or Ctrl+,) shows received stickers and the WebP files in `~/.local/share/davide-apps/wa/stickers/`; a click sends one (the phone must show it as a sticker).
 
-23. Profile pictures: in a few minutes the chats in view get their pictures (slowly, one every couple of seconds; `wa.log` has `avatar … found/none/hidden`); `avatars/` holds them. Photos in view appear without a click; old photos (stored before this) show only after opening the chat, once, when the phone sends the latest 50 messages again (`msg wa-check` first line about media says how many are affected).
+23. Profile pictures: in a few minutes the chats in view get their pictures (slowly, one every couple of seconds; `journalctl -t davide-wa` has `avatar … found/none/hidden`); `avatars/` holds them. Photos in view appear without a click; old photos (stored before this) show only after opening the chat, once, when the phone sends the latest 50 messages again (`msg wa-check` first line about media says how many are affected).
 
 24. Scrolling: the wheel glides in short steps; two fingers on the touchpad move the list or the messages exactly as far as the fingers go; the rows at the edges are cut, not jumped; when a message arrives while you read older ones the view does not move; Page Up/Down glide; selecting with the mouse beyond the view scrolls.
 
 25. Scroll the chat list far past the open chat with the wheel or touchpad: it stays where you put it (it only follows when you change the selection with the arrows or open a chat). Scroll back in a chat: older messages appear from our disk without any triangle; at the very top a green line offers to ask the phone, and says the result.
 
-If something does not work, `~/.local/share/davide-apps/wa/wa.log` says what was asked, what the governor and the library answered and how long it took (no message texts).
+If something does not work, `journalctl -t davide-wa` says what was asked, what the governor and the library answered and how long it took (no message texts).
 
 Known gaps: media (shown as 📷 Foto, 🎤 Messaggio vocale…), replies, reactions, voice, calls, group members, notifications, the profile pictures.
