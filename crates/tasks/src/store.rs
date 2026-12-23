@@ -68,10 +68,27 @@ pub fn file_name(uid: &str) -> String {
 
 fn append(path: &Path, line: &str) {
     if fs::metadata(path).is_ok_and(|m| m.len() > CHANGES_MAX) {
-        let _ = fs::rename(path, path.with_extension("1"));
+        if let Err(e) = fs::rename(path, path.with_extension("1")) {
+            log::warn!(target: "tasks", "change journal not rotated: {e} ({e:?})");
+        }
     }
-    if let Ok(mut f) = OpenOptions::new().append(true).create(true).mode(0o600).open(path) {
-        let _ = f.write_all(line.as_bytes());
+    match OpenOptions::new().append(true).create(true).mode(0o600).open(path) {
+        Ok(mut f) => {
+            if let Err(e) = f.write_all(line.as_bytes()) {
+                log::warn!(target: "tasks", "change journal write failed: {e} ({e:?})");
+            }
+        }
+        Err(e) => log::warn!(target: "tasks", "change journal not opened: {e} ({e:?})"),
+    }
+}
+
+/// A leftover file that should be gone; a failure other than "not there" is
+/// worth a line (the task would come back at the next start).
+fn remove_leftover(path: &Path, what: &str) {
+    if let Err(e) = fs::remove_file(path) {
+        if e.kind() != io::ErrorKind::NotFound {
+            log::warn!(target: "tasks", "{what}: {} not removed: {e} ({e:?})", path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned()));
+        }
     }
 }
 
@@ -140,7 +157,10 @@ impl Store {
                     out.push(t);
                 }
                 Err(e) => {
-                    let _ = fs::rename(&path, path.with_extension("ics.bad"));
+                    if let Err(r) = fs::rename(&path, path.with_extension("ics.bad")) {
+                        log::error!(target: "tasks", "unreadable file {name} not set aside: {r} ({r:?})");
+                    }
+                    log::warn!(target: "tasks", "unreadable task file {name}: {e}");
                     bad.push(format!("{name}: {e}"));
                 }
             }
@@ -196,7 +216,7 @@ impl Store {
     pub fn move_task(&self, t: &Task, from: &str) -> io::Result<()> {
         self.save_task(t)?;
         if from != t.list {
-            let _ = fs::remove_file(self.task_path(from, &t.uid));
+            remove_leftover(&self.task_path(from, &t.uid), "move");
         }
         Ok(())
     }
@@ -204,14 +224,14 @@ impl Store {
     /// The task goes to the trash (`t.deleted` is set) and leaves its list.
     pub fn trash_task(&self, t: &Task) -> io::Result<()> {
         write_atomic(&self.root.join(TRASH).join(file_name(&t.uid)), ics::write(t).as_bytes())?;
-        let _ = fs::remove_file(self.task_path(&t.list, &t.uid));
+        remove_leftover(&self.task_path(&t.list, &t.uid), "trash");
         Ok(())
     }
 
     /// Writes the task back into its list and empties its place in the trash.
     pub fn restore_task(&self, t: &Task) -> io::Result<()> {
         self.save_task(t)?;
-        let _ = fs::remove_file(self.root.join(TRASH).join(file_name(&t.uid)));
+        remove_leftover(&self.root.join(TRASH).join(file_name(&t.uid)), "restore");
         Ok(())
     }
 

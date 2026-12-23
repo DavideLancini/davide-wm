@@ -175,26 +175,46 @@ impl Login {
     }
 }
 
-fn explain(e: ureq::Error) -> String {
-    match e {
+/// The error of a call to `what` in words, and a line in the journal (the
+/// server's message, no contact data).
+fn explain(e: ureq::Error, what: &str) -> String {
+    let told = match e {
         ureq::Error::Status(code, r) => {
             let body: Value = r.into_json().unwrap_or(Value::Null);
             let msg = body.pointer("/error/message").or_else(|| body.get("error_description")).or_else(|| body.get("error")).and_then(Value::as_str).unwrap_or("");
+            if code == 401 || code == 403 {
+                log::error!(target: "contacts", "google {what}: refused, status {code} {msg}");
+            } else {
+                log::warn!(target: "contacts", "google {what}: status {code} {msg}");
+            }
             format!("Google: {code} {msg}")
         }
-        e => format!("Google: {e}"),
-    }
+        e => {
+            log::warn!(target: "contacts", "google {what}: no answer: {e} ({e:?})");
+            format!("Google: {e}")
+        }
+    };
+    told
+}
+
+/// A body that did not parse.
+fn bad_body(what: &str, e: std::io::Error) -> String {
+    log::warn!(target: "contacts", "google {what}: unreadable answer: {e} ({e:?})");
+    e.to_string()
 }
 
 fn post_form(url: &str, form: &[(&str, &str)]) -> Result<Value> {
-    Google::agent().post(url).send_form(form).map_err(explain)?.into_json().map_err(|e| e.to_string())
+    Google::agent().post(url).send_form(form).map_err(|e| explain(e, "token"))?.into_json().map_err(|e| bad_body("token", e))
 }
 
 impl Google {
     /// A short-lived access token for the refresh token.
     pub fn access(&self, refresh: &str) -> Result<String> {
         let v = post_form(&self.token_uri, &[("client_id", &self.client_id), ("client_secret", &self.client_secret), ("refresh_token", refresh), ("grant_type", "refresh_token")])?;
-        v.get("access_token").and_then(Value::as_str).map(str::to_string).ok_or_else(|| "Google gave no access token".into())
+        v.get("access_token").and_then(Value::as_str).map(str::to_string).ok_or_else(|| {
+            log::error!(target: "contacts", "google token: the answer holds no access token");
+            "Google gave no access token".into()
+        })
     }
 
     /// Every contact of the account.
@@ -203,7 +223,7 @@ impl Google {
         let mut page = String::new();
         loop {
             let url = format!("{}/v1/people/me/connections?personFields={PERSON_FIELDS}&pageSize=1000{page}", self.people);
-            let v: Value = Google::agent().get(&url).set("Authorization", &format!("Bearer {access}")).call().map_err(explain)?.into_json().map_err(|e| e.to_string())?;
+            let v: Value = Google::agent().get(&url).set("Authorization", &format!("Bearer {access}")).call().map_err(|e| explain(e, "list"))?.into_json().map_err(|e| bad_body("list", e))?;
             out.extend(v.get("connections").and_then(Value::as_array).into_iter().flatten().filter_map(record));
             match v.get("nextPageToken").and_then(Value::as_str) {
                 Some(t) if !t.is_empty() => page = format!("&pageToken={}", enc(t)),
@@ -236,12 +256,15 @@ impl Google {
             }
             None => agent.post(&format!("{}/v1/people:createContact", self.people)).set("Authorization", &auth).send_json(all),
         };
-        let v: Value = r.map_err(explain)?.into_json().map_err(|e| e.to_string())?;
-        record(&v).ok_or_else(|| "Google answered with no contact".into())
+        let v: Value = r.map_err(|e| explain(e, "push"))?.into_json().map_err(|e| bad_body("push", e))?;
+        record(&v).ok_or_else(|| {
+            log::warn!(target: "contacts", "google push: the answer holds no contact");
+            "Google answered with no contact".into()
+        })
     }
 
     pub fn delete(&self, access: &str, resource: &str) -> Result<()> {
-        Google::agent().request("DELETE", &format!("{}/v1/{resource}:deleteContact", self.people)).set("Authorization", &format!("Bearer {access}")).call().map(|_| ()).map_err(explain)
+        Google::agent().request("DELETE", &format!("{}/v1/{resource}:deleteContact", self.people)).set("Authorization", &format!("Bearer {access}")).call().map(|_| ()).map_err(|e| explain(e, "delete"))
     }
 }
 

@@ -151,7 +151,22 @@ pub struct Backend {
 }
 
 fn read_google(dir: &Path) -> Option<Google> {
-    Google::parse(&std::fs::read_to_string(dir.join("google-client.json")).ok()?).ok()
+    let text = match std::fs::read_to_string(dir.join("google-client.json")) {
+        Ok(t) => t,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                log::warn!(target: "contacts", "google-client.json not read: {e} ({e:?})");
+            }
+            return None;
+        }
+    };
+    match Google::parse(&text) {
+        Ok(g) => Some(g),
+        Err(e) => {
+            log::warn!(target: "contacts", "google-client.json does not parse: {e}");
+            None
+        }
+    }
 }
 
 impl Backend {
@@ -168,6 +183,7 @@ impl Backend {
 
     fn save_local(&self, out: &mut dyn FnMut(Event)) {
         if let Err(e) = self.store.save_local(&self.book) {
+            log::error!(target: "contacts", "local contacts not saved: {e} ({e:?})");
             out(Event::Notice(format!("not saved: {e}")));
         }
     }
@@ -180,6 +196,7 @@ impl Backend {
             if let Some(records) = records {
                 self.book.replace_source(source, records, now);
                 if let Err(e) = self.store.save_source(&self.book, source) {
+                    log::error!(target: "contacts", "source {source} not saved ({} records): {e} ({e:?})", self.book.records.len());
                     out(Event::Notice(format!("not saved: {e}")));
                 }
             }
@@ -191,6 +208,7 @@ impl Backend {
         let wa = export::wa(&self.book, &import::wa_people(&import::wa_dir(&self.dir)));
         let result = export::write(&self.dir, "wa", &wa).and_then(|_| export::write(&self.dir, "tg", &export::tg(&self.book)));
         if let Err(e) = result {
+            log::error!(target: "contacts", "names not exported: {e} ({e:?})");
             out(Event::Notice(format!("names not exported: {e}")));
         }
     }
@@ -212,12 +230,20 @@ impl Backend {
             return if self.google.is_some() { Err("Google non è collegato: Ctrl+G".into()) } else { Ok(()) };
         };
         let records = g.list(&access)?;
+        log::info!(target: "contacts", "google: {} contacts listed", records.len());
         self.book.replace_source("google", records, now());
-        self.store.save_source(&self.book, "google").map_err(|e| e.to_string())?;
+        self.store.save_source(&self.book, "google").map_err(|e| {
+            log::error!(target: "contacts", "google source not saved: {e} ({e:?})");
+            e.to_string()
+        })?;
         self.set_google(GoogleState::Connected, out);
         let pushed = self.push_google(&g, &access)?;
         if pushed > 0 {
-            self.store.save_source(&self.book, "google").and_then(|_| self.store.save_local(&self.book)).map_err(|e| e.to_string())?;
+            log::info!(target: "contacts", "google: {pushed} contacts pushed");
+            self.store.save_source(&self.book, "google").and_then(|_| self.store.save_local(&self.book)).map_err(|e| {
+                log::error!(target: "contacts", "after the push, not saved: {e} ({e:?})");
+                e.to_string()
+            })?;
         }
         Ok(())
     }
@@ -279,14 +305,22 @@ impl Backend {
             Cmd::Sync => {
                 out(Event::Busy(true));
                 self.read_apps(out);
+                let began = std::time::Instant::now();
                 if let Err(e) = self.sync_google(out) {
+                    log::warn!(target: "contacts", "google sync failed after {} ms: {e}", began.elapsed().as_millis());
                     out(Event::Notice(e));
                 }
                 out(Event::Busy(false));
             }
             Cmd::GoogleConnect => match self.google.as_ref().map(Google::begin) {
-                None => out(Event::Notice(format!("manca {}/google-client.json", self.dir.display()))),
-                Some(Err(e)) => out(Event::Notice(e)),
+                None => {
+                    log::warn!(target: "contacts", "google sign-in asked, no google-client.json");
+                    out(Event::Notice(format!("manca {}/google-client.json", self.dir.display())))
+                }
+                Some(Err(e)) => {
+                    log::error!(target: "contacts", "google sign-in not started: {e}");
+                    out(Event::Notice(e));
+                }
                 Some(Ok(login)) => {
                     out(Event::Auth(login.url.clone()));
                     self.set_google(GoogleState::Waiting, out);
@@ -294,7 +328,9 @@ impl Backend {
                     let g = self.google.clone().unwrap();
                     std::thread::spawn(move || {
                         let r = login.wait(std::time::Duration::from_secs(300)).and_then(|code| login.finish(&g, &code));
-                        let _ = cmds.send(Cmd::Login(r));
+                        if cmds.send(Cmd::Login(r)).is_err() {
+                            log::warn!(target: "contacts", "google sign-in ended after the back end stopped");
+                        }
                     });
                 }
             },
@@ -304,20 +340,27 @@ impl Backend {
                     return self.handle(Cmd::Sync, out);
                 }
                 Err(e) => {
+                    log::error!(target: "contacts", "refresh token not kept in the keyring: {e}");
                     self.set_google(GoogleState::Idle, out);
                     out(Event::Notice(e));
                 }
             },
             Cmd::Login(Err(e)) => {
+                log::warn!(target: "contacts", "google sign-in failed: {e}");
                 self.set_google(GoogleState::Idle, out);
                 out(Event::Notice(e));
             }
             Cmd::GoogleDisconnect => {
                 match self.vault.remove(ACCOUNT) {
                     Ok(()) => self.book.records.retain(|r| r.source() != "google"),
-                    Err(e) => out(Event::Notice(e)),
+                    Err(e) => {
+                        log::error!(target: "contacts", "refresh token not removed from the keyring: {e}");
+                        out(Event::Notice(e));
+                    }
                 }
-                let _ = self.store.save_source(&self.book, "google");
+                if let Err(e) = self.store.save_source(&self.book, "google") {
+                    log::error!(target: "contacts", "google source not saved after the disconnect: {e} ({e:?})");
+                }
                 self.set_google(if self.google.is_some() { GoogleState::Idle } else { GoogleState::NoClient }, out);
             }
         }
@@ -329,7 +372,10 @@ impl Backend {
 fn run(dir: PathBuf, cmds: Receiver<Cmd>, again: Sender<Cmd>, out: Out) {
     let mut b = match Backend::open(&dir, Box::new(secret::SecretService), again) {
         Ok(b) => b,
-        Err(e) => return out.send(Event::Notice(format!("the book does not open: {e}"))),
+        Err(e) => {
+            log::error!(target: "contacts", "the book does not open: {e} ({e:?})");
+            return out.send(Event::Notice(format!("the book does not open: {e}")));
+        }
     };
     let mut emit = |e: Event| out.send(e);
     b.read_apps(&mut emit);

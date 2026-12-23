@@ -20,7 +20,15 @@ pub fn tg_dir(ours: &Path) -> PathBuf {
 }
 
 fn lines(path: &Path) -> Option<Vec<Vec<String>>> {
-    let text = std::fs::read_to_string(path).ok()?;
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                log::warn!(target: "contacts", "{} not read: {e} ({e:?})", path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned()));
+            }
+            return None;
+        }
+    };
     Some(text.lines().map(|l| l.split('\t').map(unescape).collect()).collect())
 }
 

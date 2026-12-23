@@ -126,6 +126,15 @@ impl Log {
     fn line(&mut self, what: &str) {
         log::info!(target: "notes", "{what}");
     }
+
+    /// The outcome of `what` done to the note `path`: info, or a warning with
+    /// the error in full.
+    fn done<T>(&mut self, what: &str, path: &str, r: &std::io::Result<T>) {
+        match r {
+            Ok(_) => log::info!(target: "notes", "{what} {}: ok", tag(path)),
+            Err(e) => log::warn!(target: "notes", "{what} {} failed: {e} ({e:?})", tag(path)),
+        }
+    }
 }
 
 /// Short and not reversible to a title: which note a log line is about.
@@ -164,31 +173,32 @@ impl Backend {
             Cmd::Save { id, path, notebook, text, base } => {
                 let result = store::save(&root, path.as_deref(), &notebook, &text, base);
                 match &result {
-                    Ok(s) => self.log.line(&format!("saved {}{}", tag(&s.path), if s.conflict { " (conflict, both versions kept)" } else { "" })),
-                    Err(e) => self.log.line(&format!("save failed: {e}")),
+                    Ok(s) if s.conflict => log::warn!(target: "notes", "saved {} (conflict, both versions kept)", tag(&s.path)),
+                    Ok(s) => self.log.line(&format!("saved {}", tag(&s.path))),
+                    Err(e) => log::error!(target: "notes", "save failed ({} bytes): {e} ({e:?})", text.len()),
                 }
                 out.send(Event::Saved { id, result: result.map_err(|e| e.to_string()) });
             }
             Cmd::Trash(path) => {
                 let r = store::trash(&root, &path);
-                self.log.line(&format!("trash {}: {}", tag(&path), r.as_ref().map_or_else(|e| e.to_string(), |_| "ok".into())));
+                self.log.done("trash", &path, &r);
                 out.send(Event::Moved { from: path, to: r.ok() });
             }
             Cmd::Restore(path) => {
                 let r = store::restore(&root, &path);
-                self.log.line(&format!("restore {}: {}", tag(&path), r.as_ref().map_or_else(|e| e.to_string(), |_| "ok".into())));
+                self.log.done("restore", &path, &r);
                 out.send(Event::Moved { from: path, to: r.ok() });
             }
             Cmd::Purge(path) => {
                 let r = store::purge(&root, &path);
-                self.log.line(&format!("purge {}: {}", tag(&path), r.as_ref().map_or_else(|e| e.to_string(), |_| "ok".into())));
+                self.log.done("purge", &path, &r);
                 if let Err(e) = r {
                     out.send(Event::Notice(format!("not deleted: {e}")));
                 }
             }
             Cmd::Move { path, notebook } => {
                 let r = store::relocate(&root, &path, &notebook);
-                self.log.line(&format!("move {}: {}", tag(&path), r.as_ref().map_or_else(|e| e.to_string(), |_| "ok".into())));
+                self.log.done("move", &path, &r);
                 if let Err(e) = &r {
                     out.send(Event::Notice(format!("not moved: {e}")));
                 }
@@ -202,7 +212,7 @@ impl Backend {
                     }
                 }
                 Err(e) => {
-                    self.log.line(&format!("sync with {} failed", self.remote.name()));
+                    log::warn!(target: "notes", "sync with {} failed: {} bytes of error", self.remote.name(), e.len());
                     out.send(Event::Notice(e));
                 }
             },
@@ -216,7 +226,7 @@ fn run(root: PathBuf, cmds: Receiver<Cmd>, out: Out) {
     let store = match Store::open(root) {
         Ok(s) => s,
         Err(e) => {
-            log.line(&format!("the folder does not open: {e}"));
+            log::error!(target: "notes", "the folder does not open: {e} ({e:?})");
             return out.send(Event::Notice(format!("the notes folder does not open: {e}")));
         }
     };

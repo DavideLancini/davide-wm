@@ -153,7 +153,13 @@ impl Notifier for Notifications {
     fn notify(&mut self, title: &str, body: &str) {
         use dbus::{Message, Value};
         if self.bus.is_none() {
-            self.bus = dbus::Bus::session().ok();
+            self.bus = match dbus::Bus::session() {
+                Ok(b) => Some(b),
+                Err(e) => {
+                    log::warn!(target: "tasks", "no session bus for the reminder: {e} ({e:?})");
+                    None
+                }
+            };
         }
         let Some(bus) = self.bus.as_mut() else { return };
         const NAME: &str = "org.freedesktop.Notifications";
@@ -165,7 +171,8 @@ impl Notifier for Notifications {
             vec![Value::Str("Attività".into()), Value::U32(0), Value::Str(String::new()), Value::Str(title.into()), Value::Str(body.into()), Value::Array("s".into(), Vec::new()), Value::dict(vec![("desktop-entry", Value::Str("davide-tasks".into()))]), Value::I32(-1)],
         );
         bus.send(&call);
-        if bus.flush().is_err() {
+        if let Err(e) = bus.flush() {
+            log::warn!(target: "tasks", "reminder not sent, bus dropped: {e} ({e:?})");
             self.bus = None;
         }
     }
@@ -194,7 +201,6 @@ impl Backend {
         let store = Store::open(dir)?;
         let loaded = store.load()?;
         for b in &loaded.bad {
-            store.log(&format!("unreadable file set aside: {b}"));
             out(Event::Notice(format!("un file non si legge, messo da parte: {b}")));
         }
         let mut b = Backend { store, data: Data { lists: loaded.lists, tasks: loaded.tasks, trash: loaded.trash }, notifier, fired: HashSet::new(), remote: None, last_sync: 0 };
@@ -219,16 +225,19 @@ impl Backend {
     fn empty_old_trash(&mut self, now: i64) {
         let old: Vec<String> = self.data.trash.iter().filter(|t| t.deleted.is_some_and(|d| now - d > TRASH_DAYS * 86400)).map(|t| t.uid.clone()).collect();
         for uid in old {
-            if self.store.purge_task(&uid).is_ok() {
-                self.data.trash.retain(|t| t.uid != uid);
-                self.store.change("expire", &uid, "");
+            match self.store.purge_task(&uid) {
+                Ok(()) => {
+                    self.data.trash.retain(|t| t.uid != uid);
+                    self.store.change("expire", &uid, "");
+                }
+                Err(e) => log::warn!(target: "tasks", "expired task {uid} not purged from the trash: {e} ({e:?})"),
             }
         }
     }
 
     fn saved(&self, r: std::io::Result<()>, out: &mut dyn FnMut(Event)) {
         if let Err(e) = r {
-            self.store.log(&format!("write failed: {e}"));
+            log::error!(target: "tasks", "write failed: {e} ({e:?})");
             out(Event::Notice(format!("non salvato: {e}")));
         }
     }
@@ -403,6 +412,7 @@ impl Backend {
         };
         out(Event::Busy(true));
         let source = remote.source().to_string();
+        let began = std::time::Instant::now();
         match sync::run(remote.as_mut(), &mut self.data, self.last_sync, now) {
             Ok(rep) => {
                 self.last_sync = now;
@@ -428,10 +438,15 @@ impl Backend {
                     let r = self.store.save_lists(&self.data.lists);
                     self.saved(r, out);
                 }
-                self.store.log(&format!("sync {source}: {} in, {} out, {} conflicts", rep.pulled, rep.pushed, rep.conflicts));
+                let ms = began.elapsed().as_millis();
+                if rep.conflicts > 0 {
+                    log::warn!(target: "tasks", "sync {source}: {} in, {} out, {} conflicts, {ms} ms", rep.pulled, rep.pushed, rep.conflicts);
+                } else {
+                    self.store.log(&format!("sync {source}: {} in, {} out, {} conflicts, {ms} ms", rep.pulled, rep.pushed, rep.conflicts));
+                }
             }
             Err(e) => {
-                self.store.log(&format!("sync {source} failed: {e}"));
+                log::warn!(target: "tasks", "sync {source} failed after {} ms: {e}", began.elapsed().as_millis());
                 out(Event::Notice(format!("sincronizzazione: {e}")));
             }
         }
@@ -477,7 +492,10 @@ fn run(dir: PathBuf, cmds: Receiver<Cmd>, out: Out) {
     let mut emit = |e: Event| out.send(e);
     let mut b = match Backend::open(&dir, Box::new(Notifications::default()), &mut emit) {
         Ok(b) => b,
-        Err(e) => return out.send(Event::Notice(format!("le attività non si aprono: {e}"))),
+        Err(e) => {
+            log::error!(target: "tasks", "the lists do not open: {e} ({e:?})");
+            return out.send(Event::Notice(format!("le attività non si aprono: {e}")));
+        }
     };
     emit(Event::State(b.snapshot()));
     loop {

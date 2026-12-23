@@ -151,6 +151,7 @@ dependencies = [
  "dbus",
  "files",
  "libc",
+ "log",
  "mail",
  "notes",
  "qrcode",
@@ -633,7 +634,9 @@ name = "contacts"
 version = "0.1.0"
 dependencies = [
  "dbus",
+ "jlog",
  "libc",
+ "log",
  "serde_json",
  "sha2",
  "ureq 2.12.1",
@@ -1164,6 +1167,7 @@ dependencies = [
  "dbus",
  "jpeg",
  "libc",
+ "log",
 ]
 
 [[package]]
@@ -3373,6 +3377,7 @@ dependencies = [
  "grammers-crypto",
  "jpeg",
  "libc",
+ "log",
  "num-bigint",
  "sha1 0.11.0",
  "sha2",
