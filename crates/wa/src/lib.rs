@@ -19,6 +19,18 @@ macro_rules! note {
     ($($t:tt)*) => { $crate::__log::info!(target: "wa", $($t)*) };
 }
 
+/// A recoverable trouble in the journal (priority warning).
+#[macro_export]
+macro_rules! note_warn {
+    ($($t:tt)*) => { $crate::__log::warn!(target: "wa", $($t)*) };
+}
+
+/// A failure in the journal (priority err).
+#[macro_export]
+macro_rules! note_err {
+    ($($t:tt)*) => { $crate::__log::error!(target: "wa", $($t)*) };
+}
+
 pub mod avatars;
 pub mod check;
 pub mod governor;
@@ -80,7 +92,7 @@ fn back_up(dir: &std::path::Path) {
     match check::backup(dir) {
         Ok(true) => note!("backup: today's copy of the store made"),
         Ok(false) => {}
-        Err(e) => note!("backup: failed: {e}"),
+        Err(e) => note_err!("backup: failed: {e}"),
     }
 }
 
@@ -108,7 +120,7 @@ fn wipe_session(dir: &std::path::Path) {
         match std::fs::remove_file(dir.join(f)) {
             Ok(()) => note!("session: {f} deleted"),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => note!("session: {f} not deleted: {e}"),
+            Err(e) => note_err!("session: {f} not deleted: {e}"),
         }
     }
 }
@@ -150,7 +162,9 @@ async fn refresh_descriptors(client: &Arc<Client>, store: &Mutex<Store>, gov: &M
     {
         let mut r = shared.refreshed.lock().unwrap();
         r.insert(chat.to_string());
-        let _ = std::fs::write(shared.dir.join("refreshed"), r.iter().map(|c| format!("{c}\n")).collect::<String>());
+        if let Err(e) = std::fs::write(shared.dir.join("refreshed"), r.iter().map(|c| format!("{c}\n")).collect::<String>()) {
+            note_warn!("refresh: the list of refreshed chats is not written: {e}");
+        }
     }
     let _ = call("fetch_message_history", chat, client.fetch_message_history(&jid, &newest.id, newest.mine, newest.time * 1000, 50)).await;
     let _ = out;
@@ -191,11 +205,11 @@ async fn avatar_worker(client: Arc<Client>, gov: Arc<Mutex<Governor>>, shared: A
                                 note!("avatar {jid_str}: found, {} bytes, {ms} ms", r.body.len());
                                 out.send(Event::Avatar { jid: jid_str, path });
                             }
-                            Err(e) => note!("avatar {jid_str}: not kept: {e}"),
+                            Err(e) => note_err!("avatar {jid_str}: not kept: {e}"),
                         }
                     }
                     other => {
-                        note!("avatar {jid_str}: the picture was not fetched ({})", match &other { Ok(Ok(r)) => format!("status {}", r.status_code), Ok(Err(e)) => e.to_string(), Err(_) => "no answer".into() });
+                        note_warn!("avatar {jid_str}: the picture was not fetched ({})", match &other { Ok(Ok(r)) => format!("status {}", r.status_code), Ok(Err(e)) => e.to_string(), Err(_) => "no answer".into() });
                         shared.avatars.lock().unwrap().set(&jid_str, "", State::Failed, now);
                     }
                 }
@@ -214,13 +228,13 @@ async fn avatar_worker(client: Arc<Client>, gov: Arc<Mutex<Governor>>, shared: A
             }
             Ok(Ok(_)) => {}
             Ok(Err(e)) => {
-                note!("avatar {jid_str}: failed in {ms} ms: {e} ({e:?})");
+                note_err!("avatar {jid_str}: failed in {ms} ms: {e} ({e:?})");
                 shared.avatars.lock().unwrap().set(&jid_str, "", State::Failed, now);
                 // A refusal to answer so many: wait before the next.
                 tokio::time::sleep(Duration::from_secs(30)).await;
             }
             Err(_) => {
-                note!("avatar {jid_str}: no answer after {ms} ms");
+                note_warn!("avatar {jid_str}: no answer after {ms} ms");
                 shared.avatars.lock().unwrap().set(&jid_str, "", State::Failed, now);
             }
         }
@@ -272,7 +286,7 @@ fn prune_media(dir: &std::path::Path) {
         }
         let _ = std::fs::remove_dir_all(&p);
         total -= n;
-        note!("media: {} bytes removed to keep the cache under its limit", n);
+        note_warn!("media: {} bytes removed to keep the cache under its limit", n);
     }
 }
 
@@ -299,7 +313,7 @@ async fn send_sticker(client: &Client, store: &Mutex<Store>, gov: &Mutex<Governo
     st.is_animated = Some(animated);
     let mut msg = proto::Message::default();
     msg.sticker_message = st.into();
-    let sent = call("send_message", chat, client.send_message(jid, msg.clone())).await?;
+    let sent = send_msg(client, chat, jid, msg.clone()).await?;
     let m = Msg { id: sent.message_id.to_string(), chat: chat.to_string(), from: String::new(), name: String::new(), text: "Sticker".into(), time: now_secs(), mine: true, media: media::extract(&msg), reply: String::new() };
     let cached = media::info(&m.media).map(|i| media_path(&shared.dir, chat, &m.id, &i)).and_then(|p| {
         use std::os::unix::fs::DirBuilderExt;
@@ -380,7 +394,7 @@ async fn send_file(client: &Client, store: &Mutex<Store>, gov: &Mutex<Governor>,
             whatsapp_rust::media::document_message(up, o)
         }
     };
-    let sent = call("send_message", chat, client.send_message(jid, msg.clone())).await?;
+    let sent = send_msg(client, chat, jid, msg.clone()).await?;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
     let text = describe(&msg).unwrap_or_else(|_| "file".into());
     let m = Msg { id: sent.message_id.to_string(), chat: chat.to_string(), from: String::new(), name: String::new(), text, time: now, mine: true, media: media::extract(&msg), reply: String::new() };
@@ -394,11 +408,13 @@ async fn send_file(client: &Client, store: &Mutex<Store>, gov: &Mutex<Governor>,
     let id = m.id.clone();
     let mut s = store.lock().unwrap();
     let new = s.add(&m, true).unwrap_or_else(|e| {
-        note!("store: add failed for {chat}: {e}");
+        note_err!("store: add failed for {chat}: {e}");
         false
     });
     flush(&mut s);
-    let _ = s.sync();
+    if let Err(e) = s.sync() {
+        note_err!("store: sync failed: {e}");
+    }
     let chats = s.chats();
     drop(s);
     if new {
@@ -495,7 +511,9 @@ pub fn autostart() -> bool {
         return false;
     }
     recent.push(now);
-    let _ = std::fs::write(path, recent.iter().map(|t| format!("{t}\n")).collect::<String>());
+    if let Err(e) = std::fs::write(path, recent.iter().map(|t| format!("{t}\n")).collect::<String>()) {
+        note_warn!("autostart: the list of starts is not written: {e}");
+    }
     true
 }
 
@@ -755,11 +773,13 @@ fn echo(store: &Mutex<Store>, out: &Out, m: Msg) {
     let mut s = store.lock().unwrap();
     let chat = m.chat.clone();
     let new = s.add(&m, true).unwrap_or_else(|e| {
-        note!("store: add failed for {chat}: {e}");
+        note_err!("store: add failed for {chat}: {e}");
         false
     });
     flush(&mut s);
-    let _ = s.sync();
+    if let Err(e) = s.sync() {
+        note_err!("store: sync failed: {e}");
+    }
     let chats = s.chats();
     drop(s);
     if new {
@@ -826,12 +846,14 @@ fn amend(store: &Mutex<Store>, out: &Out, chat: &str, id: &str, f: impl FnOnce(&
     let mut s = store.lock().unwrap();
     match s.amend(chat, id, f) {
         Ok(Some(m)) => {
-            let _ = s.sync();
+            if let Err(e) = s.sync() {
+                note_err!("store: sync failed: {e}");
+            }
             drop(s);
             out.send(Event::Amended(m));
         }
         Ok(None) => {}
-        Err(e) => note!("store: amend failed for {chat}: {e}"),
+        Err(e) => note_err!("store: amend failed for {chat}: {e}"),
     }
 }
 
@@ -839,7 +861,7 @@ fn amend(store: &Mutex<Store>, out: &Out, chat: &str, id: &str, f: impl FnOnce(&
 fn react(store: &Mutex<Store>, out: &Out, chat: &str, target: &str, who: &str, emoji: &str) {
     let mut s = store.lock().unwrap();
     if let Err(e) = s.react(chat, target, who, emoji) {
-        note!("store: reaction not kept for {chat}: {e}");
+        note_err!("store: reaction not kept for {chat}: {e}");
         return;
     }
     let list = s.reactions(chat);
@@ -1062,7 +1084,9 @@ fn keep_history(store: &mut Store, h: &proto::HistorySync) -> Kept {
             for r in &w.reactions {
                 if let (Some(target), Some(text)) = (w.key.id.as_deref(), r.text.as_deref()) {
                     let who = if r.key.from_me.unwrap_or(false) { "me".to_string() } else { r.key.participant.clone().unwrap_or_else(|| id.clone()) };
-                    let _ = store.react(&id, target, &who, text);
+                    if let Err(e) = store.react(&id, target, &who, text) {
+                        note_err!("store: reaction from a history chunk not kept for {id}: {e}");
+                    }
                 }
             }
             let from_me = w.key.from_me.unwrap_or(false);
@@ -1085,7 +1109,7 @@ fn keep_history(store: &mut Store, h: &proto::HistorySync) -> Kept {
             match store.add(&m, false) {
                 Ok(true) => k.kept += 1,
                 Ok(false) => k.known += 1,
-                Err(e) => note!("store: add failed for {}: {e}", m.chat),
+                Err(e) => note_err!("store: add failed for {}: {e}", m.chat),
             }
         }
         if k.kept > before || store.upgrades > ups {
@@ -1098,7 +1122,7 @@ fn keep_history(store: &mut Store, h: &proto::HistorySync) -> Kept {
 /// Writes the store out, saying so in the log when it cannot.
 fn flush(s: &mut Store) {
     if let Err(e) = s.flush() {
-        note!("store: flush failed: {e}");
+        note_err!("store: flush failed: {e}");
     }
 }
 
@@ -1161,7 +1185,7 @@ async fn keep_messages(client: &Client, store: &Mutex<Store>, sink: &Out, batch:
         let text = match describe(&m.message) {
             Ok(t) => t,
             Err(why) => {
-                note!("message {} in {chat}: not shown ({why}), from me {}", info.id, info.source.is_from_me);
+                note_warn!("message {} in {chat}: not shown ({why}), from me {}", info.id, info.source.is_from_me);
                 *skipped.entry(why).or_default() += 1;
                 continue;
             }
@@ -1185,7 +1209,7 @@ async fn keep_messages(client: &Client, store: &Mutex<Store>, sink: &Out, batch:
         let new = match s.add(&msg, true) {
             Ok(n) => n,
             Err(e) => {
-                note!("store: add failed for {}: {e}", msg.chat);
+                note_err!("store: add failed for {}: {e}", msg.chat);
                 failed = Some(e.to_string());
                 false
             }
@@ -1195,10 +1219,10 @@ async fn keep_messages(client: &Client, store: &Mutex<Store>, sink: &Out, batch:
             news.push(msg);
         }
     }
-    note!("message batch: {} in the batch, {} new, not shown {:?}", batch.len(), news.len(), skipped);
+    note_warn!("message batch: {} in the batch, {} new, not shown {:?}", batch.len(), news.len(), skipped);
     flush(&mut s);
     if let Err(e) = s.sync() {
-        note!("store: sync failed: {e}");
+        note_err!("store: sync failed: {e}");
         failed = failed.or(Some(e.to_string()));
     }
     let chats = s.chats();
@@ -1232,6 +1256,7 @@ impl whatsapp_rust::InboundDurabilityHook for Durable {
         match keep_messages(&client, &self.store, &self.out, batch).await {
             Ok(()) => Ok(()),
             Err(e) => {
+                note_err!("keeping a batch of {} messages failed, the library will redeliver: {e} ({e:?})", batch.len());
                 self.out.send(Event::Notice(format!("salvataggio dei messaggi fallito: {e}")));
                 Err(e.into())
             }
@@ -1247,7 +1272,7 @@ impl whatsapp_rust::HistorySyncCaptureHook for Durable {
             keep_chunk(&self.store, &self.out, &self.dir, message_id, compressed)
         });
         if let Err(e) = &r {
-            note!("history chunk {message_id} not kept: {e}");
+            note_err!("history chunk {message_id} not kept: {e}");
             self.out.send(Event::Notice(format!("salvataggio della cronologia fallito: {e}")));
         }
         r.map_err(Into::into)
@@ -1266,7 +1291,7 @@ fn replay_chunks(dir: &std::path::Path, store: &Mutex<Store>, out: &Out) {
         }
         match std::fs::read(&path).map_err(|e| e.to_string()).and_then(|b| keep_chunk(store, out, dir, &id, &b).map_err(|e| e.to_string())) {
             Ok(()) => note!("history chunk {id}: kept from the disk after a restart"),
-            Err(e) => note!("history chunk {id}: not kept: {e}"),
+            Err(e) => note_err!("history chunk {id}: not kept: {e}"),
         }
     }
 }
@@ -1340,14 +1365,14 @@ async fn run(dir: PathBuf, mut cmds: UnboundedReceiver<Cmd>, out: Out) {
     let store = match Store::open(&dir) {
         Ok(s) => Arc::new(Mutex::new(s)),
         Err(e) => {
-            note!("store: open failed: {e}");
+            note_err!("store: open failed: {e}");
             return out.send(Event::Notice(format!("archivio: {e}")));
         }
     };
     let db = match SqliteStore::open(dir.join("whatsapp.db").to_string_lossy().as_ref()).await {
         Ok(s) => s,
         Err(e) => {
-            note!("session: open failed: {e}");
+            note_err!("session: open failed: {e}");
             return out.send(Event::Notice(format!("sessione: {e}")));
         }
     };
@@ -1383,34 +1408,41 @@ async fn run(dir: PathBuf, mut cmds: UnboundedReceiver<Cmd>, out: Out) {
                     Wa::PairingQrCode(qr) => sink.send(Event::Qr(qr.code.clone())),
                     Wa::PairSuccess(_) => sink.send(Event::Paired),
                     Wa::Connected(_) => {
+                        note!("connected");
                         ONLINE.store(true, std::sync::atomic::Ordering::SeqCst);
                         gov.lock().unwrap().unban();
                         sink.send(Event::Ready)
                     }
                     Wa::Disconnected(d) => {
                         ONLINE.store(false, std::sync::atomic::Ordering::SeqCst);
-                        note!("disconnected: {:?}", d.reason);
+                        note_warn!("disconnected: {:?} ({d:?})", d.reason);
                         sink.send(Event::Offline)
                     }
                     Wa::LoggedOut(l) => {
-                        note!("logged out: {l:?}");
+                        note_err!("logged out: {l:?}");
                         sink.send(Event::LoggedOut)
                     }
                     Wa::TemporaryBan(b) => {
-                        note!("temporary ban: {:?} for {} s ({:?})", b.code, b.expire.as_secs(), b.message);
+                        note_warn!("temporary ban: {:?} for {} s ({:?})", b.code, b.expire.as_secs(), b.message);
                         gov.lock().unwrap().ban(Instant::now() + b.expire);
                         sink.send(Event::Banned { seconds: b.expire.as_secs() })
                     }
                     Wa::ConnectFailure(f) => {
-                        note!("connect failure: {:?} ({:?})", f.reason, f.message);
+                        note_err!("connect failure: {:?} ({:?}) {f:?}", f.reason, f.message);
                         sink.send(Event::Notice(format!("connessione rifiutata: {:?}", f.reason)))
                     }
                     Wa::StreamError(e) => {
-                        note!("stream error: {}", e.code);
+                        note_err!("stream error: {} ({e:?})", e.code);
                         sink.send(Event::Notice(format!("errore di flusso: {}", e.code)))
                     }
-                    Wa::StreamReplaced(_) => sink.send(Event::Notice("sessione aperta altrove: questa è stata chiusa".into())),
-                    Wa::ClientOutdated(_) => sink.send(Event::Notice("WhatsApp rifiuta questa versione del client".into())),
+                    Wa::StreamReplaced(_) => {
+                        note_err!("stream replaced: the session was opened elsewhere");
+                        sink.send(Event::Notice("sessione aperta altrove: questa è stata chiusa".into()))
+                    }
+                    Wa::ClientOutdated(_) => {
+                        note_err!("client outdated: WhatsApp refuses this version");
+                        sink.send(Event::Notice("WhatsApp rifiuta questa versione del client".into()))
+                    }
                     Wa::ServerAck(a) => {
                         note!("server ack: {} {:?} from {:?} error {:?}", a.id, a.class, a.from, a.error);
                         if let Some(code) = &a.error {
@@ -1500,7 +1532,7 @@ async fn run(dir: PathBuf, mut cmds: UnboundedReceiver<Cmd>, out: Out) {
     let bot = match built {
         Ok(b) => b,
         Err(e) => {
-            note!("bot: build failed: {e}");
+            note_err!("bot: build failed: {e}");
             return out.send(Event::Notice(format!("avvio: {e}")));
         }
     };
@@ -1533,7 +1565,7 @@ async fn run(dir: PathBuf, mut cmds: UnboundedReceiver<Cmd>, out: Out) {
     loop {
         tokio::select! {
             reason = &mut main => {
-                note!("the library's loop ended: {reason:?}");
+                note_err!("the library's loop ended: {reason:?}");
                 if LOGGED_OUT.swap(false, std::sync::atomic::Ordering::SeqCst) || signed_out(&reason) {
                     // The library keeps its keys after a logout: the server
                     // would refuse them at every start. A new pairing needs a
@@ -1566,6 +1598,9 @@ async fn run(dir: PathBuf, mut cmds: UnboundedReceiver<Cmd>, out: Out) {
 /// it took; ended with an error if it took longer than `CALL_LIMIT`.
 async fn call<T, E: std::fmt::Display + std::fmt::Debug>(what: &str, chat: &str, f: impl std::future::Future<Output = Result<T, E>>) -> Result<T, String> {
     let t = Instant::now();
+    // A group send is the call that fails in ways only the library's detail
+    // explains: its debug lines are kept for the length of the call.
+    let _verbose = (what == "send_message" && chat.ends_with("@g.us")).then(jlog::verbose);
     note!("call {what} {chat}: start");
     let r = tokio::time::timeout(CALL_LIMIT, f).await;
     let ms = t.elapsed().as_millis();
@@ -1575,14 +1610,30 @@ async fn call<T, E: std::fmt::Display + std::fmt::Debug>(what: &str, chat: &str,
             Ok(v)
         }
         Ok(Err(e)) => {
-            note!("call {what} {chat}: failed in {ms} ms: {e} ({e:?})");
+            note_err!("call {what} {chat}: failed in {ms} ms: {e} ({e:?})");
             Err(e.to_string())
         }
         Err(_) => {
-            note!("call {what} {chat}: no answer after {ms} ms");
+            note_warn!("call {what} {chat}: no answer after {ms} ms");
             Err(format!("nessuna risposta dopo {} s", CALL_LIMIT.as_secs()))
         }
     }
+}
+
+/// `send_message`, with what is known of a group when the send to it fails
+/// (the answer's code and text are in the error; the library's debug lines
+/// for the call are kept by `call`).
+async fn send_msg(client: &Client, chat: &str, jid: Jid, msg: whatsapp_rust::waproto::whatsapp::Message) -> Result<whatsapp_rust::SendResult, String> {
+    let _verbose = chat.ends_with("@g.us").then(jlog::verbose);
+    let r = call("send_message", chat, client.send_message(jid.clone(), msg)).await;
+    if r.is_err() && chat.ends_with("@g.us") {
+        match tokio::time::timeout(Duration::from_secs(10), client.groups().routing_info(&jid)).await {
+            Ok(Ok(g)) => note_err!("group send {chat} failed; the group: {} participants, addressing {:?}, community announce {:?}, online {}", g.participants.len(), g.addressing_mode, g.is_community_announce, ONLINE.load(std::sync::atomic::Ordering::SeqCst)),
+            Ok(Err(e)) => note_err!("group send {chat} failed; the group's routing info is not available: {e} ({e:?})"),
+            Err(_) => note_err!("group send {chat} failed; the group's routing info did not answer in 10 s"),
+        }
+    }
+    r
 }
 
 /// One command, away from the loop.
@@ -1590,7 +1641,7 @@ async fn handle(cmd: Cmd, client: Arc<Client>, store: Arc<Mutex<Store>>, gov: Ar
     match cmd {
         Cmd::Send { chat, text, reply } => {
             let fail = |reason: String| {
-                note!("send to {chat} ({} chars) not sent: {reason}", text.chars().count());
+                note_warn!("send to {chat} ({} chars) not sent: {reason}", text.chars().count());
                 out.send(Event::SendFailed { chat: chat.clone(), text: text.clone(), reason });
             };
             if let Err(reason) = allow(&gov, Kind::Message, true, &out).await {
@@ -1602,7 +1653,7 @@ async fn handle(cmd: Cmd, client: Arc<Client>, store: Arc<Mutex<Store>>, gov: Ar
             };
             let quoted = reply.as_deref().and_then(|r| store.lock().unwrap().find(&chat, r));
             let msg = reply_message(&client, &text, reply.as_deref(), quoted.as_ref());
-            match call("send_message", &chat, client.send_message(jid, msg.clone())).await {
+            match send_msg(&client, &chat, jid, msg.clone()).await {
                 Ok(sent) => {
                     let m = Msg { id: sent.message_id.to_string(), chat: chat.clone(), from: String::new(), name: String::new(), text: text.clone(), time: now_secs(), mine: true, media: String::new(), reply: quote_of(&msg) };
                     echo(&store, &out, m);
@@ -1633,7 +1684,7 @@ async fn handle(cmd: Cmd, client: Arc<Client>, store: Arc<Mutex<Store>>, gov: Ar
         }
         Cmd::SendSticker { chat, path } => {
             if let Err(reason) = send_sticker(&client, &store, &gov, &shared, &out, &chat, &path).await {
-                note!("send of a sticker to {chat} not sent: {reason}");
+                note_warn!("send of a sticker to {chat} not sent: {reason}");
                 out.send(Event::Notice(format!("sticker non inviato: {reason}")));
             }
         }
@@ -1642,6 +1693,7 @@ async fn handle(cmd: Cmd, client: Arc<Client>, store: Arc<Mutex<Store>>, gov: Ar
                 return out.send(Event::Notice(reason));
             }
             if let Err(e) = message_act(&client, &store, &out, &chat, &id, act).await {
+                note_warn!("action on message {id} in {chat} failed: {e}");
                 out.send(Event::Notice(e));
             }
         }
@@ -1650,7 +1702,7 @@ async fn handle(cmd: Cmd, client: Arc<Client>, store: Arc<Mutex<Store>>, gov: Ar
                 let mut s = store.lock().unwrap();
                 let msgs = shown(&s, &chat, PAGE);
                 if s.chat(&chat).is_none() {
-                    note!("open {chat}: not in the store");
+                    note_warn!("open {chat}: not in the store");
                 }
                 if s.chat(&chat).is_some_and(|c| c.unread > 0) {
                     s.chat_mut(&chat).unread = 0;
@@ -1707,7 +1759,7 @@ async fn handle(cmd: Cmd, client: Arc<Client>, store: Arc<Mutex<Store>>, gov: Ar
                 None => return out.send(Event::PhoneAnswer { chat, text: "nessun messaggio da cui partire".into() }),
             };
             if let Err(reason) = allow(&gov, Kind::Lookup, false, &out).await {
-                note!("phone {chat}: not asked: {reason}");
+                note_warn!("phone {chat}: not asked: {reason}");
                 return out.send(Event::PhoneAnswer { chat, text: reason });
             }
             if shared.asking.lock().unwrap().replace(Instant::now()).is_some_and(|t| t.elapsed() < ASKING_FOR) {
@@ -1722,7 +1774,7 @@ async fn handle(cmd: Cmd, client: Arc<Client>, store: Arc<Mutex<Store>>, gov: Ar
         }
         Cmd::SendFile { chat, path, caption, voice } => {
             if let Err(reason) = send_file(&client, &store, &gov, &shared, &out, &chat, &path, &caption, voice).await {
-                note!("send of a file to {chat} not sent: {reason}");
+                note_warn!("send of a file to {chat} not sent: {reason}");
                 out.send(Event::SendFailed { chat, text: caption, reason });
             }
         }
@@ -1743,11 +1795,11 @@ async fn handle(cmd: Cmd, client: Arc<Client>, store: Arc<Mutex<Store>>, gov: Ar
                 return;
             }
             if let Err(reason) = allow(&gov, Kind::Receipt, false, &out).await {
-                note!("read {chat}: skipped: {reason}");
+                note_warn!("read {chat}: skipped: {reason}");
                 return;
             }
             let (Ok(jid), sender) = (chat.parse::<Jid>(), sender.and_then(|s| s.parse::<Jid>().ok())) else {
-                note!("read {chat}: address not valid");
+                note_warn!("read {chat}: address not valid");
                 return;
             };
             let group = chat.ends_with("@g.us");
@@ -1756,7 +1808,7 @@ async fn handle(cmd: Cmd, client: Arc<Client>, store: Arc<Mutex<Store>>, gov: Ar
         }
         Cmd::Typing(chat) => {
             if let Err(reason) = allow(&gov, Kind::Typing, false, &out).await {
-                note!("typing {chat}: skipped: {reason}");
+                note_warn!("typing {chat}: skipped: {reason}");
                 return;
             }
             if let Ok(jid) = chat.parse::<Jid>() {
@@ -1790,6 +1842,7 @@ async fn handle(cmd: Cmd, client: Arc<Client>, store: Arc<Mutex<Store>>, gov: Ar
                     out.send(Event::Chats(s.chats()));
                 }
                 Err(e) => {
+                    note_warn!("chat action on {chat} failed: {e}");
                     out.send(Event::Notice(format!("azione sulla chat non riuscita: {e}")));
                 }
             }
@@ -1802,6 +1855,7 @@ async fn handle(cmd: Cmd, client: Arc<Client>, store: Arc<Mutex<Store>>, gov: Ar
             match call("resync_app_state", "", client.resync_app_state([WAPatchName::Regular, WAPatchName::CriticalUnblockLow], AppStateResyncMode::Snapshot)).await {
                 Ok(report) => note!("resync: synced {:?}, not synced {:?}", report.synced, report.unsynced().collect::<Vec<_>>()),
                 Err(e) => {
+                    note_warn!("resync failed: {e}");
                     out.send(Event::Notice(format!("risincronizzazione non riuscita: {e}")));
                 }
             }

@@ -41,6 +41,23 @@ pub fn identifier(target: &str) -> &'static str {
     }
 }
 
+static VERBOSE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// While a guard lives, the libraries' targets log from `debug` too: wrap a
+/// call that is known to fail in a way only their detail explains.
+pub struct Verbose;
+
+pub fn verbose() -> Verbose {
+    VERBOSE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    Verbose
+}
+
+impl Drop for Verbose {
+    fn drop(&mut self) {
+        VERBOSE.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// Our own targets log from `debug`, the libraries' from `info`.
 fn ours(target: &str) -> bool {
     let head = target.split("::").next().unwrap_or(target);
@@ -111,7 +128,7 @@ struct Logger {
 
 impl log::Log for Logger {
     fn enabled(&self, m: &log::Metadata) -> bool {
-        ours(m.target()) || m.level() <= log::Level::Info
+        ours(m.target()) || m.level() <= log::Level::Info || (m.level() == log::Level::Debug && VERBOSE.load(std::sync::atomic::Ordering::Relaxed) > 0)
     }
 
     fn log(&self, r: &log::Record) {
