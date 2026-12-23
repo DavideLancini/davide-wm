@@ -140,6 +140,7 @@ pub enum Event {
     Needs(Vec<(String, Need)>),
 }
 
+#[derive(Debug)]
 enum Fail {
     Password(bool),
     SignIn(String),
@@ -241,7 +242,10 @@ impl Backend {
                     Ok(Some(_)) => Need::Ready,
                     Ok(None) if self.accounts[i].cfg.auth == Auth::Oauth => Need::SignIn,
                     Ok(None) => Need::Password,
-                    Err(_) => Need::Ready,
+                    Err(e) => {
+                        log::warn!(target: "mail", "vault: reading the secret of {id} failed: {e} ({e:?})");
+                        Need::Ready
+                    }
                 }
             };
             v.push((id, need));
@@ -322,7 +326,10 @@ impl Backend {
         let refresh = stored.ok_or_else(|| Fail::SignIn(String::new()))?;
         let o = self.oauth_of(i).filter(Oauth::configured).ok_or_else(|| Fail::Msg(format!("{}: manca client-id nel file degli account", self.accounts[i].cfg.label)))?;
         let t = std::time::Instant::now();
-        let tokens = o.access(&refresh).map_err(|e| if e.contains("invalid_grant") || e.contains("expired or revoked") || e.contains(" 400 ") || e.contains(" 401 ") { Fail::SignIn(e) } else { Fail::Msg(e) })?;
+        let tokens = o.access(&refresh).map_err(|e| {
+            log::warn!(target: "mail", "oauth: access token for {id} refused or failed after {} ms: {e}", t.elapsed().as_millis());
+            e
+        }).map_err(|e| if e.contains("invalid_grant") || e.contains("expired or revoked") || e.contains(" 400 ") || e.contains(" 401 ") { Fail::SignIn(e) } else { Fail::Msg(e) })?;
         note!("oauth: access token for {} in {} ms", self.accounts[i].cfg.id, t.elapsed().as_millis());
         if let Some(r) = &tokens.refresh {
             self.vault.put(&id, r).map_err(Fail::msg)?;
@@ -377,26 +384,43 @@ impl Backend {
             match f(self.accounts[i].imap.as_mut().unwrap()) {
                 Ok(v) => return Ok(v),
                 Err(imap::Error::Io(e)) if attempt == 0 => {
-                    note!("imap: {} broke ({e}), connecting again", self.accounts[i].cfg.id);
+                    log::warn!(target: "mail", "imap: {} broke ({e}; {e:?}), connecting again", self.accounts[i].cfg.id);
                     self.accounts[i].imap = None;
                 }
                 Err(imap::Error::Io(e)) => {
+                    log::error!(target: "mail", "imap: {} broke again ({e}; {e:?}), giving up", self.accounts[i].cfg.id);
                     self.accounts[i].imap = None;
                     return Err(Fail::Msg(format!("{}: {e}", self.accounts[i].cfg.label)));
                 }
-                Err(e) => return Err(Fail::Msg(format!("{}: {e}", self.accounts[i].cfg.label))),
+                Err(e) => {
+                    log::warn!(target: "mail", "imap: {} command failed: {e:?}", self.accounts[i].cfg.id);
+                    return Err(Fail::Msg(format!("{}: {e}", self.accounts[i].cfg.label)));
+                }
             }
         }
         unreachable!()
     }
 
+    /// A cache write that failed: the window still has the data, the next start does not.
+    fn saved(&self, i: usize, what: &str, folder: &str, r: std::io::Result<()>) {
+        if let Err(e) = r {
+            log::error!(target: "mail", "store: writing the {what} of {} {folder} failed: {e} ({e:?})", self.accounts[i].cfg.id);
+        }
+    }
+
     fn report(&mut self, i: usize, f: Fail, out: &mut dyn FnMut(Event)) {
         let account = self.accounts[i].cfg.id.clone();
         match f {
-            Fail::Password(wrong) => out(Event::NeedPassword { account, wrong }),
-            Fail::SignIn(why) => out(Event::NeedSignIn { account, why }),
+            Fail::Password(wrong) => {
+                log::warn!(target: "mail", "auth: {account} needs its password (wrong one: {wrong})");
+                out(Event::NeedPassword { account, wrong });
+            }
+            Fail::SignIn(why) => {
+                log::warn!(target: "mail", "auth: {account} needs a new sign-in ({} chars of reason)", why.len());
+                out(Event::NeedSignIn { account, why })
+            }
             Fail::Msg(m) => {
-                note!("error: {m}");
+                log::error!(target: "mail", "error shown for {account}: {m}");
                 out(Event::Notice(m));
             }
         }
@@ -410,7 +434,7 @@ impl Backend {
         let mut folders = self.accounts[i].store.load_folders();
         if let Some(f) = folders.iter_mut().find(|f| f.name == folder) {
             (f.total, f.unread) = (total, unread);
-            let _ = self.accounts[i].store.save_folders(&folders);
+            self.saved(i, "folders", "", self.accounts[i].store.save_folders(&folders));
             sort_folders(&mut folders);
             out(Event::Folders { account: self.accounts[i].cfg.id.clone(), folders });
         }
@@ -436,7 +460,7 @@ impl Backend {
                 self.accounts[i].store.clear(&old.name);
             }
         }
-        let _ = self.accounts[i].store.save_folders(&folders);
+        self.saved(i, "folders", "", self.accounts[i].store.save_folders(&folders));
         note!("folders: {} for {}", folders.len(), self.accounts[i].cfg.id);
         out(Event::Folders { account: self.accounts[i].cfg.id.clone(), folders });
         Ok(())
@@ -615,7 +639,7 @@ impl Backend {
             h.flags = h.flags.with(flag, on);
             self.accounts[i].store.set_flags(folder, uid, h.flags);
             let moved = flag == Flags::SEEN && was.has(Flags::SEEN) != on;
-            let _ = self.accounts[i].store.save(folder, &cache);
+            self.saved(i, "headers", folder, self.accounts[i].store.save(folder, &cache));
             out(self.headers_event(i, folder, &cache));
             if moved {
                 // The server counts every message, the cache only what it holds: move its count by one.
@@ -665,7 +689,7 @@ impl Backend {
         let unread = cache.headers.iter().any(|h| h.uid == uid && h.unread());
         cache.headers.retain(|h| h.uid != uid);
         self.accounts[i].store.remove(folder, uid);
-        let _ = self.accounts[i].store.save(folder, &cache);
+        self.saved(i, "headers", folder, self.accounts[i].store.save(folder, &cache));
         out(self.headers_event(i, folder, &cache));
         let folders = self.accounts[i].store.load_folders();
         if let Some(f) = folders.iter().find(|f| f.name == folder) {
@@ -726,14 +750,16 @@ impl Backend {
 
     fn discard_draft(&mut self, i: usize, uid: u32) {
         let Some(folder) = self.folder_of(i, Role::Drafts) else { return };
-        let _ = self.with_imap(i, |c| {
+        if let Err(e) = self.with_imap(i, |c| {
             c.select(&folder)?;
             c.expunge_uid(uid)
-        });
+        }) {
+            log::warn!(target: "mail", "draft: removing the old one from {} {folder} uid {uid} failed: {e:?}", self.accounts[i].cfg.id);
+        }
         let mut cache = self.accounts[i].store.load(&folder);
         cache.headers.retain(|h| h.uid != uid);
         self.accounts[i].store.remove(&folder, uid);
-        let _ = self.accounts[i].store.save(&folder, &cache);
+        self.saved(i, "headers", &folder, self.accounts[i].store.save(&folder, &cache));
     }
 
     fn save_draft(&mut self, i: usize, draft: Draft, out: &mut dyn FnMut(Event)) {
@@ -746,9 +772,11 @@ impl Backend {
                     self.discard_draft(i, old);
                 }
                 note!("draft: saved for {account}");
-                out(Event::DraftSaved { account, uid });
+                out(Event::DraftSaved { account: account.clone(), uid });
                 if let Some(f) = self.folder_of(i, Role::Drafts) {
-                    let _ = self.sync_folder(i, &f, out);
+                    if let Err(e) = self.sync_folder(i, &f, out) {
+                        log::warn!(target: "mail", "sync: {account} {f} after saving a draft failed: {e:?}");
+                    }
                 }
             }
             Err(f) => self.report(i, f, out),
@@ -764,7 +792,7 @@ impl Backend {
         }
         out(Event::Busy(true));
         let fail = |out: &mut dyn FnMut(Event), why: String| {
-            note!("send: failed: {why}");
+            log::error!(target: "mail", "send: failed: {why}");
             out(Event::SendFailed { account: account.clone(), why });
         };
         let from = self.sender(i);
@@ -806,7 +834,7 @@ impl Backend {
         }
         let people: Vec<Addr> = [&draft.to, &draft.cc, &draft.bcc].iter().flat_map(|f| compose::addresses(f)).filter(|a| !a.email.eq_ignore_ascii_case(&cfg.address)).collect();
         if let Err(e) = self.remember(&people) {
-            note!("contacts: {e}");
+            log::warn!(target: "mail", "contacts: remembering the recipients failed: {e}");
         }
         out(Event::Busy(false));
     }
@@ -864,10 +892,16 @@ impl Backend {
                                 note!("attachment: saved {} bytes", a.data.len());
                                 out(Event::Saved(p));
                             }
-                            Err(e) => out(Event::Notice(format!("non salvato: {e}"))),
+                            Err(e) => {
+                                log::error!(target: "mail", "attachment: saving uid {uid} of {folder} failed: {e} ({e:?})");
+                                out(Event::Notice(format!("non salvato: {e}")));
+                            }
                         }
                     }
-                    None => out(Event::Notice("allegato non trovato".into())),
+                    None => {
+                        log::warn!(target: "mail", "attachment: no part {index} in uid {uid} of {folder}");
+                        out(Event::Notice("allegato non trovato".into()));
+                    }
                 }
             }
             Err(f) => self.report(i, f, out),
@@ -905,7 +939,10 @@ impl Backend {
         let cfg = self.accounts[i].cfg.clone();
         let secret = match self.secret(i) {
             Ok(s) => s,
-            Err(_) => return,
+            Err(e) => {
+                log::warn!(target: "mail", "idle: no secret for {}, not watching: {e:?}", cfg.id);
+                return;
+            }
         };
         self.generation += 1;
         let (generation, stop) = (self.generation, Arc::new(AtomicBool::new(false)));
@@ -948,7 +985,7 @@ impl Backend {
             let changed = match r {
                 Ok(c) => c,
                 Err(e) => {
-                    note!("idle: {id}: {e}; again in 30 s");
+                    log::warn!(target: "mail", "idle: {id}: {e}; {e:?}; again in 30 s");
                     for _ in 0..30 {
                         std::thread::sleep(Duration::from_secs(1));
                         if flag.load(Ordering::SeqCst) {
@@ -1066,10 +1103,16 @@ impl Backend {
                             let folder = self.accounts[i].open.clone();
                             self.open_folder(i, &folder, true, out);
                         }
-                        Err(e) => out(Event::Notice(e)),
+                        Err(e) => {
+                            log::error!(target: "mail", "login: keeping the refresh token of {id} failed: {e}");
+                            out(Event::Notice(e));
+                        }
                     }
                 }
-                Err(e) => out(Event::Notice(e)),
+                Err(e) => {
+                    log::error!(target: "mail", "login: sign-in of {} failed: {e}", self.accounts[i].cfg.id);
+                    out(Event::Notice(e));
+                }
             },
             (Cmd::Idled { folder, generation, changed, .. }, Some(i)) => {
                 if self.accounts[i].idler.as_ref().is_some_and(|d| d.generation == generation) {

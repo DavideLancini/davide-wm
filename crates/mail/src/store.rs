@@ -189,7 +189,9 @@ impl Store {
     pub fn set_flags(&self, folder: &str, uid: u32, flags: Flags) {
         if let Some((path, old)) = self.files(folder).get(&uid) {
             if *old != flags {
-                let _ = std::fs::rename(path, self.folder_dir(folder).join("cur").join(format!("{uid}:2,{}", flags.maildir())));
+                if let Err(e) = std::fs::rename(path, self.folder_dir(folder).join("cur").join(format!("{uid}:2,{}", flags.maildir()))) {
+                    log::warn!(target: "mail", "store: renaming the flags of uid {uid} in {folder} failed: {e} ({e:?})");
+                }
             }
         }
     }
@@ -202,12 +204,18 @@ impl Store {
     }
 
     pub fn remove(&self, folder: &str, uid: u32) {
-        let _ = self.drop_file(folder, uid);
+        if let Err(e) = self.drop_file(folder, uid) {
+            log::warn!(target: "mail", "store: removing uid {uid} of {folder} failed: {e} ({e:?})");
+        }
     }
 
     /// Forgets everything of a folder (its UIDVALIDITY changed, or it is gone).
     pub fn clear(&self, folder: &str) {
-        let _ = std::fs::remove_dir_all(self.folder_dir(folder));
+        if let Err(e) = std::fs::remove_dir_all(self.folder_dir(folder)) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                log::warn!(target: "mail", "store: clearing {folder} failed: {e} ({e:?})");
+            }
+        }
     }
 }
 

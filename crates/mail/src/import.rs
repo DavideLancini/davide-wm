@@ -410,7 +410,13 @@ pub fn run_with(home: &Path, file: &Path, write: bool, vault: Option<&mut dyn Va
         if let Some(d) = file.parent() {
             let _ = std::fs::create_dir_all(d);
         }
-        r.written = std::fs::write(file, text).is_ok();
+        r.written = match std::fs::write(file, text) {
+            Ok(()) => true,
+            Err(e) => {
+                log::error!(target: "mail", "import: writing the accounts file failed: {e} ({e:?})");
+                false
+            }
+        };
         let _ = std::fs::set_permissions(file, std::os::unix::fs::PermissionsExt::from_mode(0o600));
     }
     if let Some(vault) = vault {
