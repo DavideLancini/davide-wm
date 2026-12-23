@@ -154,8 +154,13 @@ fn copy_file(src: &Path, dst: &Path, m: &fs::Metadata, p: &Progress) -> Result<(
         to.set_permissions(fs::Permissions::from_mode(m.mode() & 0o7777)).at(dst)?;
         to.set_times(times(m)).at(dst)
     });
-    if r.is_err() {
-        let _ = fs::remove_file(dst);
+    if let Err(e) = &r {
+        if let Fail::Io(_, e) = e {
+            log::warn!(target: "files", "copy failed, the partial file is removed: {e} ({e:?})");
+        }
+        if let Err(e) = fs::remove_file(dst) {
+            log::warn!(target: "files", "the partial copy was not removed: {e}");
+        }
     } else if m.len() == 0 {
         p.add(1);
     }

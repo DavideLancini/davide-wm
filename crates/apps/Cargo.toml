@@ -19,5 +19,6 @@ notes.workspace = true
 mail.workspace = true
 qrcode = { version = "0.14", default-features = false }
 libc.workspace = true
+log = "0.4"
 unicode-width.workspace = true
 wire.workspace = true

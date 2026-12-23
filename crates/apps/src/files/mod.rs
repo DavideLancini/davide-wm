@@ -674,6 +674,7 @@ impl Client<Files> {
                         w.selected.retain(|n| names.contains(n.as_os_str()));
                     }
                     Err(e) => {
+                        log::warn!(target: "files", "listing a folder failed: {e} ({e:?})");
                         w.items.clear();
                         w.status = Some(format!("{}: {e}", w.dir.display()));
                     }
@@ -722,7 +723,10 @@ impl Client<Files> {
                             }
                         }
                     }
-                    Err(e) => self.fm_status_all(s, format!("{label}: {e}")),
+                    Err(e) => {
+                        log::warn!(target: "files", "operation \"{label}\" failed: {e}");
+                        self.fm_status_all(s, format!("{label}: {e}"))
+                    }
                 }
                 for w in &mut self.app.windows {
                     w.stale = true;
@@ -754,7 +758,10 @@ impl Client<Files> {
                 self.refresh_volumes();
                 match (result, self.fm_index(surface)) {
                     (Ok(path), Some(i)) => self.go(s, i, path, true),
-                    (Err(e), _) => self.fm_status_all(s, format!("montaggio non riuscito: {e}")),
+                    (Err(e), _) => {
+                        log::warn!(target: "files", "mount failed: {e}");
+                        self.fm_status_all(s, format!("montaggio non riuscito: {e}"))
+                    }
                     _ => {}
                 }
             }
@@ -763,7 +770,10 @@ impl Client<Files> {
                 self.refresh_volumes();
                 match r {
                     Ok(name) => self.fm_status_all(s, format!("{name}: si può scollegare")),
-                    Err(e) => self.fm_status_all(s, format!("smontaggio non riuscito: {e}")),
+                    Err(e) => {
+                        log::warn!(target: "files", "unmount or power-off failed: {e}");
+                        self.fm_status_all(s, format!("smontaggio non riuscito: {e}"))
+                    }
                 }
             }
         }
@@ -1516,7 +1526,10 @@ impl Client<Files> {
                 w.stale = true;
             }
             Ok(None) => {}
-            Err(e) => w.status = Some(e),
+            Err(e) => {
+                log::warn!(target: "files", "rename, new folder or new file failed: {e}");
+                w.status = Some(e)
+            }
         }
     }
 
@@ -1527,7 +1540,10 @@ impl Client<Files> {
         self.app.windows[i].status = Some(match r {
             Ok(()) if add => format!("segnalibro: {}", dir.display()),
             Ok(()) => "segnalibro rimosso".into(),
-            Err(e) => e.to_string(),
+            Err(e) => {
+                log::warn!(target: "files", "bookmarks not saved: {e} ({e:?})");
+                e.to_string()
+            }
         });
     }
 
@@ -2087,7 +2103,10 @@ impl Program for Files {
     fn done(c: &mut Client<Files>, s: &mut State, done: Result<Done, String>) {
         match done {
             Ok(d) => c.files_done(s, d),
-            Err(e) => c.fm_status_all(s, e),
+            Err(e) => {
+                log::warn!(target: "files", "background job failed: {e}");
+                c.fm_status_all(s, e)
+            }
         }
     }
 

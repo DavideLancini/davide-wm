@@ -86,7 +86,10 @@ impl FileSession {
     }
 
     fn data(&self) -> Result<MutexGuard<'_, SessionData>, Error> {
-        self.data.lock().map_err(|_| Error("session lock poisoned".into()))
+        self.data.lock().map_err(|_| {
+            log::error!(target: "tg", "session lock poisoned");
+            Error("session lock poisoned".into())
+        })
     }
 
     /// Writes the file anew, through a temporary file renamed over it.

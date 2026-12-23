@@ -214,6 +214,9 @@ struct Out {
 
 impl Out {
     fn send(&self, e: Event) {
+        if let Event::Error(m) = &e {
+            log::error!(target: "tg", "error shown in the window: {m}");
+        }
         let _ = self.tx.send(e);
         unsafe { libc::write(self.wake.as_raw_fd(), b"x".as_ptr().cast(), 1) };
     }
@@ -295,6 +298,7 @@ fn read_api(dir: &Path) -> Option<(i32, String)> {
 
 /// An error as the window shows it.
 fn describe(e: &InvocationError) -> String {
+    log::warn!(target: "tg", "request failed: {e} ({e:?})");
     match e {
         InvocationError::Rpc(r) => match (r.name.as_str(), r.value) {
             ("FLOOD_WAIT", Some(s)) => format!("troppi tentativi: riprova tra {s} s"),
@@ -343,13 +347,18 @@ async fn run(dir: PathBuf, mut cmds: UnboundedReceiver<Cmd>, out: Out) {
         let end = account(&link, &hash, &mut cmds, updates).await;
         drop((link, client));
         let _ = pool.await;
+        log::info!(target: "tg", "session ended: {}", match end { End::Closed => "closed", End::LoggedOut => "logged out", End::BadApi => "bad api id/hash" });
         match end {
             End::Closed => return,
             End::LoggedOut => {
-                let _ = std::fs::remove_file(&path);
+                if let Err(e) = std::fs::remove_file(&path) {
+                    log::warn!(target: "tg", "logout: the session file was not removed: {e} ({e:?})");
+                }
             }
             End::BadApi => {
-                let _ = std::fs::remove_file(dir.join("api"));
+                if let Err(e) = std::fs::remove_file(dir.join("api")) {
+                    log::warn!(target: "tg", "bad api: the saved api file was not removed: {e} ({e:?})");
+                }
                 out.send(Event::Error("api_id o api_hash non validi".into()));
             }
         }
@@ -366,7 +375,10 @@ async fn api(dir: &Path, cmds: &mut UnboundedReceiver<Cmd>, out: &Out) -> Option
         if let Cmd::Api { id, hash } = cmds.recv().await? {
             match write_private(&dir.join("api"), &format!("{id}\n{hash}\n")) {
                 Ok(()) => return Some((id, hash)),
-                Err(e) => out.send(Event::Error(e.to_string())),
+                Err(e) => {
+                    log::error!(target: "tg", "the api file was not written: {e} ({e:?})");
+                    out.send(Event::Error(e.to_string()))
+                }
             }
         }
     }
@@ -500,7 +512,13 @@ async fn account(link: &Link, hash: &str, cmds: &mut UnboundedReceiver<Cmd>, upd
         }
     };
     let user = if authorized {
-        client.get_me().await.ok()
+        match client.get_me().await {
+            Ok(u) => Some(u),
+            Err(e) => {
+                log::warn!(target: "tg", "get_me failed: {e} ({e:?})");
+                None
+            }
+        }
     } else {
         match login(client, hash, cmds, out).await {
             Ok(u) => Some(u),
@@ -734,7 +752,9 @@ impl Link {
             }
             Cmd::Typing(chat) => {
                 let peer = self.peer(chat).await?;
-                let _ = self.client.action(peer).oneshot(tl::enums::SendMessageAction::SendMessageTypingAction).await;
+                if let Err(e) = self.client.action(peer).oneshot(tl::enums::SendMessageAction::SendMessageTypingAction).await {
+                    log::debug!(target: "tg", "typing action failed: {e}");
+                }
             }
             Cmd::Avatar(chat) => {
                 let link = self.clone();
@@ -759,7 +779,9 @@ impl Link {
                     .attribute(Attribute::Voice { duration: Duration::from_secs(seconds as u64), waveform: Some(pack_waveform(&waveform)) })
                     .reply_to(reply_to);
                 let m = self.client.send_message(self.peer(chat).await?, msg).await.map_err(e)?;
-                let _ = std::fs::remove_file(&path);
+                if let Err(e) = std::fs::remove_file(&path) {
+                    log::warn!(target: "tg", "voice message sent, its file was not removed: {e}");
+                }
                 self.out.send(Event::Message(chat::msg(&m)));
             }
             Cmd::StickerSets => self.sticker_sets().await?,
@@ -818,13 +840,23 @@ impl Link {
                         let Some(size) = chat::thumb(&media, chat::STICKER) else { return };
                         self.fetch(&size).await
                     };
-                    let Ok(data) = data else { return };
-                    let _ = save(&webp, &data);
+                    let data = match data {
+                        Ok(d) => d,
+                        Err(e) => return log::warn!(target: "tg", "sticker {id} of chat {chat:?}: fetch failed: {e}"),
+                    };
+                    if let Err(e) = save(&webp, &data) {
+                        log::warn!(target: "tg", "sticker cache write failed: {e} ({e:?})");
+                    }
                     return self.out.send(Event::Webp { chat, id, data });
                 }
                 let Some(size) = chat::thumb(&media, chat::PICTURE) else { return };
-                let Ok(data) = self.fetch(&size).await else { return };
-                let _ = save(&path, &data);
+                let data = match self.fetch(&size).await {
+                    Ok(d) => d,
+                    Err(e) => return log::warn!(target: "tg", "picture {id} of chat {chat:?}: fetch failed: {e}"),
+                };
+                if let Err(e) = save(&path, &data) {
+                    log::warn!(target: "tg", "picture cache write failed: {e} ({e:?})");
+                }
                 data
             }
         };
@@ -874,8 +906,13 @@ impl Link {
             Some(p) => {
                 let path = avatar_file(chat, photo_id(&p));
                 if !path.exists() {
-                    let Ok(data) = self.fetch(&p).await else { return };
-                    let _ = save(&path, &data);
+                    let data = match self.fetch(&p).await {
+                        Ok(d) => d,
+                        Err(e) => return log::warn!(target: "tg", "avatar of chat {chat:?}: fetch failed: {e}"),
+                    };
+                    if let Err(e) = save(&path, &data) {
+                        log::warn!(target: "tg", "avatar cache write failed: {e} ({e:?})");
+                    }
                 }
                 Some(path)
             }
@@ -886,13 +923,18 @@ impl Link {
                     let Ok(peer) = self.client.resolve_peer(peer).await else { return };
                     match peer.photo(false).await {
                         Ok(Some(p)) => {
-                            let Ok(data) = self.fetch(&p).await else { return };
+                            let data = match self.fetch(&p).await {
+                                Ok(d) => d,
+                                Err(e) => return log::warn!(target: "tg", "avatar of chat {chat:?}: fetch failed: {e}"),
+                            };
                             let path = avatar_file(chat, photo_id(&p));
-                            let _ = save(&path, &data);
+                            if let Err(e) = save(&path, &data) {
+                                log::warn!(target: "tg", "avatar cache write failed: {e} ({e:?})");
+                            }
                             Some(path)
                         }
                         Ok(None) => None,
-                        Err(_) => return,
+                        Err(e) => return log::debug!(target: "tg", "avatar of chat {chat:?}: photo lookup failed: {e}"),
                     }
                 }
             },
@@ -1050,6 +1092,7 @@ async fn login(client: &Client, hash: &str, cmds: &mut UnboundedReceiver<Cmd>, o
                         out.send(Event::Error("password errata".into()));
                     }
                     Err(e) => {
+                        log::warn!(target: "tg", "sign-in with the password failed: {e:?}");
                         token = None;
                         out.send(Event::NeedPhone);
                         out.send(Event::Error(sign_in_error(e)));

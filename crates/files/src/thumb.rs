@@ -111,7 +111,9 @@ pub fn make(path: &Path, mtime: i64, mime: &str, size: u32) -> Option<Image> {
     let &(dir, px) = DIRS.iter().find(|(_, px)| *px >= size).unwrap_or(&DIRS[3]);
     let img = render(path, mime, px)?;
     let uri = uri_of(path);
-    let _ = save(&cache_dir().join(dir), &format!("{}.png", crate::md5::hex(uri.as_bytes())), &img, &uri, mtime);
+    if let Err(e) = save(&cache_dir().join(dir), &format!("{}.png", crate::md5::hex(uri.as_bytes())), &img, &uri, mtime) {
+        log::warn!(target: "files", "thumbnail cache write failed: {e} ({e:?})");
+    }
     Some(fit(img, size))
 }
 

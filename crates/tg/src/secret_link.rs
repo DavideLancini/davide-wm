@@ -90,7 +90,9 @@ fn open(c: &mut secret::Chat, dir: &Path, data: &[u8], date: i64) -> Result<Vec<
             let text = if text.is_empty() { "[allegato cifrato: non ancora supportato]".to_string() } else { text };
             let e = Entry { id: c.next_id, date, out: false, random_id, text };
             c.next_id += 1;
-            let _ = secret::append(dir, c.id, &e);
+            if let Err(err) = secret::append(dir, c.id, &e) {
+                log::error!(target: "tg", "secret chat {}: the received message was not stored: {err} ({err:?})", c.id);
+            }
             events.push(Event::Message(message(chat, &c.name, &e)));
         }
         Content::Typing(on) => events.push(Event::Typing { chat, who: Some(chat), doing: if on { Doing::Typing } else { Doing::Stopped } }),
@@ -225,8 +227,11 @@ impl Link {
         }
         let name = match ChatId::user(partner) {
             Some(user) => match self.peer(user).await {
-                Ok(p) => self.client.resolve_peer(p).await.ok().map(|p| chat::peer_name(&p)),
-                Err(_) => None,
+                Ok(p) => self.client.resolve_peer(p).await.map_err(|e| log::warn!(target: "tg", "secret chat: partner lookup failed: {e}")).ok().map(|p| chat::peer_name(&p)),
+                Err(e) => {
+                    log::warn!(target: "tg", "secret chat: partner not found: {e}");
+                    None
+                }
             },
             None => None,
         };
@@ -268,7 +273,9 @@ impl Link {
             let mut chats = self.secrets.lock().unwrap();
             let c = chats.get_mut(&id).ok_or("chat segreta sconosciuta")?;
             let data = seal(c, build)?;
-            let _ = secret::save_chat(&self.dir, c);
+            if let Err(e) = secret::save_chat(&self.dir, c) {
+                log::error!(target: "tg", "secret chat {id}: the state was not saved: {e} ({e:?})");
+            }
             (data, input_chat(c))
         };
         if service {
@@ -292,9 +299,13 @@ impl Link {
         };
         self.secret_send(id, random_id, false, |seq| secret::text_layer(random_id, &text, seq.0, seq.1)).await?;
         let name = self.secret(id).map_or_else(String::new, |c| c.name);
-        let _ = secret::append(&self.dir, id, &entry);
+        if let Err(e) = secret::append(&self.dir, id, &entry) {
+            log::error!(target: "tg", "secret chat {id}: the sent message was not stored: {e} ({e:?})");
+        }
         if let Some(c) = self.secrets.lock().unwrap().get(&id) {
-            let _ = secret::save_chat(&self.dir, c);
+            if let Err(e) = secret::save_chat(&self.dir, c) {
+                log::error!(target: "tg", "secret chat {id}: the state was not saved: {e} ({e:?})");
+            }
         }
         self.out.send(Event::Message(message(chat, &name, &entry)));
         Ok(())
@@ -349,10 +360,14 @@ impl Link {
     /// Ends a secret chat on both sides and forgets it here.
     pub(crate) async fn secret_close(&self, chat: ChatId) -> Result<(), String> {
         let Some(id) = secret_of(chat) else { return Ok(()) };
-        let _ = self.client.invoke(&tl::functions::messages::DiscardEncryption { delete_history: true, chat_id: id }).await;
+        if let Err(e) = self.client.invoke(&tl::functions::messages::DiscardEncryption { delete_history: true, chat_id: id }).await {
+            log::warn!(target: "tg", "secret chat {id}: discard failed on the server: {e} ({e:?})");
+        }
         self.secrets.lock().unwrap().remove(&id);
         secret::forget_chat(&self.dir, id);
-        let _ = std::fs::remove_file(secret::store(&self.dir).join(format!("{id}.log")));
+        if let Err(e) = std::fs::remove_file(secret::store(&self.dir).join(format!("{id}.log"))) {
+            log::warn!(target: "tg", "secret chat {id}: its history was not removed: {e}");
+        }
         self.chats().await;
         Ok(())
     }

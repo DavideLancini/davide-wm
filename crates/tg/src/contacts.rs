@@ -63,8 +63,14 @@ impl Link {
         if fresh {
             return;
         }
-        let Ok(tl::enums::contacts::Contacts::Contacts(c)) = self.client.invoke(&tl::functions::contacts::GetContacts { hash: 0 }).await else { return };
-        let _ = write_private(&path, &lines(&c.users));
+        let c = match self.client.invoke(&tl::functions::contacts::GetContacts { hash: 0 }).await {
+            Ok(tl::enums::contacts::Contacts::Contacts(c)) => c,
+            Ok(_) => return,
+            Err(e) => return log::warn!(target: "tg", "contacts: request failed: {e} ({e:?})"),
+        };
+        if let Err(e) = write_private(&path, &lines(&c.users)) {
+            log::warn!(target: "tg", "contacts: the shared list was not written: {e} ({e:?})");
+        }
     }
 }
 

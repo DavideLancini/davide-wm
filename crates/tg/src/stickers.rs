@@ -53,7 +53,9 @@ fn write_sets(path: &Path, hash: i64, sets: &[(Pack, String)]) {
             text.push_str(&format!("{id}\t{access_hash}\t{}\n", title.replace(['\t', '\n'], " ")));
         }
     }
-    let _ = save(path, text.as_bytes());
+    if let Err(e) = save(path, text.as_bytes()) {
+        log::warn!(target: "tg", "sticker sets cache write failed: {e} ({e:?})");
+    }
 }
 
 fn emoji_of(d: &tl::types::Document) -> String {
@@ -157,8 +159,13 @@ impl Link {
             None if webp => (full, self.fetch(&doc).await),
             None => return,
         };
-        let Ok(data) = data else { return };
-        let _ = save(&path, &data);
+        let data = match data {
+            Ok(d) => d,
+            Err(e) => return log::warn!(target: "tg", "sticker {id}: fetch failed: {e}"),
+        };
+        if let Err(e) = save(&path, &data) {
+            log::warn!(target: "tg", "sticker cache write failed: {e} ({e:?})");
+        }
         self.out.send(Event::StickerWebp { id, data });
     }
 
