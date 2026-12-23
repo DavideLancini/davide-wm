@@ -9,8 +9,8 @@
 //! what other programs (or a sync client) change shows up. How the folder
 //! travels between machines is behind `sync::Remote`.
 //!
-//! A small log of what it does, with no note texts, is `log` in the data
-//! directory, `$XDG_DATA_HOME/davide-apps/notes`.
+//! What it does goes to the journal, with no note texts
+//! (`journalctl -t davide-notes`).
 
 pub mod markdown;
 pub mod model;
@@ -30,17 +30,10 @@ use store::Store;
 
 /// How often the folder is looked at while the window is open.
 const POLL: Duration = Duration::from_secs(2);
-const LOG_MAX: u64 = 256 << 10;
 
 /// The notes folder: `$DAVIDE_NOTES_DIR`, else `~/Notes`.
 pub fn folder() -> PathBuf {
     std::env::var_os("DAVIDE_NOTES_DIR").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Notes"))).unwrap_or_else(|| PathBuf::from("/tmp/Notes"))
-}
-
-/// The app's own files (the log), `$XDG_DATA_HOME/davide-apps/notes`.
-pub fn dir() -> PathBuf {
-    let data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share"))).unwrap_or_else(|| PathBuf::from("/tmp"));
-    data.join("davide-apps/notes")
 }
 
 pub fn now() -> i64 {
@@ -94,9 +87,9 @@ pub struct Notes {
 }
 
 impl Notes {
-    /// Starts the back end on the folder `root`; `data` keeps the log. The
-    /// thread ends when this is dropped.
-    pub fn start(root: PathBuf, data: PathBuf) -> std::io::Result<Notes> {
+    /// Starts the back end on the folder `root`. The thread ends
+    /// when this is dropped.
+    pub fn start(root: PathBuf) -> std::io::Result<Notes> {
         let mut fds = [0; 2];
         if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
             return Err(std::io::Error::last_os_error());
@@ -105,7 +98,7 @@ impl Notes {
         let (tx, cmds) = channel();
         let (events, rx) = channel();
         let out = Out { tx: events, wake: wake_tx };
-        std::thread::Builder::new().name("notes".into()).spawn(move || run(root, data, cmds, out))?;
+        std::thread::Builder::new().name("notes".into()).spawn(move || run(root, cmds, out))?;
         Ok(Notes { tx, rx, wake })
     }
 
@@ -125,25 +118,13 @@ impl Notes {
     }
 }
 
-/// The log: a line a thing done, no texts. Failing to write it is not worth
-/// telling anyone.
-struct Log(Option<std::fs::File>);
+/// A line in the journal (`journalctl -t davide-notes`): what was done, no
+/// texts.
+struct Log;
 
 impl Log {
-    fn open(dir: &Path) -> Log {
-        let _ = std::fs::create_dir_all(dir);
-        let path = dir.join("log");
-        if std::fs::metadata(&path).is_ok_and(|m| m.len() > LOG_MAX) {
-            let _ = std::fs::rename(&path, dir.join("log.old"));
-        }
-        Log(std::fs::OpenOptions::new().create(true).append(true).open(path).ok())
-    }
-
     fn line(&mut self, what: &str) {
-        use std::io::Write;
-        if let Some(f) = &mut self.0 {
-            let _ = writeln!(f, "{} {what}", now());
-        }
+        log::info!(target: "notes", "{what}");
     }
 }
 
@@ -230,8 +211,8 @@ impl Backend {
     }
 }
 
-fn run(root: PathBuf, data: PathBuf, cmds: Receiver<Cmd>, out: Out) {
-    let mut log = Log::open(&data);
+fn run(root: PathBuf, cmds: Receiver<Cmd>, out: Out) {
+    let mut log = Log;
     let store = match Store::open(root) {
         Ok(s) => s,
         Err(e) => {
@@ -271,8 +252,9 @@ mod tests {
     #[test]
     fn the_thread_saves_tells_and_logs_without_texts() {
         let d = Dir::new("thread");
-        let (root, data) = (d.0.join("Notes"), d.0.join("data"));
-        let n = Notes::start(root.clone(), data.clone()).unwrap();
+        jlog::memory();
+        let root = d.0.join("Notes");
+        let n = Notes::start(root.clone()).unwrap();
         assert!(matches!(wait(&n)[0], Event::Notes { .. }));
         n.send(Cmd::Save { id: 1, path: None, notebook: "Casa".into(), text: "# Segreto\nla password è 1234\n".into(), base: None });
         let mut ev = wait(&n);
@@ -286,7 +268,7 @@ mod tests {
         std::fs::write(root.join("fuori.md"), "# Da fuori\n").unwrap();
         let ev = wait(&n);
         assert!(matches!(&ev[0], Event::Notes { notes, .. } if notes.len() == 2), "{ev:?}");
-        let log = std::fs::read_to_string(data.join("log")).unwrap();
-        assert!(log.contains("saved") && !log.contains("Segreto") && !log.contains("1234"));
+        let log: Vec<String> = jlog::memory().into_iter().filter(|(t, _)| t == "notes").map(|(_, m)| m).collect();
+        assert!(log.iter().any(|m| m.starts_with("saved")) && log.iter().all(|m| !m.contains("Segreto") && !m.contains("1234")), "{log:?}");
     }
 }

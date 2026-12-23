@@ -726,7 +726,7 @@ impl Client<Notes> {
 
     #[cfg(not(test))]
     fn start_notes(&mut self) -> std::io::Result<()> {
-        self.app.backend = Some(::notes::Notes::start(::notes::folder(), ::notes::dir())?);
+        self.app.backend = Some(::notes::Notes::start(::notes::folder())?);
         Ok(())
     }
 

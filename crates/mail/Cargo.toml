@@ -22,3 +22,6 @@ cbc = { version = "0.2", features = ["alloc"] }
 des = "0.9"
 ring = "0.17"
 serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+jlog.workspace = true

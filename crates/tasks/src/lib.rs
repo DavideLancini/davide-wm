@@ -670,6 +670,7 @@ mod tests {
 
     #[test]
     fn reminders_go_off_once_and_not_when_long_past() {
+        jlog::memory();
         let mut r = Rig::new("remind");
         let (today, _) = date::local(T0);
         let due_min = 18 * 60;
@@ -682,8 +683,8 @@ mod tests {
         r.b.remind(at - 28 * 60);
         assert_eq!(r.spy.0.lock().unwrap().len(), 1, "once");
         assert_eq!(r.spy.0.lock().unwrap()[0].0, "Chiamare");
-        let log = std::fs::read_to_string(r.dir.join("log")).unwrap();
-        assert!(!log.contains("Chiamare") && log.contains("reminder sent"), "no texts in the log");
+        let log: Vec<String> = jlog::memory().into_iter().filter(|(t, _)| t == "tasks").map(|(_, m)| m).collect();
+        assert!(log.iter().all(|m| !m.contains("Chiamare")) && log.iter().any(|m| m == "reminder sent"), "no texts in the log: {log:?}");
         let mut late = Rig::new("remind-late");
         late.run(Cmd::Add(Task { due: Some(Due { date: today, time: Some(due_min) }), remind: Some(0), ..new("Perso") }), T0);
         late.b.remind(at + 3600);

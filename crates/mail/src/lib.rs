@@ -5,8 +5,19 @@
 //! own. The window sends `Cmd`s and reads `Event`s, woken by a byte on a
 //! pipe, as with tg, wa and contacts.
 //!
-//! Files: the accounts in `~/.config/davide-apps/mail`; the cache, and
-//! `mail.log`, in `~/.local/share/davide-apps/mail` (owner only).
+//! Files: the accounts in `~/.config/davide-apps/mail`; the cache in
+//! `~/.local/share/davide-apps/mail` (owner only). What the back end does goes
+//! to the journal (`journalctl -t davide-mail`).
+
+/// Our own line in the journal (`journalctl -t davide-mail`): what the back
+/// end (or the window) did, never a message's text.
+#[doc(hidden)]
+pub use ::log as __log;
+
+#[macro_export]
+macro_rules! note {
+    ($($t:tt)*) => { $crate::__log::info!(target: "mail", $($t)*) };
+}
 
 pub mod backend;
 pub mod compose;
@@ -14,7 +25,6 @@ pub mod config;
 pub mod html;
 pub mod imap;
 pub mod import;
-pub mod log;
 pub mod mime;
 pub mod model;
 pub mod net;
@@ -70,7 +80,6 @@ impl Mail {
         let out = Out { tx: events, wake: Arc::new(wake_tx) };
         let again = tx.clone();
         store::private_dir(&dir)?;
-        log::init(&dir);
         std::thread::Builder::new().name("mail".into()).spawn(move || run(dir, cmds, again, out))?;
         Ok(Mail { tx, rx, wake })
     }

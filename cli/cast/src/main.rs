@@ -20,7 +20,6 @@ mod wfd;
 
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
-use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -41,21 +40,8 @@ const TS_CHUNK: usize = 1316;
 /// MPEG-TS runs on a 90 kHz clock.
 const CLOCK_HZ: u64 = 90_000;
 
-fn cache_dir() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-    PathBuf::from(home).join(".cache")
-}
-
-fn logfile() -> PathBuf {
-    cache_dir().join("cast.log")
-}
-
 fn log(msg: &str) {
-    let _ = std::fs::create_dir_all(cache_dir());
-    let stamp = run("date", &["+%F %T"]).unwrap_or_default();
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(logfile()) {
-        let _ = writeln!(f, "{} {}", stamp.trim(), msg);
-    }
+    jlog::send("davide-cast", log::Level::Info, msg);
     println!("{msg}");
 }
 

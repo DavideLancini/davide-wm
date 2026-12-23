@@ -405,6 +405,10 @@ dependencies = [
 [[package]]
 name = "cast"
 version = "0.1.0"
+dependencies = [
+ "jlog",
+ "log",
+]
 
 [[package]]
 name = "castaway"
@@ -790,9 +794,11 @@ dependencies = [
  "config",
  "dbus",
  "files",
+ "jlog",
  "jpeg",
  "launcher",
  "libc",
+ "log",
  "pipewire",
  "render",
  "ring",
@@ -1872,6 +1878,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "jlog"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "log",
+]
+
+[[package]]
 name = "jobserver"
 version = "0.1.36"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2012,6 +2026,7 @@ dependencies = [
  "dbus",
  "des",
  "encoding_rs",
+ "jlog",
  "libc",
  "log",
  "ring",
@@ -2145,7 +2160,9 @@ dependencies = [
 name = "notes"
 version = "0.1.0"
 dependencies = [
+ "jlog",
  "libc",
+ "log",
  "unicode-width",
 ]
 
@@ -3321,7 +3338,9 @@ name = "tasks"
 version = "0.1.0"
 dependencies = [
  "dbus",
+ "jlog",
  "libc",
+ "log",
 ]
 
 [[package]]
@@ -3775,6 +3794,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "flate2",
+ "jlog",
  "jpeg",
  "libc",
  "log",

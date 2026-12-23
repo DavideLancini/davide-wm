@@ -12,7 +12,6 @@ use std::time::{Duration, Instant};
 use crate::config::Server;
 use crate::model::{Flags, Header};
 use crate::net::{Conn, IO_TIMEOUT};
-use crate::note;
 use crate::util::{b64_decode, b64_encode, parse_date};
 
 #[derive(Debug)]

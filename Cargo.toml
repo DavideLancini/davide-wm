@@ -28,6 +28,7 @@ ui = { path = "crates/ui" }
 state = { path = "crates/state" }
 term = { path = "crates/term" }
 unicode-width = "0.2"
+jlog = { path = "crates/jlog" }
 sys = { path = "crates/sys" }
 wire = { path = "crates/wire" }
 wm = { path = "crates/wm" }

@@ -7,7 +7,6 @@ use std::time::Instant;
 
 use crate::config::{Security, Server};
 use crate::net::Conn;
-use crate::note;
 use crate::util::b64_encode;
 
 pub enum Cred {

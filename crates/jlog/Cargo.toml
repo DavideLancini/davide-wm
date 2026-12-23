@@ -1,0 +1,10 @@
+[package]
+name = "jlog"
+description = "The one logger of the session: records go to journald over its native protocol, never to a file"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+log = "0.4"
+libc.workspace = true

@@ -5,14 +5,23 @@
 //! `store`, since the servers keep nothing for a linked device.
 //!
 //! Files, in the directory given to `start` (readable by the owner only):
-//! `whatsapp.db` (the library's: the account's keys, the session), the
-//! store's (`chats`, `names`, `messages/`) and `wa.log` (what was done, never
-//! a message's text).
+//! `whatsapp.db` (the library's: the account's keys, the session) and the
+//! store's (`chats`, `names`, `messages/`). What was done goes to the journal
+//! (`journalctl -t davide-wa`), never a message's text.
+
+/// Our own line in the journal (`journalctl -t davide-wa`): what the back
+/// end (or the window) did, never a message's text.
+#[doc(hidden)]
+pub use ::log as __log;
+
+#[macro_export]
+macro_rules! note {
+    ($($t:tt)*) => { $crate::__log::info!(target: "wa", $($t)*) };
+}
 
 pub mod avatars;
 pub mod check;
 pub mod governor;
-pub mod log;
 pub mod media;
 pub mod store;
 
@@ -672,7 +681,6 @@ impl WhatsApp {
     pub fn start(dir: PathBuf) -> std::io::Result<WhatsApp> {
         use std::os::unix::fs::DirBuilderExt;
         let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir);
-        log::init(&dir);
         note!("start in {}", dir.display());
         let mut fds = [0; 2];
         if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
@@ -1292,14 +1300,8 @@ fn keep_chunk(store: &Mutex<Store>, out: &Out, dir: &std::path::Path, id: &str, 
     s.trim();
     s.flush()?;
     s.sync()?;
-    {
-        use std::io::Write;
-        let skipped: usize = k.skipped.values().sum();
-        let line = format!("{}\t{:?}\t{:?}\t{}\t{}\t{}\t{}\n", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()), body.sync_type, body.chunk_order, k.conversations, k.messages, k.kept, skipped);
-        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open(dir.join("syncs.log")) {
-            let _ = f.write_all(line.as_bytes());
-        }
-    }
+    let skipped: usize = k.skipped.values().sum();
+    note!("sync {:?} chunk {:?}: {} conversations, {} messages, {} new, {skipped} skipped", body.sync_type, body.chunk_order, k.conversations, k.messages, k.kept);
     let (chats, numbers, with) = s.counts();
     note!("store: {chats} chats, {numbers} of them with only a number, {with} with messages on disk");
     out.send(Event::Chats(s.chats()));

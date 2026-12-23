@@ -22,7 +22,6 @@ use crate::secret::Vault;
 use crate::smtp;
 use crate::store::{FolderCache, Store};
 use crate::util::now;
-use crate::note;
 
 /// How long one IDLE lasts before it is renewed (servers drop it after 30 minutes).
 const IDLE_FOR: Duration = Duration::from_secs(20 * 60);
@@ -1393,14 +1392,14 @@ mod tests {
 
     #[test]
     fn nothing_the_log_gets_is_private() {
-        let mut r = rig("log", "", Some("secret"));
-        crate::log::init(&r.root);
+        jlog::memory();
+        let mut r = rig("journal", "", Some("secret"));
         r.imap.deliver("INBOX", &[], message("Anna Segreta <anna.segreta@example.com>", "Oggetto riservato", "<1@x>", "", "Testo riservato"));
         r.open();
         r.run(Cmd::Show { account: "casa".into(), folder: "INBOX".into(), uid: 1 });
         r.run(Cmd::Send { account: "casa".into(), draft: Draft { to: "dest.privato@example.com".into(), subject: "Altro oggetto".into(), body: "Altro testo".into(), ..Default::default() } });
         std::thread::sleep(Duration::from_millis(100));
-        let log = std::fs::read_to_string(r.root.join("mail.log")).unwrap_or_default();
+        let log: String = jlog::memory().into_iter().filter(|(t, _)| t == "mail").map(|(_, m)| m + "\n").collect();
         if !log.is_empty() {
             for secret in ["secret", "segreta", "riservato", "privato", "Altro", "me@example.org"] {
                 assert!(!log.to_lowercase().contains(&secret.to_lowercase()), "{secret} is in the log:\n{log}");

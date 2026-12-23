@@ -85,20 +85,6 @@ pub fn report(dir: &Path) -> String {
     let _ = writeln!(out, "damaged lines {corrupt}, duplicate ids {duplicate}, torn endings cut {torn}, message files without a chat {orphan}");
     let _ = writeln!(out, "chats whose newest stored message is over a day older than the chat's {stale}");
     let _ = writeln!(out, "the phone said about the end of a chat's history: more remains on it {more_on_phone}, complete {done_on_phone}, nothing said {}", chats.len().saturating_sub(more_on_phone + done_on_phone));
-    let mut syncs: BTreeMap<String, (usize, usize, usize, usize)> = BTreeMap::new();
-    for l in read("syncs.log").lines() {
-        let f: Vec<&str> = l.split('\t').collect();
-        if f.len() >= 6 {
-            let e = syncs.entry(f[1].to_string()).or_default();
-            e.0 += 1;
-            e.1 += f[3].parse().unwrap_or(0);
-            e.2 += f[4].parse().unwrap_or(0);
-            e.3 += f[5].parse().unwrap_or(0);
-        }
-    }
-    for (t, (chunks, conv, msgs, kept)) in &syncs {
-        let _ = writeln!(out, "sync {t}: {chunks} chunks, {conv} conversations, {msgs} messages, {kept} new");
-    }
     let (mut chunks, mut undone) = (0, 0);
     if let Ok(d) = std::fs::read_dir(dir.join("history")) {
         for e in d.flatten() {
@@ -136,7 +122,7 @@ pub fn backup(dir: &Path) -> std::io::Result<bool> {
     let part = root.join(".part");
     let _ = std::fs::remove_dir_all(&part);
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(part.join("messages"))?;
-    for f in ["chats", "names", "saved", "titles", "lids", "ends", "syncs.log"] {
+    for f in ["chats", "names", "saved", "titles", "lids", "ends"] {
         if dir.join(f).exists() {
             std::fs::copy(dir.join(f), part.join(f))?;
         }

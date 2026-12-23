@@ -3216,9 +3216,25 @@ fn run(mut ctx: Ctx) -> io::Result<()> {
     }
 }
 
+/// The compositor's logging, before anything else: stderr (panics, the
+/// children's) and the `log` records go to journald, never to a file. A
+/// nested run from a terminal keeps its terminal.
+fn start_logging(mode: Option<&str>) {
+    if matches!(mode, Some("msg" | "outputs" | "keyring-import")) {
+        return;
+    }
+    let tty = unsafe { libc::isatty(2) } == 1;
+    if !(tty && matches!(mode, Some("--nested") | None)) {
+        jlog::redirect_stderr("davide-wm");
+    }
+    jlog::init();
+    jlog::panic_hook();
+}
+
 fn main() {
-    server::install_sigbus_handler();
     let args: Vec<String> = std::env::args().collect();
+    start_logging(args.get(1).map(String::as_str));
+    server::install_sigbus_handler();
     let result = match args.get(1).map(String::as_str) {
         Some("msg") => ipc::client(&args[2..]),
         Some("outputs") => backend::describe_outputs().map(|s| print!("{s}")),

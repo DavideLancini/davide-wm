@@ -21,8 +21,8 @@ use crate::ics;
 use crate::model::Task;
 
 const TRASH: &str = "trash";
-/// A log is moved aside when it passes this size.
-const LOG_MAX: u64 = 256 * 1024;
+/// The `changes` journal is moved aside when it passes this size.
+const CHANGES_MAX: u64 = 256 * 1024;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct List {
@@ -67,7 +67,7 @@ pub fn file_name(uid: &str) -> String {
 }
 
 fn append(path: &Path, line: &str) {
-    if fs::metadata(path).is_ok_and(|m| m.len() > LOG_MAX) {
+    if fs::metadata(path).is_ok_and(|m| m.len() > CHANGES_MAX) {
         let _ = fs::rename(path, path.with_extension("1"));
     }
     if let Ok(mut f) = OpenOptions::new().append(true).create(true).mode(0o600).open(path) {
@@ -231,8 +231,9 @@ impl Store {
         append(&self.root.join("changes"), &format!("{}\t{op}\t{uid}\t{list}\n", date::now()));
     }
 
+    /// A line in the journal (`journalctl -t davide-tasks`); no texts.
     pub fn log(&self, line: &str) {
-        append(&self.root.join("log"), &format!("{} {line}\n", date::now()));
+        log::info!(target: "tasks", "{line}");
     }
 }
 
@@ -354,15 +355,14 @@ pub mod tests {
     }
 
     #[test]
-    fn the_logs_hold_no_texts_and_are_rotated() {
-        let root = temp("log");
+    fn the_change_journal_holds_no_texts_and_is_rotated() {
+        let root = temp("journal");
         let s = Store::open(&root).unwrap();
         s.change("add", "u1", "attivita");
-        s.log("started");
         assert!(fs::read_to_string(root.join("changes")).unwrap().ends_with("\tadd\tu1\tattivita\n"));
-        fs::write(root.join("log"), vec![b'x'; (LOG_MAX + 1) as usize]).unwrap();
-        s.log("again");
-        assert!(root.join("log.1").exists() && fs::read_to_string(root.join("log")).unwrap().ends_with(" again\n"));
+        fs::write(root.join("changes"), vec![b'x'; (CHANGES_MAX + 1) as usize]).unwrap();
+        s.change("del", "u2", "attivita");
+        assert!(root.join("changes.1").exists() && fs::read_to_string(root.join("changes")).unwrap().ends_with("\tdel\tu2\tattivita\n"));
         fs::remove_dir_all(root).unwrap();
     }
 }
