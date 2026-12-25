@@ -131,6 +131,8 @@ pub struct Mail {
     last_tick: Option<Instant>,
     /// A list row's height, from the last layout.
     row_h: i32,
+    /// The text cell's height, from the last layout.
+    cell_h: i32,
     shown: Option<(u32, Shown)>,
     body_scroll: Scroller,
     /// A message to fetch once the choice rests: when, and which.
@@ -168,6 +170,7 @@ impl Default for Mail {
             followed: (None, None),
             last_tick: None,
             row_h: 40,
+            cell_h: 20,
             shown: None,
             body_scroll: Scroller::new(),
             settle: None,
@@ -191,9 +194,19 @@ impl Mail {
         self.accounts.get(self.account).map(|a| a.id.clone())
     }
 
+    /// The accounts in the order the rail shows them: those without a
+    /// problem first, then those with one (the warning triangle), each group
+    /// by the whole address, compared as plain lowercase text. The order of
+    /// `accounts` (the file's) is not touched: an account keeps its index.
+    pub(crate) fn display_order(&self) -> Vec<usize> {
+        let mut o: Vec<usize> = (0..self.accounts.len()).collect();
+        o.sort_by_cached_key(|&a| (self.need(a) != Need::Ready, self.accounts[a].address.to_lowercase()));
+        o
+    }
+
     pub(crate) fn rail(&self) -> Vec<Entry> {
         let mut v = Vec::new();
-        for a in 0..self.accounts.len() {
+        for a in self.display_order() {
             v.push(Entry::Account(a));
             v.extend((0..self.folders.get(a).map_or(0, Vec::len)).map(|f| Entry::Folder(a, f)));
         }
@@ -385,7 +398,13 @@ impl Mail {
             Event::Auth { url, .. } => self.mode = Mode::Auth(url),
             Event::Addresses(a) => self.addresses = a,
             Event::Needs(n) => {
+                // An account that recovers or fails changes place: the view keeps
+                // what it shows where it is.
+                let before = self.selected_y();
                 self.needs = n;
+                if let (Some(b), Some(a)) = (before, self.selected_y()) {
+                    self.rail_scroll.shift((a - b) as f32);
+                }
                 if let Mode::NoClient { account } | Mode::SignIn { account } | Mode::Password { account, .. } = &self.mode {
                     if self.need(*account) == Need::Ready {
                         self.mode = Mode::Browse;
@@ -463,6 +482,20 @@ impl Mail {
         let mut hits: Vec<&Addr> = self.addresses.iter().filter(|a| words(&a.name).iter().chain(words(&a.email).iter()).any(|w| w.starts_with(&token)) || a.email.to_lowercase().starts_with(&token)).collect();
         hits.dedup_by(|a, b| a.email.eq_ignore_ascii_case(&b.email));
         hits.into_iter().take(SUGGESTIONS).cloned().collect()
+    }
+
+    /// Where the open folder's entry is in the rail's content, without the scroll.
+    fn selected_y(&self) -> Option<i32> {
+        let ch = self.cell_h;
+        let mut y = crate::chatui::PAD;
+        for e in self.rail() {
+            let here = matches!(e, Entry::Folder(a, f) if a == self.account && self.folders[a][f].name == self.folder);
+            if here {
+                return Some(y);
+            }
+            y += draw::rail_height(&e, ch) + 4;
+        }
+        None
     }
 
     fn scrolling(&self) -> bool {
@@ -775,6 +808,7 @@ impl Client<Mail> {
         let at = self.app.position();
         let t = &mut self.app;
         t.row_h = l.entry_h;
+        t.cell_h = cell.1;
         let view = l.rail_clip.3 as f32;
         t.rail_scroll.set_max(l.rail_total as f32 - view);
         t.list_scroll.set_max(l.list_total as f32 - l.list.3 as f32);
@@ -1502,6 +1536,38 @@ mod tests {
     }
 
     #[test]
+    fn mailboxes_are_ordered_by_address_with_the_ones_in_trouble_last() {
+        let mut a = app();
+        let acc = |id: &str, addr: &str| AccountInfo { id: id.into(), label: id.into(), address: addr.into(), oauth: false, signature: String::new(), gmail: false };
+        a.accounts = vec![acc("z", "Zeta@example.com"), acc("b", "bruno@example.com"), acc("a", "Anna@Example.com"), acc("c", "carla@example.com"), acc("y", "anna@example.org")];
+        a.folders = vec![folders(0)[..2].to_vec(); 5];
+        a.needs = vec![("b".into(), Need::Password), ("y".into(), Need::Client)];
+        let names = |a: &Mail| a.display_order().iter().map(|&i| a.accounts[i].id.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&a), vec!["a", "c", "z", "y", "b"], "healthy ones by address (any case), then the ones with the triangle");
+        assert_eq!(a.accounts[0].id, "z", "the file's order is untouched");
+        let rail = a.rail();
+        assert_eq!(rail[0], Entry::Account(2));
+        assert_eq!(rail.iter().filter(|e| matches!(e, Entry::Account(_))).count(), 5);
+
+        // Selection and scroll survive a change of state: by identity, not by place.
+        a.account = 1;
+        a.folder = "INBOX".into();
+        a.cell_h = 20;
+        a.rail_scroll.set_max(1000.0);
+        a.rail_scroll.set(600.0);
+        let before = a.selected_y().unwrap();
+        a.apply(Event::Needs(vec![("b".into(), Need::Ready), ("y".into(), Need::Client)]));
+        assert_eq!(names(&a), vec!["a", "b", "c", "z", "y"], "bruno recovered and moved up");
+        assert_eq!((a.account, a.folder.as_str()), (1, "INBOX"));
+        let after = a.selected_y().unwrap();
+        assert!(after < before);
+        assert_eq!(a.rail_scroll.pos() as i32, 600 + after - before, "the open folder stays where it was on screen");
+        a.apply(Event::Needs(vec![("a".into(), Need::SignIn), ("y".into(), Need::Client)]));
+        assert_eq!(names(&a), vec!["b", "c", "z", "a", "y"], "anna fails and moves down");
+        assert_eq!(a.accounts[a.account].id, "b");
+    }
+
+    #[test]
     fn events_drive_the_prompts() {
         let mut a = app();
         a.apply(Event::NeedPassword { account: "personale".into(), wrong: true });
@@ -1546,7 +1612,7 @@ mod tests {
         a.mail_configure(&mut s, 0, 1);
         let mut gpu = render::Renderer::new("/dev/dri/renderD128").ok();
         let mut shapes = ui::Shapes::new();
-        for name in ["mail-list", "mail-compose", "mail-password", "mail-signin", "mail-noclient", "mail-none", "mail-confirm", "mail-small", "mail-small-scrolled", "mail-half", "mail-small-half"] {
+        for name in ["mail-list", "mail-compose", "mail-password", "mail-signin", "mail-noclient", "mail-none", "mail-confirm", "mail-small", "mail-small-scrolled", "mail-half", "mail-small-half", "mail-order"] {
             let (sw, sh) = if name.starts_with("mail-small") { (700, 400) } else { (1200, 760) };
             a.app.set_pending(a.app.windows[0].toplevel, (sw, sh));
             let w = a.app.windows.remove(0);
@@ -1567,6 +1633,14 @@ mod tests {
                     }
                 }
                 "mail-password" => a.app.mode = Mode::Password { account: 1, editor: Mail::editor(""), wrong: true },
+                "mail-order" => {
+                    let acc = |id: &str, addr: &str, g: bool| AccountInfo { id: id.into(), label: id.into(), address: addr.into(), oauth: g, signature: String::new(), gmail: g };
+                    a.app.accounts = vec![acc("z", "zeta@work.example", false), acc("b", "Bruno@gmail.com", true), acc("a", "anna@gmail.com", true), acc("c", "carla@icloud.com", false)];
+                    a.app.folders = vec![folders(1)[..3].to_vec(); 4];
+                    a.app.needs = vec![("b".into(), Need::Client), ("z".into(), Need::Password)];
+                    a.app.account = 2;
+                    a.app.folder = "INBOX".into();
+                }
                 "mail-signin" => a.app.mode = Mode::SignIn { account: 0 },
                 "mail-noclient" => {
                     a.app.needs[0].1 = Need::Client;
