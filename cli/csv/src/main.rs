@@ -5,7 +5,8 @@
 //! Excel writes on Italian systems). The first row is the header, set off by a
 //! `-` rule; columns holding only numbers are right-aligned. On a terminal the
 //! table goes through `less -S`, so wide tables scroll sideways instead of
-//! wrapping.
+//! wrapping, unless `--fit` is given: then the cells wrap inside the terminal's
+//! width (also under `watch`, which gives the child no terminal on stdout).
 
 use std::io::{self, IsTerminal, Read, Write};
 use std::process::{Command, Stdio};
@@ -19,6 +20,8 @@ Show a CSV file (or stdin) as a table with aligned columns.
                      e.g. 1-4,6,9 (open ranges too: 5- or -3)
   -w, --width N      cut cells longer than N characters
   -H, --no-header    the first row is data, not a header
+  -f, --fit          wrap the cells (at spaces) so the table fits the terminal's
+                     width; also under watch (width from the terminal, else $COLUMNS)
   -P, --no-pager     print straight to stdout, never through less
   -h, --help         show this help";
 
@@ -31,10 +34,11 @@ struct Args {
     width: Option<usize>,
     header: bool,
     pager: bool,
+    fit: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
-    let mut args = Args { file: None, delimiter: None, columns: None, width: None, header: true, pager: true };
+    let mut args = Args { file: None, delimiter: None, columns: None, width: None, header: true, pager: true, fit: false };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         let (flag, inline) = match arg.split_once('=') {
@@ -57,6 +61,7 @@ fn parse_args() -> Result<Args, String> {
                 args.width = (n > 0).then_some(n);
             }
             "-H" | "--no-header" => args.header = false,
+            "-f" | "--fit" => args.fit = true,
             "-P" | "--no-pager" => args.pager = false,
             "-" => args.file = None,
             f if f.starts_with('-') => return Err(format!("unknown option: {f}")),
@@ -255,13 +260,93 @@ fn is_number(s: &str) -> bool {
         && !s.contains("--")
 }
 
-fn render(rows: &[Vec<String>], header: bool, bold: bool) -> String {
+/// The terminal's width in columns: asked of stdout, stderr, stdin or the
+/// controlling terminal (a `watch` child has none on stdout), else `$COLUMNS`.
+fn terminal_width() -> Option<usize> {
+    use std::os::fd::AsRawFd;
+    let ask = |fd: i32| {
+        let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+        (unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) } == 0 && ws.ws_col > 0).then_some(ws.ws_col as usize)
+    };
+    [1, 2, 0]
+        .into_iter()
+        .find_map(ask)
+        .or_else(|| std::fs::File::open("/dev/tty").ok().and_then(|f| ask(f.as_raw_fd())))
+        .or_else(|| std::env::var("COLUMNS").ok().and_then(|c| c.trim().parse().ok()).filter(|&c| c > 0))
+}
+
+/// Column widths of at most `avail` cells in all: columns keep their natural
+/// width up to a common cap, the widest ones are cut down to it.
+fn fit_widths(natural: &[usize], avail: usize) -> Vec<usize> {
+    const MIN: usize = 4;
+    if natural.iter().sum::<usize>() <= avail {
+        return natural.to_vec();
+    }
+    let total = |cap: usize| natural.iter().map(|&w| w.min(cap)).sum::<usize>();
+    let mut cap = natural.iter().copied().max().unwrap_or(0);
+    while cap > MIN && total(cap) > avail {
+        cap -= 1;
+    }
+    let mut widths: Vec<usize> = natural.iter().map(|&w| w.min(cap)).collect();
+    // What the cap leaves over goes to the columns that were cut, widest first.
+    let mut spare = avail.saturating_sub(widths.iter().sum());
+    let mut cut: Vec<usize> = (0..natural.len()).filter(|&i| natural[i] > widths[i]).collect();
+    cut.sort_by_key(|&i| std::cmp::Reverse(natural[i]));
+    for i in cut {
+        if spare == 0 {
+            break;
+        }
+        widths[i] += 1;
+        spare -= 1;
+    }
+    widths
+}
+
+/// A cell as lines of at most `width` columns: broken at spaces, a word longer
+/// than a line is split.
+fn wrap_cell(cell: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    let mut used = 0;
+    let mut flush = |line: &mut String, used: &mut usize| {
+        lines.push(std::mem::take(line).trim_end().to_string());
+        *used = 0;
+    };
+    for word in cell.split(' ') {
+        let w = display_width(word);
+        if used > 0 && used + 1 + w > width {
+            flush(&mut line, &mut used);
+        }
+        if used > 0 {
+            line.push(' ');
+            used += 1;
+        }
+        for c in word.chars() {
+            let cw = char_width(c);
+            if used + cw > width && used > 0 {
+                flush(&mut line, &mut used);
+            }
+            line.push(c);
+            used += cw;
+        }
+    }
+    flush(&mut line, &mut used);
+    lines
+}
+
+fn render(rows: &[Vec<String>], header: bool, bold: bool, fit: Option<usize>) -> String {
     let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
     let mut widths = vec![0; cols];
     for row in rows {
         for (i, cell) in row.iter().enumerate() {
             widths[i] = widths[i].max(display_width(cell));
         }
+    }
+    if let Some(total) = fit {
+        // Each column costs its width and three more ("| " and " "), plus the last bar.
+        let avail = total.saturating_sub(1 + 3 * cols);
+        widths = fit_widths(&widths, avail.max(cols));
     }
     let body = if header { rows.get(1..).unwrap_or(&[]) } else { rows };
     let numeric: Vec<bool> = (0..cols)
@@ -274,18 +359,26 @@ fn render(rows: &[Vec<String>], header: bool, bold: bool) -> String {
 
     let mut out = String::new();
     let line = |out: &mut String, row: &[String], strong: bool| {
-        out.push('|');
-        for i in 0..cols {
-            let cell = row.get(i).map(String::as_str).unwrap_or("");
-            let pad = " ".repeat(widths[i] - display_width(cell));
-            let text = if strong { format!("\x1b[1m{cell}\x1b[0m") } else { cell.to_string() };
-            if numeric[i] && !strong {
-                out.push_str(&format!(" {pad}{text} |"));
-            } else {
-                out.push_str(&format!(" {text}{pad} |"));
+        let cells: Vec<Vec<String>> = (0..cols).map(|i| wrap_cell(row.get(i).map(String::as_str).unwrap_or(""), widths[i])).collect();
+        let height = if fit.is_some() { cells.iter().map(Vec::len).max().unwrap_or(1) } else { 1 };
+        for n in 0..height {
+            out.push('|');
+            for i in 0..cols {
+                let cell = if fit.is_some() {
+                    cells[i].get(n).map(String::as_str).unwrap_or("")
+                } else {
+                    row.get(i).map(String::as_str).unwrap_or("")
+                };
+                let pad = " ".repeat(widths[i].saturating_sub(display_width(cell)));
+                let text = if strong && !cell.is_empty() { format!("\x1b[1m{cell}\x1b[0m") } else { cell.to_string() };
+                if numeric[i] && !strong {
+                    out.push_str(&format!(" {pad}{text} |"));
+                } else {
+                    out.push_str(&format!(" {text}{pad} |"));
+                }
             }
+            out.push('\n');
         }
-        out.push('\n');
     };
     for (n, row) in rows.iter().enumerate() {
         line(&mut out, row, bold && header && n == 0);
@@ -332,7 +425,8 @@ fn run() -> Result<(), String> {
     }
 
     let tty = io::stdout().is_terminal();
-    let table = render(&rows, args.header, tty);
+    let fit = args.fit.then(|| terminal_width().unwrap_or(80));
+    let table = render(&rows, args.header, tty, fit);
     if tty && args.pager {
         let pager = Command::new("less").args(["-SRFX"]).stdin(Stdio::piped()).spawn();
         if let Ok(mut child) = pager {
@@ -397,13 +491,41 @@ mod tests {
 | apple |   3 |
 | fig   | 120 |
 ";
-        assert_eq!(render(&rows, true, false), expected);
+        assert_eq!(render(&rows, true, false, None), expected);
+    }
+
+    #[test]
+    fn fit_wraps_cells_to_the_width_and_keeps_the_table_inside_it() {
+        let rows = vec![
+            vec!["id".to_string(), "description".to_string()],
+            vec!["1".to_string(), "a long description that needs several lines".to_string()],
+            vec!["22".to_string(), "short".to_string()],
+        ];
+        let table = render(&rows, true, false, Some(24));
+        assert!(table.lines().all(|l| display_width(l) <= 24), "{table}");
+        assert!(table.lines().count() > 4, "wrapped over several lines: {table}");
+        // Nothing was lost: the words are all there, in order.
+        let words: Vec<&str> = table.lines().skip(2).flat_map(|l| l.split('|')).flat_map(str::split_whitespace).collect();
+        let text = words.join(" ");
+        assert!(text.contains("long") && text.contains("several") && text.contains("lines") && text.contains("short"), "{text}");
+        // A table that already fits is unchanged.
+        assert_eq!(render(&rows, true, false, Some(200)), render(&rows, true, false, None));
+    }
+
+    #[test]
+    fn widths_are_cut_from_the_widest_and_words_are_split_when_they_do_not_fit() {
+        assert_eq!(fit_widths(&[3, 30, 10], 30).len(), 3);
+        assert!(fit_widths(&[3, 30, 10], 30).iter().sum::<usize>() <= 30);
+        assert_eq!(fit_widths(&[3, 5], 20), vec![3, 5]);
+        assert_eq!(wrap_cell("abcdefghij", 4), vec!["abcd", "efgh", "ij"]);
+        assert_eq!(wrap_cell("uno due tre", 7), vec!["uno due", "tre"]);
+        assert_eq!(wrap_cell("", 5), vec![""]);
     }
 
     #[test]
     fn ragged_rows_are_padded() {
         let rows = vec![vec!["a".to_string()], vec!["b".to_string(), "c".to_string()]];
-        assert_eq!(render(&rows, false, false), "| a |   |\n| b | c |\n");
+        assert_eq!(render(&rows, false, false, None), "| a |   |\n| b | c |\n");
     }
 
     #[test]
