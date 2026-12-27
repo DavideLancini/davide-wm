@@ -65,3 +65,9 @@ strip = true
 # The wallpaper is decoded at startup; keep that fast in debug builds too.
 [profile.dev.package.jpeg]
 opt-level = 3
+
+# whatsapp-rust 0.8.0 with a fix not yet released upstream: a group message is
+# sent to the members whose pre-key bundle the server hands out instead of
+# failing as a whole (docs/whatsapp-rust-group-send-pr.md).
+[patch.crates-io]
+whatsapp-rust = { path = "/home/davidelancini/6Local/wa-lib-0.8" }
