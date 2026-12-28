@@ -40,9 +40,11 @@ pub struct Info {
     pub caption: String,
 }
 
-/// A JPEG as RGBA, at most `max` pixels on a side (halved until it is).
+/// A JPEG as RGBA, at most `max` pixels on a side: decoded already shrunk
+/// (by 2, 4 or 8, as far as `max` allows) and halved if still larger. A file
+/// that does not decode is said so in the log.
 pub fn jpeg_rgba(data: &[u8], max: usize) -> Option<(u32, u32, Vec<u8>)> {
-    let mut img = jpeg::decode(data)
+    let mut img = jpeg::decode_min(data, max)
         .inspect_err(|e| {
             if data.starts_with(&[0xff, 0xd8]) {
                 log::warn!(target: "wa", "JPEG of {} bytes not decoded: {e}", data.len());

@@ -635,7 +635,7 @@ pub fn apply_group_update(store: &mut Store, u: &whatsapp_rust::types::events::G
     use whatsapp_rust::wacore::stanza::groups::GroupNotificationAction as A;
     let chat = u.group_jid.to_string();
     let mut out = GroupChange { chat: chat.clone(), ..Default::default() };
-    let time = u.timestamp.as_secs() as i64;
+    let time = u.timestamp.as_secs();
     let is_me = |j: &str| me.iter().any(|m| !m.is_empty() && store::user_of(j) == m);
     let name = |store: &Store, j: &str| if is_me(j) { "tu".to_string() } else { store.display(j, "") };
     let actor_jid = u.participant.as_ref().map(ToString::to_string).or_else(|| u.participant_pn.as_ref().map(ToString::to_string));
@@ -644,7 +644,7 @@ pub fn apply_group_update(store: &mut Store, u: &whatsapp_rust::types::events::G
     let known = store.chat(&chat).is_some();
     let key = format!("{chat}-{}-{}", u.notification_id.clone().unwrap_or_else(|| time.to_string()), u.action_index);
     let list = |store: &Store, ps: &[whatsapp_rust::wacore::stanza::groups::GroupParticipantInfo]| ps.iter().map(|p| name(store, &p.jid.to_string())).collect::<Vec<_>>().join(", ");
-    let mut say = |store: &mut Store, out: &mut GroupChange, text: String| {
+    let say = |store: &mut Store, out: &mut GroupChange, text: String| {
         if store.service(&chat, &key, &text, time).unwrap_or(false) {
             out.lines.push(Msg { id: format!("svc-{key}"), chat: chat.clone(), text, time, ..Default::default() });
         }
@@ -1852,12 +1852,22 @@ async fn handle(cmd: Cmd, client: Arc<Client>, store: Arc<Mutex<Store>>, gov: Ar
         Cmd::Avatars(jids) => {
             let now = now_secs();
             let mut queued = 0;
+            let (mut cached, mut by_alias) = (0, 0);
             for jid in jids {
+                // What is on the disk, under the JID asked for or under the same
+                // person's other form (the list holds a number where the picture
+                // may have been fetched for the `@lid`).
+                let aliases = store.lock().unwrap().alias_forms(&jid);
                 let (file, fresh) = {
                     let c = shared.avatars.lock().unwrap();
-                    (c.file(&jid), c.fresh(&jid, now))
+                    let mut forms = std::iter::once(&jid).chain(aliases.iter());
+                    let file = forms.clone().find_map(|f| c.file(f).map(|p| (p, f == &jid)));
+                    let fresh = forms.any(|f| c.fresh(f, now));
+                    (file, fresh)
                 };
-                if let Some(path) = file {
+                if let Some((path, own)) = file {
+                    cached += 1;
+                    by_alias += !own as usize;
                     out.send(Event::Avatar { jid: jid.clone(), path });
                 }
                 if !fresh && !shared.avatar_queue.lock().unwrap().contains(&jid) {
@@ -1865,8 +1875,8 @@ async fn handle(cmd: Cmd, client: Arc<Client>, store: Arc<Mutex<Store>>, gov: Ar
                     queued += 1;
                 }
             }
+            note!("avatars: {cached} from the disk ({by_alias} under another form of the JID), {queued} to look up");
             if queued > 0 {
-                note!("avatars: {queued} to look up");
                 shared.avatar_wake.notify_one();
             }
         }

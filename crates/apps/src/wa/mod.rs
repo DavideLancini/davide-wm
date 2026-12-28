@@ -999,7 +999,9 @@ impl Client<Wa> {
     /// The pictures of what is on the screen are asked for (once each; the
     /// back end looks them up slowly, one at a time).
     fn wa_avatars(&mut self, i: usize) {
-        if !matches!(self.app.step, Step::Ready) {
+        // The back end answers from its disk when it is not connected: asking
+        // is for the pictures it has as much as for the ones it will fetch.
+        if !matches!(self.app.step, Step::Ready | Step::Offline) {
             return;
         }
         let l = self.wa_layout(i);
@@ -1082,6 +1084,10 @@ impl Client<Wa> {
         let (surface, xdg) = (w.surface, w.xdg);
         self.wa_resize_editor(i);
         self.ack_configure(s, xdg, surface, serial);
+        // A window opened over a connection that is already up has no event to
+        // wake it: what is on its screen (the pictures) is asked for now.
+        self.wa_follow(i);
+        self.wa_damage(s, i);
     }
 
     /// Closes the window; the connection ends with it unless a login is
@@ -1134,6 +1140,18 @@ impl Client<Wa> {
             }
             Follow::View => {}
         }
+    }
+
+    /// Ends the connection too: the back end shuts down cleanly (no logout) and
+    /// the app ends 30 s later, when nothing keeps it busy. Messages that come
+    /// meanwhile wait in the server's queue, as for any linked device that is
+    /// off; the next start of the session (or `msg wa`) connects again.
+    fn wa_quit(&mut self) {
+        note!("window: quit asked, the connection ends");
+        let keys = 0..self.app.notified.len() as u64;
+        self.app.notices.extend(keys.map(Notice::Withdraw));
+        self.app.backend = None;
+        self.app.step = Step::Starting;
     }
 
     /// A notification was clicked: the window, on that chat.
@@ -1201,7 +1219,16 @@ impl Client<Wa> {
                     }
                 }
                 Event::Avatar { jid, path } => {
-                    let pic = std::fs::read(&path).ok().and_then(|d| media::jpeg_rgba(&d, 160)).map(|(w, h, rgba)| Rc::new(Image::new(w, h, rgba)));
+                    let pic = match std::fs::read(&path) {
+                        Ok(d) => media::jpeg_rgba(&d, 160).map(|(w, h, rgba)| Rc::new(Image::new(w, h, rgba))),
+                        Err(e) => {
+                            note!("window: avatar of {jid} not read: {e}");
+                            None
+                        }
+                    };
+                    if pic.is_none() {
+                        note!("window: avatar of {jid} not decoded ({})", path.display());
+                    }
                     t.avatars.insert(jid, pic);
                 }
                 Event::Amended(m) => {
@@ -1346,7 +1373,10 @@ impl Client<Wa> {
             return self.wa_close(s, i);
         }
         if ctrl && base == Some(0x71) {
-            return self.wa_close(s, i);
+            // Quit: the window goes and so does the connection, until the
+            // session starts again or `msg wa` opens it.
+            self.wa_close(s, i);
+            return self.wa_quit();
         }
         if ctrl && shift && base == Some(0x72) {
             self.wa_send(Cmd::Resync);
@@ -2308,6 +2338,90 @@ mod tests {
         let rows = draw::rows(&[m], &w.ctx(), true, 60, (12, 24));
         assert_eq!(rows.len(), 2, "the day and the line");
         assert!(rows[1].day && rows[1].sender.is_none() && rows[1].text.starts_with("Anna ha creato"));
+    }
+
+    /// A client with one window of 1100×760 over a connection that is up, and
+    /// the chats of the snapshots.
+    fn live(chats: Vec<Chat>) -> (Client<Wa>, State, u32) {
+        let (ours, _theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut a = Client::with_stream(ours, Wa::default()).unwrap();
+        (a.compositor, a.wm_base, a.shm) = (100, 101, 102);
+        let mut s = State::default();
+        a.request(Open { window: true });
+        // The connection was up before the window: nothing will say so again.
+        a.app.step = Step::Ready;
+        a.app.chats = chats;
+        let surface = a.app.windows[0].surface;
+        a.app.set_pending(a.app.windows[0].toplevel, (1100, 760));
+        a.wa_configure(&mut s, 0, 1);
+        (a, s, surface)
+    }
+
+    fn draw_to_pixels(a: &Client<Wa>, surface: u32) -> Vec<u32> {
+        let mut px = vec![0u32; 1100 * 760];
+        a.draw_wa(&mut Canvas::new(&mut px, 1100, 760), surface, true);
+        px
+    }
+
+    /// The pixels that differ between two drawings inside `r`.
+    fn differing(a: &[u32], b: &[u32], r: crate::chatui::Rect) -> usize {
+        let mut n = 0;
+        for y in r.1.max(0)..(r.1 + r.3).min(760) {
+            for x in r.0.max(0)..(r.0 + r.2).min(1100) {
+                n += (a[(y * 1100 + x) as usize] != b[(y * 1100 + x) as usize]) as usize;
+            }
+        }
+        n
+    }
+
+    #[test]
+    fn a_window_opened_over_a_live_connection_asks_for_its_pictures_at_once() {
+        let chats = vec![chat("39333111@s.whatsapp.net", "Anna Rossi", 100, "x", 0), chat("1203@g.us", "Famiglia", 90, "y", 0)];
+        let (a, _s, _) = live(chats);
+        assert!(a.app.avatars_asked.contains("39333111@s.whatsapp.net") && a.app.avatars_asked.contains("1203@g.us"), "{:?}", a.app.avatars_asked);
+    }
+
+    #[test]
+    fn a_picture_replaces_the_letter_in_the_list_the_header_and_beside_a_group_message() {
+        let chats = vec![chat("39333111@s.whatsapp.net", "Anna Rossi", 100, "x", 0), chat("1203@g.us", "Famiglia", 90, "y", 0)];
+        let (mut a, mut s, surface) = live(chats);
+        a.app.open = Some("1203@g.us".into());
+        a.app.focus = Focus::Composer;
+        a.app.msgs = vec![msg("1", "1203@g.us", "39333111@s.whatsapp.net", "Anna", 1_764_590_400, "ciao", false)];
+        a.wa_configure(&mut s, 0, 2);
+        let bare = draw_to_pixels(&a, surface);
+        let face = |c: [u8; 3]| {
+            let mut rgba = Vec::new();
+            for _ in 0..64 * 64 {
+                rgba.extend_from_slice(&[c[0], c[1], c[2], 255]);
+            }
+            Some(Rc::new(Image::new(64, 64, rgba)))
+        };
+        a.app.avatars.insert("39333111@s.whatsapp.net".into(), face([250, 250, 10]));
+        a.app.avatars.insert("1203@g.us".into(), face([10, 250, 250]));
+        let with = draw_to_pixels(&a, surface);
+        let l = a.wa_layout(0);
+        let entry = |k: i32| (l.list.0 + 8, l.list.1 + k * l.entry_h + 6, l.entry_h - 12, l.entry_h - 12);
+        assert!(differing(&bare, &with, entry(0)) > 200, "the first chat's picture is not drawn");
+        assert!(differing(&bare, &with, entry(1)) > 200, "the group's picture is not drawn");
+        assert!(differing(&bare, &with, l.header) > 200, "the header's picture is not drawn");
+        assert!(differing(&bare, &with, (l.view.0, l.view.1, 40, l.view.3)) > 100, "the sender's picture is not drawn");
+    }
+
+    /// The pictures the account has kept (if this machine has any) decode, the
+    /// progressive ones too; nothing of them is printed.
+    #[test]
+    fn the_avatar_files_there_are_decode() {
+        let Ok(dir) = std::fs::read_dir(::wa::dir().join("avatars")) else { return };
+        let mut seen = 0;
+        for f in dir.flatten().filter(|f| f.path().extension().is_some_and(|e| e == "jpg")).take(40) {
+            let data = std::fs::read(f.path()).unwrap();
+            let (w, h, rgba) = ::wa::media::jpeg_rgba(&data, 160).unwrap_or_else(|| panic!("a kept avatar of {} bytes does not decode", data.len()));
+            assert!(w > 0 && h > 0 && w.max(h) <= 160 && rgba.len() == (w * h * 4) as usize);
+            assert!(rgba.chunks(4).any(|p| p[..3] != rgba[..3]), "a picture of one colour");
+            seen += 1;
+        }
+        eprintln!("{seen} avatar files decoded");
     }
 
     #[test]

@@ -299,6 +299,12 @@ impl Store {
         v
     }
 
+    /// The other forms the same person's JID is known by (the `@lid` of a
+    /// number, the number of a `@lid`), without the JID itself.
+    pub fn alias_forms(&self, jid: &str) -> Vec<String> {
+        self.forms(jid).into_iter().skip(1).collect()
+    }
+
     /// The best name known, if any: saved, title, push name.
     pub fn resolve(&self, jid: &str) -> Option<String> {
         let forms = self.forms(jid);
