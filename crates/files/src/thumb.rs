@@ -84,8 +84,8 @@ fn render(path: &Path, mime: &str, size: u32) -> Option<Image> {
     if mime == "image/png" {
         return Some(fit(png::decode(&data).ok()?, size));
     }
-    let mut img = jpeg::decode(&data).ok()?;
     let s = size.max(1) as usize;
+    let mut img = jpeg::decode_min(&data, s).inspect_err(|e| log::warn!(target: "files", "thumbnail: JPEG of {} bytes not decoded: {e}", data.len())).ok()?;
     while img.width.max(img.height) >= 2 * s && img.width.min(img.height) >= 2 {
         img = jpeg::halve(&img);
     }

@@ -274,7 +274,7 @@ fn save(path: &Path, data: &[u8]) -> std::io::Result<()> {
 
 /// A JPEG halved until it is no more than twice `PICTURE` across.
 fn decode(data: &[u8]) -> Option<Picture> {
-    let mut img = jpeg::decode(data).ok()?;
+    let mut img = jpeg::decode(data).inspect_err(|e| log::warn!(target: "tg", "picture of {} bytes not decoded: {e}", data.len())).ok()?;
     while img.width.max(img.height) >= 2 * chat::PICTURE as usize && img.width.min(img.height) >= 2 {
         img = jpeg::halve(&img);
     }
@@ -939,7 +939,11 @@ impl Link {
                 }
             },
         };
-        let Some(mut img) = path.and_then(|p| std::fs::read(p).ok()).and_then(|d| jpeg::decode(&d).ok()) else { return };
+        let Some(mut img) = path.and_then(|p| std::fs::read(p).ok()).and_then(|d| {
+            jpeg::decode(&d).inspect_err(|e| log::warn!(target: "tg", "avatar of chat {chat:?}: {} bytes not decoded: {e}", d.len())).ok()
+        }) else {
+            return;
+        };
         // Shown at most a few dozen pixels across: half the size, a quarter of the memory.
         if img.width >= 120 {
             img = jpeg::halve(&img);

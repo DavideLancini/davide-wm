@@ -1,6 +1,6 @@
 [package]
 name = "jpeg"
-description = "Baseline JPEG decoder (Huffman, 8-bit, any chroma subsampling)"
+description = "JPEG decoder (baseline and progressive Huffman, 8-bit, any chroma subsampling, CMYK, EXIF orientation, DCT-scaled decoding)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
