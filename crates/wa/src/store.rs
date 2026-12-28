@@ -50,6 +50,8 @@ pub struct Chat {
     pub pinned: bool,
     pub muted: bool,
     pub archived: bool,
+    /// A group's members, as last told (not kept in the `chats` file).
+    pub members: u32,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -74,6 +76,11 @@ pub struct Msg {
 /// its descriptor, if it has one).
 pub fn is_media_text(text: &str) -> bool {
     ["📷", "🎬", "🎤", "🎵", "📄", "Sticker"].iter().any(|p| text.starts_with(p))
+}
+
+/// Whether a message is a line of the app's own (see `Store::service`).
+pub fn is_service(m: &Msg) -> bool {
+    m.id.starts_with("svc-")
 }
 
 /// A JID's part before the `@`: the number, for a person.
@@ -166,7 +173,7 @@ impl Chat {
         let unread = f.next()?.parse().ok()?;
         let flags: u8 = f.next()?.parse().ok()?;
         let last = unescape(f.next()?);
-        Some(Chat { id, name, group: flags & 1 != 0, time, last, unread, pinned: flags & 2 != 0, muted: flags & 4 != 0, archived: flags & 8 != 0 })
+        Some(Chat { id, name, group: flags & 1 != 0, time, last, unread, pinned: flags & 2 != 0, muted: flags & 4 != 0, archived: flags & 8 != 0, members: 0 })
     }
 }
 
@@ -187,6 +194,8 @@ pub struct Store {
     pins: HashMap<String, String>,
     /// When a chat's silence ends, seconds (`MAX` for ever).
     mutes: HashMap<String, String>,
+    /// How many members each group has.
+    members: HashMap<String, String>,
     /// Message ids seen, per chat whose file was read.
     seen: HashMap<String, HashSet<String>>,
     /// The ids whose line carries media, per chat whose file was read.
@@ -256,8 +265,9 @@ impl Store {
                 .collect()
         };
         let (names, saved, titles, lids, ends, pins, mutes) = (pairs("names"), pairs("saved"), pairs("titles"), pairs("lids"), pairs("ends"), pairs("pins"), pairs("mutes"));
+        let members = pairs("members");
         let pns = lids.iter().map(|(l, p)| (p.clone(), l.clone())).collect();
-        Ok(Store { dir: dir.to_path_buf(), chats, names, saved, titles, lids, pns, ends, pins, mutes, seen: HashMap::new(), with_media: HashMap::new(), upgrades: 0, dirty: false, unsynced: HashSet::new(), created: false })
+        Ok(Store { dir: dir.to_path_buf(), chats, names, saved, titles, lids, pns, ends, pins, mutes, members, seen: HashMap::new(), with_media: HashMap::new(), upgrades: 0, dirty: false, unsynced: HashSet::new(), created: false })
     }
 
     fn file(&self, chat: &str) -> PathBuf {
@@ -335,6 +345,27 @@ impl Store {
     /// What the person calls themselves.
     pub fn set_name(&mut self, jid: &str, name: &str) {
         self.put(0, jid, name);
+    }
+
+    /// How many members a group has.
+    pub fn set_members(&mut self, jid: &str, n: usize) {
+        if self.members.get(jid).map(String::as_str) != Some(n.to_string().as_str()) {
+            self.members.insert(jid.to_string(), n.to_string());
+            self.dirty = true;
+        }
+    }
+
+    /// How many members a group has, if told.
+    pub fn members(&self, jid: &str) -> Option<usize> {
+        self.members.get(jid).and_then(|n| n.parse().ok())
+    }
+
+    /// A line the app says (a group was created, someone was added or left):
+    /// a message of no one, with an id that makes it the same line when the
+    /// notification comes again. False if it was there already.
+    pub fn service(&mut self, chat: &str, key: &str, text: &str, time: i64) -> std::io::Result<bool> {
+        let m = Msg { id: format!("svc-{key}"), chat: chat.to_string(), from: String::new(), name: String::new(), text: text.to_string(), time, mine: false, media: String::new(), reply: String::new() };
+        self.add(&m, false)
     }
 
     /// The phone's word on the end of a chat's history.
@@ -452,6 +483,7 @@ impl Store {
         let pin = |id: &str| self.pins.get(id).and_then(|t| t.parse::<i64>().ok()).unwrap_or(0);
         let mut v: Vec<Chat> = self.chats.values().cloned().collect();
         for c in &mut v {
+            c.members = self.members.get(&c.id).and_then(|n| n.parse().ok()).unwrap_or(0);
             // A silence that ran out is over.
             if c.muted {
                 c.muted = self.mutes.get(&c.id).and_then(|t| t.parse::<i64>().ok()).is_none_or(|end| end > now);
@@ -679,7 +711,8 @@ impl Store {
         write_private(&self.dir.join("lids"), &pairs(&self.lids))?;
         write_private(&self.dir.join("ends"), &pairs(&self.ends))?;
         write_private(&self.dir.join("pins"), &pairs(&self.pins))?;
-        write_private(&self.dir.join("mutes"), &pairs(&self.mutes))
+        write_private(&self.dir.join("mutes"), &pairs(&self.mutes))?;
+        write_private(&self.dir.join("members"), &pairs(&self.members))
     }
 }
 

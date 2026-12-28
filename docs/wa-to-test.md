@@ -41,6 +41,8 @@ Sending was checked on the real account on 2026-12-17 (the log showed verdict No
 
 25. Scroll the chat list far past the open chat with the wheel or touchpad: it stays where you put it (it only follows when you change the selection with the arrows or open a chat). Scroll back in a chat: older messages appear from our disk without any triangle; at the very top a green line offers to ask the phone, and says the result.
 
+26. Create a group on the phone (or have someone add you to one): the chat appears in the list at once, with a line "… ha creato il gruppo «…»" / "… ti ha aggiunto" and, a moment later, its name and member count; renaming it, adding or removing members, leaving it add lines. A group you are in that has no chat yet appears after Ctrl+Shift+R.
+
 If something does not work, `journalctl -t davide-wa` says what was asked, what the governor and the library answered and how long it took (no message texts).
 
 Known gaps: media (shown as 📷 Foto, 🎤 Messaggio vocale…), replies, reactions, voice, calls, group members, notifications, the profile pictures.

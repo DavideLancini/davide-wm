@@ -53,9 +53,11 @@ sends to the rest.
 * `note_rejected_account`: a `warn` that names the account only as
   `lid:…123 device 0` (server, last three digits, device), the code and text,
   whether the account is a LID or a PN, whether a LID/PN mapping is known for
-  it, and the age of its cached device list; and the account's device-list
-  cache entry is invalidated, so the next send asks the server again from a
-  fresh usync instead of trusting what produced the refusal.
+  it, and the age of its cached device list. The device cache is not touched
+  there: invalidating inside the refresh makes the refresh itself fail as
+  "device registry kept changing while a group refresh was in flight" (seen on
+  the first version of this change); the account is asked again by the next
+  refresh.
 * A strict refresh (a DM, which has nobody else to send to) still fails.
 
 ## Tests

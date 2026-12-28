@@ -133,6 +133,34 @@ fn permit(gov: &Mutex<Governor>, kind: Kind) -> bool {
     verdict == Verdict::Now
 }
 
+/// A group the account was just put in: its name and its members, asked once
+/// (quietly, at the Lookup budget's pace).
+async fn fill_group(client: Arc<Client>, store: Arc<Mutex<Store>>, gov: Arc<Mutex<Governor>>, out: Arc<Out>, jid: Jid) {
+    ask_quietly(&gov, Kind::Lookup).await;
+    let t = Instant::now();
+    let chat = jid.to_string();
+    match tokio::time::timeout(CALL_LIMIT, client.groups().fetch_metadata(&jid)).await {
+        Ok(Ok(meta)) => {
+            note!("group {chat}: {} members, {} ms", meta.participants.len(), t.elapsed().as_millis());
+            let mut s = store.lock().unwrap();
+            if let Some(subject) = meta.subject.filter(|s| !s.is_empty()) {
+                s.set_title(&chat, &subject);
+            }
+            s.set_members(&chat, meta.participants.len());
+            if let Some(created) = meta.creation_time {
+                let c = s.chat_mut(&chat);
+                c.time = c.time.max(created as i64);
+            }
+            flush(&mut s);
+            let chats = s.chats();
+            drop(s);
+            out.send(Event::Chats(chats));
+        }
+        Ok(Err(e)) => note!("group {chat}: info not got: {e} ({e:?})"),
+        Err(_) => note!("group {chat}: info did not answer"),
+    }
+}
+
 /// Waits for the governor's leave to make a call of `kind` without telling
 /// the window (for what the person did not ask for).
 async fn ask_quietly(gov: &Mutex<Governor>, kind: Kind) {
@@ -578,6 +606,145 @@ impl Cmd {
             Cmd::LogOut => "LogOut".into(),
         }
     }
+}
+
+/// What a group notification did to our store.
+#[derive(Debug, Default, PartialEq)]
+pub struct GroupChange {
+    pub chat: String,
+    /// The lines said in the chat (new ones only).
+    pub lines: Vec<Msg>,
+    /// The chat is new and its name is not known yet: to be asked once.
+    pub needs_info: bool,
+    pub changed: bool,
+}
+
+fn attr_of(node: &whatsapp_rust::wacore_binary::Node, key: &str) -> Option<String> {
+    use whatsapp_rust::wacore_binary::node::NodeValue;
+    node.attrs.0.iter().find(|(k, _)| k == key).map(|(_, v)| match v {
+        NodeValue::String(s) => s.to_string(),
+        NodeValue::Jid(j) => j.to_string(),
+    })
+}
+
+/// A group notification, taken into the store: a group the account is in
+/// exists as a chat from the moment it is created (or the account added), not
+/// from its first message; renames, additions, removals and promotions are
+/// lines in it. `me` are the account's own user parts (number and LID).
+pub fn apply_group_update(store: &mut Store, u: &whatsapp_rust::types::events::GroupUpdate, me: &[String]) -> GroupChange {
+    use whatsapp_rust::wacore::stanza::groups::GroupNotificationAction as A;
+    let chat = u.group_jid.to_string();
+    let mut out = GroupChange { chat: chat.clone(), ..Default::default() };
+    let time = u.timestamp.as_secs() as i64;
+    let is_me = |j: &str| me.iter().any(|m| !m.is_empty() && store::user_of(j) == m);
+    let name = |store: &Store, j: &str| if is_me(j) { "tu".to_string() } else { store.display(j, "") };
+    let actor_jid = u.participant.as_ref().map(ToString::to_string).or_else(|| u.participant_pn.as_ref().map(ToString::to_string));
+    let actor = actor_jid.as_deref().map(|j| name(store, j));
+    let by_me = actor_jid.as_deref().is_some_and(is_me);
+    let known = store.chat(&chat).is_some();
+    let key = format!("{chat}-{}-{}", u.notification_id.clone().unwrap_or_else(|| time.to_string()), u.action_index);
+    let list = |store: &Store, ps: &[whatsapp_rust::wacore::stanza::groups::GroupParticipantInfo]| ps.iter().map(|p| name(store, &p.jid.to_string())).collect::<Vec<_>>().join(", ");
+    let mut say = |store: &mut Store, out: &mut GroupChange, text: String| {
+        if store.service(&chat, &key, &text, time).unwrap_or(false) {
+            out.lines.push(Msg { id: format!("svc-{key}"), chat: chat.clone(), text, time, ..Default::default() });
+        }
+        out.changed = true;
+    };
+    match &*u.action {
+        A::Create { raw, .. } => {
+            let group = raw.get_optional_child("group").unwrap_or(raw);
+            let subject = attr_of(group, "subject").unwrap_or_default();
+            let creation = attr_of(group, "creation").and_then(|c| c.parse::<i64>().ok()).unwrap_or(time);
+            let members = group.get_children_by_tag("participant").count();
+            let chat_entry = store.chat_mut(&chat);
+            chat_entry.group = true;
+            chat_entry.time = chat_entry.time.max(creation);
+            if !subject.is_empty() {
+                store.set_title(&chat, &subject);
+            }
+            if members > 0 {
+                store.set_members(&chat, members);
+            }
+            out.needs_info = subject.is_empty();
+            let text = match (&actor, by_me, subject.is_empty()) {
+                (_, true, false) => format!("Hai creato il gruppo «{subject}»"),
+                (_, true, true) => "Hai creato il gruppo".to_string(),
+                (Some(a), _, false) => format!("{a} ha creato il gruppo «{subject}»"),
+                (Some(a), _, true) => format!("{a} ha creato il gruppo"),
+                (None, _, false) => format!("Gruppo «{subject}» creato"),
+                (None, _, true) => "Gruppo creato".to_string(),
+            };
+            say(store, &mut out, text);
+        }
+        A::Add { participants, .. } => {
+            let added_me = participants.iter().any(|p| is_me(&p.jid.to_string()) || p.phone_number.as_ref().is_some_and(|n| is_me(&n.to_string())));
+            if !known && !added_me {
+                return out;
+            }
+            if !known {
+                store.chat_mut(&chat).group = true;
+                out.needs_info = true;
+            }
+            let text = if added_me {
+                match (&actor, by_me) {
+                    (Some(a), false) => format!("{a} ti ha aggiunto"),
+                    _ => "Sei stato aggiunto al gruppo".to_string(),
+                }
+            } else {
+                match (&actor, by_me) {
+                    (_, true) => format!("Hai aggiunto {}", list(store, participants)),
+                    (Some(a), _) => format!("{a} ha aggiunto {}", list(store, participants)),
+                    (None, _) => format!("{} è stato aggiunto", list(store, participants)),
+                }
+            };
+            let n = store.members(&chat).map(|n| n + participants.len());
+            if let Some(n) = n {
+                store.set_members(&chat, n);
+            }
+            say(store, &mut out, text);
+        }
+        A::Remove { participants, .. } if known => {
+            let me_out = participants.iter().any(|p| is_me(&p.jid.to_string()));
+            let left = actor_jid.as_deref().is_some_and(|a| participants.iter().all(|p| store::user_of(&p.jid.to_string()) == store::user_of(a)));
+            let text = if me_out && left {
+                "Hai lasciato il gruppo".to_string()
+            } else if me_out {
+                "Sei stato rimosso dal gruppo".to_string()
+            } else if left {
+                format!("{} ha lasciato il gruppo", list(store, participants))
+            } else if by_me {
+                format!("Hai rimosso {}", list(store, participants))
+            } else {
+                match &actor {
+                    Some(a) => format!("{a} ha rimosso {}", list(store, participants)),
+                    None => format!("{} è stato rimosso", list(store, participants)),
+                }
+            };
+            if let Some(n) = store.members(&chat) {
+                store.set_members(&chat, n.saturating_sub(participants.len()));
+            }
+            say(store, &mut out, text);
+        }
+        A::Subject { subject, .. } if known => {
+            store.set_title(&chat, subject);
+            let text = match (&actor, by_me) {
+                (_, true) => format!("Hai cambiato il nome del gruppo in «{subject}»"),
+                (Some(a), _) => format!("{a} ha cambiato il nome del gruppo in «{subject}»"),
+                (None, _) => format!("Il nome del gruppo è ora «{subject}»"),
+            };
+            say(store, &mut out, text);
+        }
+        A::Promote { participants, .. } if known => {
+            let text = format!("{} {} amministratore", if by_me { "Hai reso".to_string() } else { actor.clone().map_or("È stato reso".to_string(), |a| format!("{a} ha reso")) }, list(store, participants));
+            say(store, &mut out, text);
+        }
+        A::Demote { participants, .. } if known => {
+            let text = format!("{} {} dagli amministratori", if by_me { "Hai tolto".to_string() } else { actor.clone().map_or("È stato tolto".to_string(), |a| format!("{a} ha tolto")) }, list(store, participants));
+            say(store, &mut out, text);
+        }
+        _ => {}
+    }
+    out
 }
 
 /// What can be done to a message.
@@ -1400,7 +1567,7 @@ async fn run(dir: PathBuf, mut cmds: UnboundedReceiver<Cmd>, out: Out) {
         // keeps 256 events waiting and throws the newest away, and a history
         // is thousands of events.
         .with_event_delivery(EventDelivery::Ordered { capacity: 1 << 16 })
-        .on_event(move |ev, _client| {
+        .on_event(move |ev, client| {
             let (sink, store, gov) = (sink.clone(), kept.clone(), limits.clone());
             async move {
                 note!("library event: {:?}", ev.kind());
@@ -1482,6 +1649,27 @@ async fn run(dir: PathBuf, mut cmds: UnboundedReceiver<Cmd>, out: Out) {
                     }
                     Wa::DeleteChatUpdate(u) => note!("delete chat update (our copy of the messages is kept), full sync {}", u.from_full_sync),
                     Wa::ClearChatUpdate(u) => note!("clear chat update (our copy of the messages is kept), full sync {}", u.from_full_sync),
+                    Wa::GroupUpdate(u) => {
+                        let me: Vec<String> = [client.pn(), client.lid()].into_iter().flatten().map(|j| j.user.to_string()).collect();
+                        let mut s = store.lock().unwrap();
+                        let change = apply_group_update(&mut s, u, &me);
+                        if change.changed {
+                            note!("group update in {}: {} lines, needs info {}", change.chat, change.lines.len(), change.needs_info);
+                            flush(&mut s);
+                            let _ = s.sync();
+                            let chats = s.chats();
+                            drop(s);
+                            for m in change.lines {
+                                sink.send(Event::Message(m));
+                            }
+                            sink.send(Event::Chats(chats));
+                            if change.needs_info {
+                                if let Ok(jid) = change.chat.parse::<Jid>() {
+                                    tokio::spawn(fill_group(client.clone(), store.clone(), gov.clone(), sink.clone(), jid));
+                                }
+                            }
+                        }
+                    }
                     Wa::Receipt(r) => {
                         let level = match r.r#type {
                             whatsapp_rust::types::presence::ReceiptType::Delivered => 2,
@@ -1852,6 +2040,30 @@ async fn handle(cmd: Cmd, client: Arc<Client>, store: Arc<Mutex<Store>>, gov: Ar
                 return out.send(Event::Notice(format!("risincronizzazione: {reason}")));
             }
             use whatsapp_rust::{AppStateResyncMode, WAPatchName};
+            // The groups the account is in that we hold no chat for (one request).
+            match call("list_participating", "", client.groups().list_participating()).await {
+                Ok(groups) => {
+                    let mut s = store.lock().unwrap();
+                    let mut added = 0;
+                    for g in groups {
+                        let id = g.id.to_string();
+                        if s.chat(&id).is_none() {
+                            s.chat_mut(&id).group = true;
+                            added += 1;
+                        }
+                        if let Some(subject) = g.subject.filter(|n| !n.is_empty()) {
+                            s.set_title(&id, &subject);
+                        }
+                        if let Some(n) = g.participant_count {
+                            s.set_members(&id, n as usize);
+                        }
+                    }
+                    note!("groups: {added} chats made for groups with no chat");
+                    flush(&mut s);
+                    out.send(Event::Chats(s.chats()));
+                }
+                Err(e) => note!("groups: list not got: {e}"),
+            }
             match call("resync_app_state", "", client.resync_app_state([WAPatchName::Regular, WAPatchName::CriticalUnblockLow], AppStateResyncMode::Snapshot)).await {
                 Ok(report) => note!("resync: synced {:?}, not synced {:?}", report.synced, report.unsynced().collect::<Vec<_>>()),
                 Err(e) => {
@@ -1899,6 +2111,65 @@ async fn allow(gov: &Mutex<Governor>, kind: Kind, wait: bool, out: &Out) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn update(group: &str, actor: Option<&str>, action: whatsapp_rust::wacore::stanza::groups::GroupNotificationAction) -> whatsapp_rust::types::events::GroupUpdate {
+        update_n("N1", group, actor, action)
+    }
+
+    fn update_n(nid: &str, group: &str, actor: Option<&str>, action: whatsapp_rust::wacore::stanza::groups::GroupNotificationAction) -> whatsapp_rust::types::events::GroupUpdate {
+        let at = whatsapp_rust::wacore::time::from_secs(1_800_000_000).unwrap();
+        let base = whatsapp_rust::types::events::GroupUpdate::builder().group_jid(group.parse().unwrap()).notification_id(nid.to_string()).timestamp(at).is_lid_addressing_mode(false).action(Box::new(action));
+        match actor {
+            Some(a) => base.participant(a.parse().unwrap()).build(),
+            None => base.build(),
+        }
+    }
+
+    #[test]
+    fn a_group_created_or_joined_is_a_chat_at_once_and_its_changes_are_lines() {
+        use whatsapp_rust::wacore::stanza::groups::{GroupNotificationAction as A, GroupParticipantInfo};
+        use whatsapp_rust::wacore_binary::builder::NodeBuilder;
+        let d = std::env::temp_dir().join(format!("wa-group-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let mut s = Store::open(&d).unwrap();
+        let me = vec!["39111".to_string()];
+        let group = "120363000000000001@g.us";
+        s.set_saved("39222@s.whatsapp.net", "Anna");
+        let raw = NodeBuilder::new("create")
+            .children([NodeBuilder::new("group")
+                .attr("id", "120363000000000001")
+                .attr("subject", "Gita")
+                .attr("creation", "1799999000")
+                .children([NodeBuilder::new("participant").attr("jid", "39111@s.whatsapp.net").build(), NodeBuilder::new("participant").attr("jid", "39222@s.whatsapp.net").build()])
+                .build()])
+            .build();
+        let change = apply_group_update(&mut s, &update(group, Some("39222@s.whatsapp.net"), A::create().raw(raw).build()), &me);
+        let c = s.chat(group).expect("the chat exists before any message");
+        assert_eq!((c.name.as_str(), c.group, c.time, c.last.as_str()), ("Gita", true, 1_800_000_000, "Anna ha creato il gruppo «Gita»"));
+        assert_eq!(s.chats().iter().find(|c| c.id == group).unwrap().members, 2);
+        assert_eq!(change.lines.len(), 1);
+        assert!(!change.needs_info);
+        // The same notification again is the same line.
+        let raw = NodeBuilder::new("create").children([NodeBuilder::new("group").attr("subject", "Gita").build()]).build();
+        assert!(apply_group_update(&mut s, &update(group, Some("39222@s.whatsapp.net"), A::create().raw(raw).build()), &me).lines.is_empty());
+        // A rename, a member added, a member who leaves.
+        let renamed = apply_group_update(&mut s, &update_n("N2", group, Some("39222@s.whatsapp.net"), A::subject().subject("Gita 2".to_string()).build()), &me);
+        assert_eq!(s.chat(group).unwrap().name, "Gita 2");
+        assert_eq!(renamed.lines[0].text, "Anna ha cambiato il nome del gruppo in «Gita 2»");
+        let one = |jid: &str| vec![GroupParticipantInfo::builder().jid(jid.parse().unwrap()).build()];
+        let left = apply_group_update(&mut s, &update_n("N3", group, Some("39333@s.whatsapp.net"), A::remove().participants(one("39333@s.whatsapp.net")).build()), &me);
+        assert!(left.lines[0].text.ends_with("ha lasciato il gruppo"), "{}", left.lines[0].text);
+        // The account added to a group it had no chat for: a chat, a line, the name to be asked.
+        let other = "120363000000000002@g.us";
+        let added = apply_group_update(&mut s, &update_n("N4", other, Some("39222@s.whatsapp.net"), A::add().participants(one("39111@s.whatsapp.net")).build()), &me);
+        assert!(s.chat(other).is_some() && added.needs_info);
+        assert_eq!(added.lines[0].text, "Anna ti ha aggiunto");
+        // News of a group we hold no chat for, that does not name the account, makes none.
+        let stranger = "120363000000000003@g.us";
+        let none = apply_group_update(&mut s, &update(stranger, None, A::subject().subject("x".to_string()).build()), &me);
+        assert!(s.chat(stranger).is_none() && none.lines.is_empty());
+        let _ = std::fs::remove_dir_all(d);
+    }
 
     /// An unpaired session reaches WhatsApp and is given a QR code to scan.
     /// Needs the network and touches no account (a fresh store): run with

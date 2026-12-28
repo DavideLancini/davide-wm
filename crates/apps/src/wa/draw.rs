@@ -151,6 +151,12 @@ pub fn rows(msgs: &[Msg], ctx: &Ctx, group: bool, cols: usize, cell @ (cw, ch): 
             let width = cells(&text) + 2;
             out.push(Row { mine: false, msg: mi, left: cols.saturating_sub(width) / 2, width, text, start: None, name: None, sender: None, first: true, last: true, time: None, day: true, pic: None, voice: None, read: false, load: false });
         }
+        // What the app says (a group was made, someone left): a line of its own.
+        if ::wa::store::is_service(m) {
+            let width = cells(&m.text).min(cols.saturating_sub(4)) + 2;
+            out.push(Row { mine: false, msg: mi, left: cols.saturating_sub(width) / 2, width, text: m.text.clone(), start: None, name: None, sender: None, first: true, last: true, time: None, day: true, pic: None, voice: None, read: false, load: false });
+            continue;
+        }
         let name = (group && !m.mine).then(|| {
             let n = if m.name.is_empty() { super::name_of(&m.from) } else { m.name.clone() };
             (n, person(&m.from))
@@ -485,7 +491,7 @@ fn draw_body(c: &mut Canvas, g: &mut Glyphs, wa: &Wa, size: (i32, i32), focused:
         Focus::Filter => "↑↓ scegli · Invio apri · Esc",
         Focus::Composer => "",
     };
-    let status = open.map_or_else(String::new, |c| if c.group { "gruppo".to_string() } else { super::name_of(&c.id) });
+    let status = open.map_or_else(String::new, |c| if c.group { if c.members > 0 { format!("gruppo · {} partecipanti", c.members) } else { "gruppo".to_string() } } else { super::name_of(&c.id) });
     let nowi = std::time::Instant::now();
     let live = open.and_then(|c| {
         if wa.typing_in.get(&c.id).is_some_and(|t| *t > nowi) {

@@ -2301,6 +2301,16 @@ mod tests {
     }
 
     #[test]
+    fn a_service_line_is_a_centred_pill_not_a_bubble() {
+        let mut m = msg("svc-1", "g@g.us", "", "", 1_764_590_400, "Anna ha creato il gruppo «Gita»", false);
+        m.id = "svc-1".into();
+        let w = Wa::default();
+        let rows = draw::rows(&[m], &w.ctx(), true, 60, (12, 24));
+        assert_eq!(rows.len(), 2, "the day and the line");
+        assert!(rows[1].day && rows[1].sender.is_none() && rows[1].text.starts_with("Anna ha creato"));
+    }
+
+    #[test]
     fn rows_show_at_a_pixel_offset_with_the_edge_rows_partly() {
         let view = (0, 100, 200, 100);
         // At rest: the last four rows of ten, 25 px each.

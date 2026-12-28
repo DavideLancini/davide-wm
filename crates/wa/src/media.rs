@@ -42,7 +42,13 @@ pub struct Info {
 
 /// A JPEG as RGBA, at most `max` pixels on a side (halved until it is).
 pub fn jpeg_rgba(data: &[u8], max: usize) -> Option<(u32, u32, Vec<u8>)> {
-    let mut img = jpeg::decode(data).ok()?;
+    let mut img = jpeg::decode(data)
+        .inspect_err(|e| {
+            if data.starts_with(&[0xff, 0xd8]) {
+                log::warn!(target: "wa", "JPEG of {} bytes not decoded: {e}", data.len());
+            }
+        })
+        .ok()?;
     while img.width > max || img.height > max {
         img = jpeg::halve(&img);
     }
