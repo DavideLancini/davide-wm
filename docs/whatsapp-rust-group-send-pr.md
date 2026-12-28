@@ -1,12 +1,14 @@
 # whatsapp-rust: a refused pre-key bundle for one group member must not fail the group send
 
 Text of a pull request for `oxidezap/whatsapp-rust`, written while fixing wa
-(not opened). The change is in `~/6Local/wa-lib-0.8` (branch
+(not opened). The change is in `~/0Projects/wa-lib-0.8` (branch
 `fix/group-send-skips-rejected-account`, on the 0.8.0 sources, which is what
-wa runs) and the same hunk applies to `main` (0.9) at `src/usync.rs`
-(`is_group_identity_rejection`, `prepare_device_list_identity`), where the code
-is unchanged; the PR branch on `main` is `~/6Local/wa-lib`, branch
-`fix/group-send-skips-rejected-account`.
+wa runs; its diff is `docs/whatsapp-rust-group-send.patch`) and the same hunks
+apply to `main` (0.9) at `src/usync.rs` (`is_group_identity_rejection`,
+`prepare_device_list_identity`, where the code is the same but for
+`mode.is_group()`); a branch on a clone of `main` had the hunks applied, it was
+lost with the scratch directory it lived in: re-apply the patch with
+`git apply -C1 --reject` and the one hunk by hand.
 
 ## Title
 

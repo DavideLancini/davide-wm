@@ -1,0 +1,178 @@
+diff --git a/src/usync.rs b/src/usync.rs
+index 73340e8..c4d4eee 100644
+--- a/src/usync.rs
++++ b/src/usync.rs
+@@ -495,13 +495,34 @@ pub(crate) enum AdvBootstrapPersistenceError {
+     Persistence(#[from] AdvIdentityPersistenceError),
+ }
+ 
++/// Server codes that answer for one account's pre-key bundle request: the
++/// request was refused as malformed for it (400), the account is not found
++/// (404) or no longer registered (406).
++const ACCOUNT_REFUSED_CODES: [u16; 3] = [400, 404, 406];
++
+ fn is_group_identity_rejection(error: &crate::prekeys::AdvBootstrapError) -> bool {
+     use crate::error::ErrorChainExt;
+ 
+     error.sources().any(|cause| {
+         cause.is::<DeviceListIdentityConflict>()
+             || cause.is::<crate::prekeys::AdvPrimaryBundleError>()
+-    })
++    }) || error
++        .server_rejection()
++        .is_some_and(|refusal| ACCOUNT_REFUSED_CODES.contains(&refusal.code))
++}
++
++/// `lid:…123 device 0`: enough to tell which account without naming it.
++fn redacted_account(jid: &Jid) -> String {
++    let tail: String = jid
++        .user
++        .chars()
++        .rev()
++        .take(3)
++        .collect::<Vec<_>>()
++        .into_iter()
++        .rev()
++        .collect();
++    format!("{}:…{} device {}", jid.server.as_str(), tail, jid.device)
+ }
+ 
+ #[derive(Clone, Copy, Default)]
+@@ -2679,6 +2700,52 @@ impl Client {
+             .await
+     }
+ 
++    /// One group member's account could not be admitted (the server refused
++    /// its pre-key bundle, or the bundle does not verify): the group message
++    /// goes to everybody else, as WA Web's does. Says which account, in a form
++    /// that does not name it, and, if the server refused it, forgets what was cached for it so
++    /// that the next send asks the server again from a fresh device list.
++    async fn note_rejected_account(&self, user: &Jid, error: &crate::prekeys::AdvBootstrapError) {
++        use crate::error::ErrorChainExt;
++
++        let mapped = if user.is_lid() {
++            self.lid_pn_cache.get_phone_number(&user.user).await.is_some()
++        } else {
++            self.lid_pn_cache.get_current_lid(&user.user).await.is_some()
++        };
++        let age = self
++            .load_device_records_batch(&[user])
++            .await
++            .into_iter()
++            .next()
++            .flatten()
++            .map(|record| {
++                self.runtime
++                    .wall_time_millis()
++                    .saturating_div(1000)
++                    .saturating_sub(record.timestamp)
++            });
++        log::warn!(
++            "group send: account {} skipped, its pre-key bundle was refused ({}); {} form, {} known {} mapping, device list {}",
++            redacted_account(user),
++            error
++                .server_rejection()
++                .map_or_else(|| "bundle rejected".to_string(), |refusal| format!(
++                    "code {} {}",
++                    refusal.code, refusal.text
++                )),
++            if user.is_lid() { "lid" } else if user.is_pn() { "pn" } else { "other" },
++            if mapped { "a" } else { "no" },
++            if user.is_lid() { "lid-to-pn" } else { "pn-to-lid" },
++            age.map_or_else(|| "not cached".to_string(), |s| format!("{s} s old")),
++        );
++        // A refusal by the server says what was cached for the account is not
++        // to be trusted; an identity conflict keeps its devices as they are.
++        if error.server_rejection().is_some() {
++            self.invalidate_device_cache(&user.user).await;
++        }
++    }
++
+     async fn prepare_device_list_identity(
+         &self,
+         user: Jid,
+@@ -2703,10 +2770,20 @@ impl Client {
+                 if mode == DeviceListApplyMode::GroupRefresh
+                     && is_group_identity_rejection(&error) =>
+             {
++                self.note_rejected_account(&user, &error).await;
+                 PreparedAccountIdentity::Rejected
+             }
+             Err(crate::prekeys::AdvBootstrapError::Conflict(error)) => return Err(error.into()),
+-            Err(error) => return Err(error.into()),
++            Err(error) => {
++                // What fails a refresh names the account, redacted: a failure
++                // that ends a send must say whose pre-key request it was.
++                log::error!(
++                    "device list refresh ({}): account {} could not be admitted: {error}",
++                    if mode == DeviceListApplyMode::GroupRefresh { "group" } else { "single" },
++                    redacted_account(&user),
++                );
++                return Err(error.into());
++            }
+         };
+         Ok((user, prepared))
+     }
+@@ -3481,6 +3558,62 @@ mod tests {
+     use wacore::store::traits::{DeviceInfo, DeviceListRecord};
+     use wacore::types::jid::JidExt;
+ 
++    /// The server refusing one account's pre-key bundle (400, 404, 406) is a
++    /// rejection of that account, like a bundle that does not verify; a refusal
++    /// that says nothing of the account (a 429, a 5xx), a dropped connection
++    /// and storage errors are not.
++    #[test]
++    fn a_server_refusal_of_one_account_is_a_group_identity_rejection() {
++        use crate::prekeys::{AdvBootstrapError, AdvIdentityQueryError};
++        use crate::test_utils::server_error_iq;
++
++        let refused = |code: u16, text: &str| {
++            AdvBootstrapError::Query(AdvIdentityQueryError::Iq(Box::new(server_error_iq(code, text, None, None))))
++        };
++        for code in [400, 404, 406] {
++            assert!(is_group_identity_rejection(&refused(code, "refused")), "{code}");
++        }
++        for code in [429, 500, 503] {
++            assert!(!is_group_identity_rejection(&refused(code, "busy")), "{code}");
++        }
++        assert!(!is_group_identity_rejection(&AdvBootstrapError::ConnectionClosed));
++        assert!(!is_group_identity_rejection(&AdvBootstrapError::Shared(std::sync::Arc::new(AdvBootstrapError::ScopeChanged))));
++        assert!(is_group_identity_rejection(&AdvBootstrapError::Shared(std::sync::Arc::new(refused(400, "bad-request")))));
++    }
++
++    /// The group-send failure: the server answers `<error code=400
++    /// bad-request>` to the pre-key request of one member's account. In a
++    /// group refresh that member is skipped (the message goes to the others);
++    /// in a strict refresh, which has nobody else to send to, it still fails.
++    #[tokio::test]
++    async fn a_bad_request_for_one_members_pre_key_bundle_skips_only_that_member() {
++        use crate::test_utils::{answer_iq, create_iq_test_client, decode_sent_iq};
++        use wacore_binary::builder::NodeBuilder;
++
++        for (mode, skipped) in [(DeviceListApplyMode::GroupRefresh, true), (DeviceListApplyMode::StrictRefresh, false)] {
++            let (client, transport) = create_iq_test_client().await;
++            let member = Jid::lid("100000012345678");
++            let c = client.clone();
++            let m = member.clone();
++            let task = tokio::spawn(async move { c.prepare_device_list_identity(m, mode).await });
++            // The request: a pre-key fetch for that one account.
++            let sent = decode_sent_iq(&transport, 0).await;
++            assert_eq!(sent.get().get_attr("xmlns").unwrap().as_str(), "encrypt");
++            let id = sent.get().get_attr("id").unwrap().to_string();
++            let refusal = NodeBuilder::new("iq")
++                .attr("type", "error")
++                .children([NodeBuilder::new("error").attr("code", "400").attr("text", "bad-request").build()])
++                .build();
++            answer_iq(&client, &id, &refusal).await;
++            let outcome = task.await.unwrap();
++            match (skipped, outcome) {
++                (true, Ok((user, PreparedAccountIdentity::Rejected))) => assert_eq!(user, member),
++                (false, Err(_)) => {}
++                (_, other) => panic!("wrong outcome for {}: {:?}", skipped, other.map(|(u, _)| u)),
++            }
++        }
++    }
++
+     #[test]
+     fn group_identity_rejection_includes_shared_invalid_bundles_but_not_storage_errors() {
+         use crate::error::ErrorChainExt;
