@@ -532,7 +532,7 @@ fn draw_body(c: &mut Canvas, g: &mut Glyphs, wa: &Wa, size: (i32, i32), focused:
     let spans = wa.sel_spans();
     let off = wa.scroll.pos().round() as i32;
     let in_view = visible_rows(all.len(), l.view, ch, off);
-    let mut inside = |c: &mut Canvas, g: &mut Glyphs| {
+    let inside = |c: &mut Canvas, g: &mut Glyphs| {
     for &(k, y) in &in_view {
         let r = &all[k];
         let x = vx + r.left as i32 * cw;
