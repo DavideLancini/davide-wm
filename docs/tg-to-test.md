@@ -132,3 +132,10 @@ the real clients accept them is what this checks. If something fails, note at wh
 - [ ] Scrolling to the top loads older messages without the view jumping; a new message arrives at the bottom: the view follows if it was at the bottom, stays where it was if scrolled up.
 - [ ] Clicks, the right-button menu and text selection by dragging land on the right row while it glides and when it stops half a row up; dragging past the edge scrolls.
 - [ ] While scrolling the compositor does not use much CPU (look at `top`).
+
+## Copying attachments (2026-12-29)
+
+- [ ] Select a stretch with text, a photo, a PDF and a voice note and press Ctrl+C: pasted in a terminal or editor, the text is as before and each attachment is an absolute path under its "Mittente, hh:mm" line; the files exist there (the photo is the full picture).
+- [ ] "Seleziona" on a photo then Ctrl+C: its path alone; pasting in the file manager (Ctrl+V) takes the file.
+- [ ] Attachments not yet downloaded show "scarico N file…" in the header; Esc cancels (nothing opens, nothing copied).
+- [ ] With the network off, the copy still ends, with `[non scaricato: nome]` where the file would be, and the error in the header.

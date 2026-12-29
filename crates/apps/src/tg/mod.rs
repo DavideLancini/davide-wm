@@ -567,8 +567,20 @@ impl Client<Tg> {
                 }
                 t.set_step(Step::Ready(name));
             }
-            Event::Error(e) => t.error = Some(e),
+            Event::Error(e) => {
+                let copy = t.chats.copy_progress(None, Err(e.clone()));
+                t.error = Some(e);
+                if let Some(r) = copy {
+                    self.tg_react(0, r);
+                }
+            }
             Event::Downloaded { chat, id, path } => {
+                if t.chats.dropped.remove(&(chat, id)) {
+                    return;
+                }
+                if let Some(r) = t.chats.copy_progress(Some((chat, id)), Ok(path.clone())) {
+                    return self.tg_react(0, r);
+                }
                 let follow = t.chats.follow.remove(&(chat, id));
                 if t.chats.take_loading(chat, id, &path) {
                     return self.tg_play(PlayCmd::Play(path));
@@ -638,7 +650,10 @@ impl Client<Tg> {
             self.tg_send(cmd);
         }
         if let Some(t) = r.copy {
-            self.set_text_clipboard(t);
+            match r.uris {
+                Some(u) => self.set_files_clipboard(t, u.into_bytes()),
+                None => self.set_text_clipboard(t),
+            }
         }
         if let Some((mime, data)) = r.image {
             self.set_blob_clipboard(&[mime], data);

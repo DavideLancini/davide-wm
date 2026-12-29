@@ -144,6 +144,21 @@ pub struct Sel {
     pub head: (i32, usize),
 }
 
+/// A piece of what a copy holds: text, or an attachment (copied as its path).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Piece {
+    Text(String),
+    File { chat: ChatId, id: i32, name: String },
+}
+
+/// A copy waiting for its attachments to be on disk, one download at a time.
+pub struct CopyJob {
+    /// Per message: the sender-and-time line (across several), what it holds.
+    blocks: Vec<(Option<String>, Vec<Piece>)>,
+    files: Vec<(ChatId, i32, String)>,
+    got: Vec<Result<PathBuf, String>>,
+}
+
 /// What to do with a file once it has been downloaded.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Follow {
@@ -294,6 +309,8 @@ pub struct Reaction {
     pub attach: bool,
     /// A file to save: the chooser is wanted for its destination (chat, message, name).
     pub save: Option<(ChatId, i32, String)>,
+    /// The attachments' `file://` URIs (a list), offered with the text.
+    pub uris: Option<String>,
     /// A picture for the clipboard: its type and bytes.
     pub image: Option<(&'static str, Vec<u8>)>,
     /// The key was for none of this.
@@ -370,6 +387,10 @@ pub struct Chats {
     pub stickers: Option<StickerPanel>,
     /// The text selected across the messages.
     pub sel: Option<Sel>,
+    /// A copy of the selection waiting for downloads.
+    pub copying: Option<CopyJob>,
+    /// Downloads of a cancelled copy still to arrive, to be dropped.
+    pub dropped: HashSet<(ChatId, i32)>,
     /// The messages' scroll, in pixels up from the bottom; `scroll` (whole
     /// rows) is what it comes to, and whoever sets `scroll` moves it there.
     pub msgs: Scroller,
@@ -448,6 +469,8 @@ impl Chats {
             emojis: None,
             stickers: None,
             sel: None,
+            copying: None,
+            dropped: HashSet::new(),
             msgs: Scroller::new(),
             listed: Scroller::new(),
             row_px: 16,
@@ -581,27 +604,109 @@ impl Chats {
         self.sel_list().iter().any(|(m, _)| m.id == id)
     }
 
-    /// The selected text: inside one message, as it is; across several, each
-    /// with a line of its sender and time.
-    pub fn sel_text(&self) -> Option<String> {
+    /// What the selection holds, message by message: its text (inside one
+    /// message, as it is; across several, each under a line of its sender and
+    /// time), and the attachments of the messages taken whole.
+    fn sel_blocks(&self) -> Vec<(Option<String>, Vec<Piece>)> {
         let list = self.sel_list();
-        let label = |m: &Msg| m.media.as_ref().map(|l| format!("[{l}]")).unwrap_or_default();
-        let body = |m: &Msg, (from, to): (usize, usize)| if from < to { m.text[from..to].to_string() } else if m.text.is_empty() { label(m) } else { String::new() };
-        match list[..] {
-            [] => None,
-            [(m, s)] => Some(body(m, s)).filter(|t| !t.is_empty()),
-            _ => {
-                let parts: Vec<String> = list
-                    .into_iter()
-                    .filter_map(|(m, s)| {
-                        let text = body(m, s);
-                        let who = if m.out { "Tu" } else { m.sender.as_str() };
-                        (!text.is_empty()).then(|| format!("{who}, {}\n{text}", crate::chatui::hm(m.date)))
-                    })
-                    .collect();
-                Some(parts.join("\n\n")).filter(|t| !t.is_empty())
+        let several = list.len() > 1;
+        let mut blocks = Vec::new();
+        for (m, (from, to)) in list {
+            let mut pieces = Vec::new();
+            let text = if from < to {
+                m.text[from..to].to_string()
+            } else if m.text.is_empty() && !m.file {
+                m.media.as_ref().map(|l| format!("[{l}]")).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            if !text.is_empty() {
+                pieces.push(Piece::Text(text));
+            }
+            if m.file && from == 0 && to == m.text.len() {
+                pieces.push(Piece::File { chat: m.chat, id: m.id, name: m.file_name.clone().unwrap_or_default() });
+            }
+            if !pieces.is_empty() {
+                let who = if m.out { "Tu" } else { m.sender.as_str() };
+                blocks.push((several.then(|| format!("{who}, {}", crate::chatui::hm(m.date))), pieces));
             }
         }
+        blocks
+    }
+
+    /// The blocks as text, an attachment as what `file` says of it.
+    fn assemble(blocks: &[(Option<String>, Vec<Piece>)], file: impl Fn(&ChatId, i32, &str) -> String) -> String {
+        let block = |(head, pieces): &(Option<String>, Vec<Piece>)| {
+            let lines: Vec<String> = pieces.iter().map(|p| match p { Piece::Text(t) => t.clone(), Piece::File { chat, id, name } => file(chat, *id, name) }).collect();
+            match head {
+                Some(h) => format!("{h}\n{}", lines.join("\n")),
+                None => lines.join("\n"),
+            }
+        };
+        blocks.iter().map(block).collect::<Vec<_>>().join("\n\n")
+    }
+
+    /// The selected text, attachments by their names.
+    pub fn sel_text(&self) -> Option<String> {
+        let text = Chats::assemble(&self.sel_blocks(), |_, _, name| name.to_string());
+        Some(text).filter(|t| !t.is_empty())
+    }
+
+    /// Copies the selection: text at once; with attachments in it, their
+    /// absolute paths, each downloaded first (one after the other), then the
+    /// whole goes to the clipboard. None: nothing selected.
+    pub fn copy_selection(&mut self) -> Option<Reaction> {
+        let blocks = self.sel_blocks();
+        if blocks.is_empty() {
+            return None;
+        }
+        let files: Vec<(ChatId, i32, String)> = blocks.iter().flat_map(|b| b.1.iter()).filter_map(|p| match p { Piece::File { chat, id, name } => Some((*chat, *id, name.clone())), _ => None }).collect();
+        if files.is_empty() {
+            return Some(Reaction { copy: Some(Chats::assemble(&blocks, |_, _, n| n.to_string())), ..Reaction::default() });
+        }
+        let first = (files[0].0, files[0].1);
+        self.note = Some(format!("scarico {} file…", files.len()));
+        self.copying = Some(CopyJob { blocks, files, got: Vec::new() });
+        Some(Reaction::cmd(Cmd::Download { chat: first.0, id: first.1 }))
+    }
+
+    /// The download of the copy's current attachment ended: the next is asked
+    /// for, or, with all done, the copy is made (a failed one stands as a
+    /// note line). None when no copy waits for it.
+    pub fn copy_progress(&mut self, chat: Option<(ChatId, i32)>, result: Result<PathBuf, String>) -> Option<Reaction> {
+        let job = self.copying.as_mut()?;
+        let at = job.got.len();
+        if chat.is_some_and(|c| c != (job.files[at].0, job.files[at].1)) {
+            return None;
+        }
+        job.got.push(result);
+        if job.got.len() < job.files.len() {
+            let (chat, id, _) = &job.files[job.got.len()];
+            self.note = Some(format!("scarico {} file…", job.files.len() - job.got.len()));
+            return Some(Reaction::cmd(Cmd::Download { chat: *chat, id: *id }));
+        }
+        let job = self.copying.take()?;
+        self.note = None;
+        let path_of = |chat: &ChatId, id: i32| job.files.iter().position(|f| f.0 == *chat && f.1 == id).and_then(|k| job.got[k].as_ref().ok());
+        let text = Chats::assemble(&job.blocks, |chat, id, name| match path_of(chat, id) {
+            Some(p) => p.to_string_lossy().into_owned(),
+            None => format!("[non scaricato: {name}]"),
+        });
+        // Only attachments: a file manager can paste them too.
+        let only_files = job.blocks.iter().all(|b| b.1.iter().all(|p| matches!(p, Piece::File { .. })));
+        let paths: Vec<PathBuf> = job.got.iter().filter_map(|r| r.as_ref().ok().cloned()).collect();
+        let uris = (only_files && !paths.is_empty()).then(|| files::uri::uri_list(&paths));
+        Some(Reaction { copy: Some(text), uris, ..Reaction::default() })
+    }
+
+    /// Esc: the copy waiting for downloads is dropped (what still arrives is ignored).
+    pub fn cancel_copy(&mut self) -> bool {
+        let Some(job) = self.copying.take() else { return false };
+        if let Some((chat, id, _)) = job.files.get(job.got.len()) {
+            self.dropped.insert((*chat, *id));
+        }
+        self.note = Some("copia annullata".into());
+        true
     }
 
     /// The word of message `id`'s text around byte `at`, as a range.
@@ -1479,8 +1584,12 @@ impl Chats {
                 Vec::new()
             }
             Act::Copy => {
-                let text = self.sel_text().filter(|_| self.sel_touches(id)).unwrap_or_else(|| m.text.clone());
-                return Reaction { copy: Some(text), ..Reaction::default() };
+                if self.sel_touches(id) {
+                    if let Some(r) = self.copy_selection() {
+                        return r;
+                    }
+                }
+                return Reaction { copy: Some(m.text.clone()), ..Reaction::default() };
             }
             Act::Select => {
                 self.sel = Some(Sel { anchor: (id, 0), head: (id, m.text.len()) });
@@ -1601,9 +1710,12 @@ impl Chats {
             return r;
         }
         if ctrl && !shift && base == Some(0x63) && self.menu.is_none() && matches!(self.focus, Focus::Composer | Focus::Messages) && self.composer.selection().is_none() {
-            if let Some(text) = self.sel_text() {
-                return Reaction { copy: Some(text), ..Reaction::default() };
+            if let Some(r) = self.copy_selection() {
+                return r;
             }
+        }
+        if sym == key::ESCAPE && self.menu.is_none() && self.cancel_copy() {
+            return Reaction::default();
         }
         if sym == key::ESCAPE && self.menu.is_none() && self.sel.take().is_some() {
             return Reaction::default();
@@ -2377,6 +2489,60 @@ pub mod tests {
         c.act(2, Act::Select);
         assert_eq!(c.sel_text().as_deref(), Some("quattro"));
         assert_eq!(c.sel_spans().get(&2), Some(&(0, 7)));
+    }
+
+    #[test]
+    fn copying_a_selection_with_attachments_gives_their_paths() {
+        let dir = std::env::temp_dir().join(format!("tg-copy-{}", std::process::id())).join("una cartella");
+        std::fs::create_dir_all(&dir).unwrap();
+        let on_disk = |name: &str| {
+            let p = dir.join(name);
+            std::fs::write(&p, b"x").unwrap();
+            p
+        };
+        let mut c = Chats::new();
+        c.apply(Event::Chats(vec![chat(1, "Anna", 0)]));
+        c.open_chat(c.list[0].id);
+        let a = c.list[0].id;
+        let attach = |id: i32, name: &str, media: &str| {
+            let mut m = msg(a, id, false, "");
+            (m.file, m.file_name, m.media) = (true, Some(name.into()), Some(media.into()));
+            m
+        };
+        let messages = vec![msg(a, 1, false, "guarda qua"), attach(2, "foto-2.jpg", "foto"), attach(3, "relazione finale.pdf", "relazione finale.pdf"), attach(4, "vocale-4.ogg", "messaggio vocale"), msg(a, 5, true, "grazie")];
+        c.apply(Event::History { chat: a, messages, older: false });
+        let t = |id: i32| crate::chatui::hm(msg(a, id, false, "").date);
+        c.sel = Some(Sel { anchor: (1, 0), head: (5, 6) });
+        let r = c.copy_selection().unwrap();
+        assert!(r.copy.is_none() && matches!(&r.cmds[..], [Cmd::Download { id: 2, .. }]));
+        assert_eq!(c.note.as_deref(), Some("scarico 3 file…"));
+        let (p2, p3) = (on_disk("foto-2.jpg"), on_disk("relazione finale.pdf"));
+        assert!(matches!(&c.copy_progress(Some((a, 2)), Ok(p2.clone())).unwrap().cmds[..], [Cmd::Download { id: 3, .. }]));
+        // A download of something else does not count; a failed one leaves a note line.
+        assert!(c.copy_progress(Some((a, 9)), Ok(p3.clone())).is_none());
+        assert!(matches!(&c.copy_progress(Some((a, 3)), Ok(p3.clone())).unwrap().cmds[..], [Cmd::Download { id: 4, .. }]));
+        let done = c.copy_progress(None, Err("rete".into())).unwrap();
+        let text = done.copy.unwrap();
+        assert_eq!(text, format!("Anna, {}\nguarda qua\n\nAnna, {}\n{}\n\nAnna, {}\n{}\n\nAnna, {}\n[non scaricato: vocale-4.ogg]\n\nTu, {}\ngrazie", t(1), t(2), p2.display(), t(3), p3.display(), t(4), t(5)));
+        assert!(done.uris.is_none() && c.copying.is_none() && c.note.is_none());
+        // Attachments alone: paths on lines, and a uri-list for a file manager.
+        c.sel = Some(Sel { anchor: (2, 0), head: (3, 0) });
+        c.copy_selection().unwrap();
+        c.copy_progress(Some((a, 2)), Ok(p2.clone()));
+        let done = c.copy_progress(Some((a, 3)), Ok(p3.clone())).unwrap();
+        assert_eq!(done.copy.unwrap(), format!("Anna, {}\n{}\n\nAnna, {}\n{}", t(2), p2.display(), t(3), p3.display()));
+        let uris = done.uris.unwrap();
+        assert!(uris.contains("file://") && uris.contains("una%20cartella") && uris.contains("relazione%20finale.pdf"), "{uris}");
+        // One attachment: its path alone. Esc drops a copy that waits, and its late file is ignored.
+        c.act(2, Act::Select);
+        c.copy_selection().unwrap();
+        c.key(key::ESCAPE, Some(key::ESCAPE), None, 0);
+        assert!(c.copying.is_none() && c.dropped.contains(&(a, 2)));
+        assert!(c.copy_progress(Some((a, 2)), Ok(p2.clone())).is_none());
+        c.sel = Some(Sel { anchor: (2, 0), head: (2, 0) });
+        c.copy_selection().unwrap();
+        assert_eq!(c.copy_progress(Some((a, 2)), Ok(p2.clone())).unwrap().copy.unwrap(), p2.display().to_string());
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 
     #[test]

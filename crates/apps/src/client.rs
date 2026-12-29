@@ -214,6 +214,8 @@ pub struct Client<A: Program> {
     pub(crate) text_clip: Option<(u32, String)>,
     /// A picture we put on the clipboard: its source and bytes.
     blob_clip: Option<(u32, Vec<u8>)>,
+    /// Text and, for the same copy, a list of file URIs (`text/uri-list`).
+    uri_clip: Option<(u32, String, Vec<u8>)>,
     /// Serial of the last input event, for the clipboard and drags.
     pub(crate) serial: u32,
 }
@@ -254,6 +256,7 @@ impl<A: Program> Client<A> {
             buffers: HashMap::new(),
             text_clip: None,
             blob_clip: None,
+            uri_clip: None,
             serial: 0,
         };
         let registry = a.new_id(&wl_registry::INTERFACE);
@@ -438,6 +441,14 @@ impl<A: Program> Client<A> {
                 let mime = args.str(0).unwrap_or("").to_string();
                 let fd = args.take_fd(1);
                 match &self.text_clip {
+                    _ if self.uri_clip.as_ref().is_some_and(|(src, ..)| *src == id) => {
+                        let (_, text, uris) = self.uri_clip.clone().unwrap_or_default();
+                        let data = if mime == "text/uri-list" { uris } else { text.into_bytes() };
+                        std::thread::spawn(move || {
+                            let mut f = std::fs::File::from(fd);
+                            let _ = io::Write::write_all(&mut f, &data);
+                        });
+                    }
                     _ if self.blob_clip.as_ref().is_some_and(|(src, _)| *src == id) => {
                         let data = self.blob_clip.as_ref().map(|c| c.1.clone()).unwrap_or_default();
                         std::thread::spawn(move || {
@@ -457,7 +468,10 @@ impl<A: Program> Client<A> {
             }
             ("wl_data_source", wl_data_source::evt::ACTION) => A::source_action(self, id, args.uint(0)),
             ("wl_data_source", wl_data_source::evt::CANCELLED | wl_data_source::evt::DND_FINISHED) => {
-                if self.blob_clip.as_ref().is_some_and(|(src, _)| *src == id) {
+                if self.uri_clip.as_ref().is_some_and(|(src, ..)| *src == id) {
+                    self.uri_clip = None;
+                    self.send(Msg::new(id, wl_data_source::req::DESTROY));
+                } else if self.blob_clip.as_ref().is_some_and(|(src, _)| *src == id) {
                     self.blob_clip = None;
                     self.send(Msg::new(id, wl_data_source::req::DESTROY));
                 } else if self.text_clip.as_ref().is_some_and(|(src, _)| *src == id) {
@@ -668,7 +682,7 @@ impl<A: Program> Client<A> {
         if self.data_manager == 0 || self.data_device == 0 {
             return;
         }
-        if let Some((old, _)) = self.blob_clip.take() {
+        for old in self.blob_clip.take().map(|c| c.0).into_iter().chain(self.uri_clip.take().map(|c| c.0)) {
             self.send(Msg::new(old, wl_data_source::req::DESTROY));
         }
         let source = self.new_id(&wl_data_source::INTERFACE);
@@ -681,12 +695,31 @@ impl<A: Program> Client<A> {
         self.flush();
     }
 
+    /// Puts `text` on the clipboard and, as a second type, `uris` as a
+    /// `text/uri-list` (the files a paste into a file manager takes).
+    pub(crate) fn set_files_clipboard(&mut self, text: String, uris: Vec<u8>) {
+        if self.data_manager == 0 || self.data_device == 0 {
+            return;
+        }
+        for old in self.blob_clip.take().map(|c| c.0).into_iter().chain(self.text_clip.take().map(|c| c.0)).chain(self.uri_clip.take().map(|c| c.0)) {
+            self.send(Msg::new(old, wl_data_source::req::DESTROY));
+        }
+        let source = self.new_id(&wl_data_source::INTERFACE);
+        self.send(Msg::new(self.data_manager, wl_data_device_manager::req::CREATE_DATA_SOURCE).obj(source));
+        for m in ["text/uri-list", "text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "STRING", "TEXT"] {
+            self.send(Msg::new(source, wl_data_source::req::OFFER).str(m));
+        }
+        self.send(Msg::new(self.data_device, wl_data_device::req::SET_SELECTION).obj(source).uint(self.serial));
+        self.uri_clip = Some((source, text, uris));
+        self.flush();
+    }
+
     /// Puts `data` on the clipboard, offered as each of `mimes` (a picture).
     pub(crate) fn set_blob_clipboard(&mut self, mimes: &[&str], data: Vec<u8>) {
         if self.data_manager == 0 || self.data_device == 0 {
             return;
         }
-        for (old, _) in self.blob_clip.take().into_iter().chain(self.text_clip.take().map(|(s, _)| (s, Vec::new()))) {
+        for (old, _) in self.blob_clip.take().into_iter().chain(self.text_clip.take().map(|(s, _)| (s, Vec::new()))).chain(self.uri_clip.take().map(|c| (c.0, Vec::new()))) {
             self.send(Msg::new(old, wl_data_source::req::DESTROY));
         }
         let source = self.new_id(&wl_data_source::INTERFACE);
