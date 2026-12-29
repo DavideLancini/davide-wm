@@ -148,6 +148,51 @@ fn word_at(text: &str, at: usize) -> (usize, usize) {
     (start, end)
 }
 
+/// A copy of messages that hold files: the messages (id and the bytes of
+/// their text taken) and the files still to come.
+pub struct CopyJob {
+    req: Vec<(String, (usize, usize))>,
+    pending: Vec<String>,
+    failed: Vec<(String, String)>,
+}
+
+/// What a copy puts on the clipboard.
+#[derive(Debug, PartialEq)]
+pub struct Copied {
+    pub text: String,
+    /// The files of the messages, as absolute paths, in order.
+    pub files: Vec<std::path::PathBuf>,
+    /// A note line stands in place of each file that is not there, and why.
+    pub notes: Vec<String>,
+    /// Some text of the messages is in it (not only paths and notes).
+    pub has_text: bool,
+}
+
+fn kind_word(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Image => "immagine",
+        Kind::Video => "video",
+        Kind::Gif => "gif",
+        Kind::Voice => "vocale",
+        Kind::Audio => "audio",
+        Kind::Document => "file",
+        Kind::Sticker => "sticker",
+    }
+}
+
+/// `file://` and the path with what a URI does not take written as `%XX`.
+pub fn file_uri(path: &std::path::Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let mut out = String::from("file://");
+    for b in path.as_os_str().as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => out.push(*b as char),
+            b => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
 /// What can be done to a chat from its entry; the labels are tg's.
 /// The emoji of the reactions' menu.
 const REACTIONS: [&str; 6] = ["👍", "❤️", "😂", "😮", "😢", "🙏"];
@@ -417,6 +462,12 @@ pub struct Wa {
     /// Files are being dragged over the window.
     dropping: bool,
     drop: Option<u32>,
+    /// A copy waiting for the files of the messages it takes.
+    copying: Option<CopyJob>,
+    /// Why a file did not come, by message id.
+    reasons: HashMap<String, String>,
+    /// Where the data directory is (the files are under `media/`).
+    dir: std::path::PathBuf,
     emojis: Option<panels::EmojiPanel>,
     stickers: Option<panels::StickerPanel>,
     /// The stickers of the panel, decoded.
@@ -438,7 +489,7 @@ pub struct Wa {
 
 impl Default for Wa {
     fn default() -> Wa {
-        Wa { windows: Vec::new(), backend: None, step: Step::Starting, notice: None, failure: None, drafts: Vec::new(), held: None, ban: None, sending: Vec::new(), chats: Vec::new(), open: None, msgs: Vec::new(), list_scroll: Scroller::new(), folder: 0, filter: Editor::new(), picked: 0, focus: Focus::Filter, scroll: Scroller::new(), extent: (0.0, String::new()), follow_key: String::new(), exhausted: false, phone_line: None, phone_asked: None, asked: None, composer: Editor::new(), active: false, typing: None, menu: None, media: HashMap::new(), acks: HashMap::new(), reactions: HashMap::new(), typing_in: HashMap::new(), online: HashMap::new(), replying: None, editing: None, forwarding: None, files: HashMap::new(), follow: HashMap::new(), fetching: HashSet::new(), fetch_failed: HashSet::new(), playing: None, player: None, recorder: None, recording: None, dropping: false, drop: None, emojis: None, stickers: None, sticker_pics: HashMap::new(), avatars: HashMap::new(), avatars_asked: HashSet::new(), sel: None, selecting: false, chooser: None, note: None, notices: Vec::new(), notified: Vec::new() }
+        Wa { windows: Vec::new(), backend: None, step: Step::Starting, notice: None, failure: None, drafts: Vec::new(), held: None, ban: None, sending: Vec::new(), chats: Vec::new(), open: None, msgs: Vec::new(), list_scroll: Scroller::new(), folder: 0, filter: Editor::new(), picked: 0, focus: Focus::Filter, scroll: Scroller::new(), extent: (0.0, String::new()), follow_key: String::new(), exhausted: false, phone_line: None, phone_asked: None, asked: None, composer: Editor::new(), active: false, typing: None, menu: None, media: HashMap::new(), acks: HashMap::new(), reactions: HashMap::new(), typing_in: HashMap::new(), online: HashMap::new(), replying: None, editing: None, forwarding: None, files: HashMap::new(), follow: HashMap::new(), fetching: HashSet::new(), fetch_failed: HashSet::new(), playing: None, player: None, recorder: None, recording: None, dropping: false, drop: None, copying: None, reasons: HashMap::new(), dir: ::wa::dir(), emojis: None, stickers: None, sticker_pics: HashMap::new(), avatars: HashMap::new(), avatars_asked: HashSet::new(), sel: None, selecting: false, chooser: None, note: None, notices: Vec::new(), notified: Vec::new() }
     }
 }
 
@@ -503,6 +554,79 @@ impl Wa {
         }
     }
 
+    /// Where the file of message `id` is (or would be) in the cache.
+    fn file_path(&self, id: &str) -> Option<std::path::PathBuf> {
+        let shown = self.media.get(id)?;
+        let chat = self.open.as_deref()?;
+        Some(::wa::media_path(&self.dir, chat, id, &shown.info))
+    }
+
+    /// The messages a copy takes and the bytes of the text of each: the
+    /// selection if it holds `id` (or `id` is none), else the message alone.
+    fn copy_request(&self, id: Option<&str>) -> Vec<(String, (usize, usize))> {
+        let list = self.sel_list();
+        if !list.is_empty() && id.is_none_or(|id| list.iter().any(|(m, _)| m.id == id)) {
+            return list.into_iter().map(|(m, s)| (m.id.clone(), s)).collect();
+        }
+        let Some(id) = id else { return Vec::new() };
+        match self.msgs.iter().find(|m| m.id == id) {
+            Some(m) => vec![(m.id.clone(), (0, body(m, self.media.get(&m.id)).len()))],
+            None => Vec::new(),
+        }
+    }
+
+    /// The text of a copy: what is written as it is, and each file as its
+    /// absolute path on a line of its own at the place of its message (a note
+    /// where it is not on the disk); across several messages, each under a
+    /// line of its sender and time.
+    pub fn copy_text(&self, req: &[(String, (usize, usize))]) -> Copied {
+        let mut out = Copied { text: String::new(), files: Vec::new(), notes: Vec::new(), has_text: false };
+        let mut parts = Vec::new();
+        for (id, (a, b)) in req {
+            let Some(m) = self.msgs.iter().find(|m| &m.id == id) else { continue };
+            let shown = self.media.get(id);
+            let mut lines: Vec<String> = Vec::new();
+            let text = body(m, shown).get(*a..*b).unwrap_or("").to_string();
+            let old_media = shown.is_none() && ::wa::store::is_media_text(&m.text) && m.media.is_empty();
+            if !text.is_empty() && !old_media {
+                out.has_text = true;
+                lines.push(text);
+            }
+            if let Some(s) = shown {
+                match self.file_path(id).filter(|p| p.is_file()) {
+                    Some(p) => {
+                        lines.push(p.to_string_lossy().into_owned());
+                        out.files.push(p);
+                    }
+                    None => {
+                        let what = if s.info.name.is_empty() { kind_word(s.info.kind).to_string() } else { s.info.name.clone() };
+                        out.notes.push(what.clone());
+                        lines.push(format!("[non scaricato: {what}]"));
+                    }
+                }
+            } else if old_media {
+                out.notes.push(m.text.clone());
+                lines.push(format!("[non scaricato: {}]", m.text));
+            }
+            if !lines.is_empty() {
+                let who = if m.mine { "Tu".to_string() } else if m.name.is_empty() { name_of(&m.from) } else { m.name.clone() };
+                parts.push((format!("{who}, {}", crate::chatui::hm(m.time)), lines.join("\n")));
+            }
+        }
+        out.text = match &parts[..] {
+            [] => String::new(),
+            [(_, one)] => one.clone(),
+            _ => parts.iter().map(|(who, t)| format!("{who}\n{t}")).collect::<Vec<_>>().join("\n\n"),
+        };
+        out
+    }
+
+    /// The files a copy has still to fetch: those of its messages that are
+    /// not on the disk and that have a descriptor to fetch them by.
+    fn copy_missing(&self, req: &[(String, (usize, usize))]) -> Vec<String> {
+        req.iter().filter(|(id, _)| self.file_path(id).is_some_and(|p| !p.is_file())).map(|(id, _)| id.clone()).collect()
+    }
+
     /// What can be done to message `id`.
     fn message_acts(&self, id: &str) -> Vec<Act> {
         let Some(m) = self.msgs.iter().find(|m| m.id == id) else { return Vec::new() };
@@ -518,7 +642,7 @@ impl Wa {
                 acts.push(Act::CopyImage);
             }
         }
-        if !body(m, self.media.get(id)).is_empty() {
+        if !body(m, self.media.get(id)).is_empty() || self.media.contains_key(id) {
             acts.push(Act::Copy);
         }
         acts.push(Act::Select);
@@ -1142,6 +1266,72 @@ impl Client<Wa> {
         }
     }
 
+    /// Copies `req`: at once if all its files are on the disk, else after
+    /// fetching them one at a time ("scarico N file…", Esc cancels).
+    fn wa_copy(&mut self, req: Vec<(String, (usize, usize))>) {
+        if req.is_empty() {
+            return;
+        }
+        let pending = self.app.copy_missing(&req);
+        for id in &pending {
+            self.app.fetch_failed.remove(id);
+            self.app.reasons.remove(id);
+        }
+        if pending.is_empty() {
+            return self.wa_copy_finish(&req, &[]);
+        }
+        note!("window: copy of {} messages waits for {} files", req.len(), pending.len());
+        self.app.copying = Some(CopyJob { req, pending, failed: Vec::new() });
+        self.wa_copy_go_on();
+    }
+
+    /// The copy in wait: the files that came are crossed off, the next is
+    /// asked for, and with none left the text goes to the clipboard.
+    fn wa_copy_go_on(&mut self) {
+        let Some(mut job) = self.app.copying.take() else { return };
+        let (here, rest): (Vec<String>, Vec<String>) = job.pending.drain(..).partition(|id| self.app.file_path(id).is_some_and(|p| p.is_file()));
+        let _ = here;
+        for id in rest {
+            if self.app.fetch_failed.contains(&id) {
+                let why = self.app.reasons.get(&id).cloned().unwrap_or_else(|| "non riuscito".into());
+                job.failed.push((id, why));
+            } else {
+                job.pending.push(id);
+            }
+        }
+        if job.pending.is_empty() {
+            let (req, failed) = (job.req, job.failed);
+            return self.wa_copy_finish(&req, &failed);
+        }
+        let next = job.pending[0].clone();
+        self.app.say(&format!("scarico {} file…", job.pending.len()));
+        self.app.copying = Some(job);
+        if !self.app.fetching.contains(&next) {
+            self.wa_want(&next, Follow::View);
+        }
+    }
+
+    fn wa_copy_finish(&mut self, req: &[(String, (usize, usize))], failed: &[(String, String)]) {
+        self.app.say("");
+        let c = self.app.copy_text(req);
+        if c.text.is_empty() {
+            return;
+        }
+        if !failed.is_empty() {
+            let why = failed.iter().map(|f| f.1.as_str()).collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>().join(", ");
+            self.app.failure = Some((format!("{} file non scaricati: {why}", failed.len()), Instant::now() + FAILURE_SHOWN));
+        } else if !c.notes.is_empty() {
+            self.app.failure = Some((format!("{} file non scaricati (messaggi senza descrittore)", c.notes.len()), Instant::now() + FAILURE_SHOWN));
+        }
+        note!("window: copy of {} messages, {} files, {} notes", req.len(), c.files.len(), c.notes.len());
+        if !c.has_text && !c.files.is_empty() {
+            let uris: Vec<u8> = c.files.iter().map(|p| file_uri(p)).collect::<Vec<_>>().join("\r\n").into_bytes();
+            self.set_files_clipboard(c.text, uris);
+        } else {
+            self.set_text_clipboard(c.text);
+        }
+    }
+
     /// Ends the connection too: the back end shuts down cleanly (no logout) and
     /// the app ends 30 s later, when nothing keeps it busy. Messages that come
     /// meanwhile wait in the server's queue, as for any linked device that is
@@ -1303,7 +1493,10 @@ impl Client<Wa> {
                     t.fetch_failed.insert(id.clone());
                     t.follow.remove(&id);
                     t.note = None;
-                    t.failure = Some((reason, Instant::now() + FAILURE_SHOWN));
+                    t.reasons.insert(id.clone(), reason.clone());
+                    if t.copying.is_none() {
+                        t.failure = Some((reason, Instant::now() + FAILURE_SHOWN));
+                    }
                 }
                 Event::Chats(list) => {
                     t.chats = list;
@@ -1355,6 +1548,7 @@ impl Client<Wa> {
         for (id, path, f) in follows {
             self.wa_follow_file(&id, &path, f);
         }
+        self.wa_copy_go_on();
         self.arm();
         if let Some(i) = (!self.app.windows.is_empty()).then_some(0) {
             self.wa_resize_editor(i);
@@ -1427,10 +1621,13 @@ impl Client<Wa> {
             return self.wa_damage(s, i);
         } else if t.menu.is_some() && sym == key::ESCAPE {
             t.menu = None;
+        } else if sym == key::ESCAPE && t.copying.is_some() {
+            t.copying = None;
+            t.say("copia annullata");
         } else if sym == key::ESCAPE && t.sel.is_some() {
             t.sel = None;
         } else if ctrl && !shift && base == Some(0x63) && t.sel.is_some() && t.composer.selection().is_none() {
-            copy = t.sel_text();
+            copy = Some(t.copy_request(None));
         } else if ctrl && matches!(base, Some(0x70 | 0x6d | 0x65 | 0x75)) {
             if let Some(chat) = t.target_chat() {
                 let acts = t.chat_acts(&chat);
@@ -1539,8 +1736,8 @@ impl Client<Wa> {
         for cmd in cmds {
             self.wa_send(cmd);
         }
-        if let Some(text) = copy {
-            self.set_text_clipboard(text);
+        if let Some(req) = copy {
+            self.wa_copy(req);
         }
         if older {
             self.wa_older(i);
@@ -1983,10 +2180,8 @@ impl Client<Wa> {
             Act::CopyPath => self.wa_want(id, Follow::CopyPath),
             Act::CopyImage => self.wa_want(id, Follow::CopyImage),
             Act::Copy => {
-                let text = self.app.sel_text().filter(|_| self.app.sel_list().iter().any(|(m, _)| m.id == id)).or_else(|| self.app.text_of(id));
-                if let Some(t) = text {
-                    self.set_text_clipboard(t);
-                }
+                let req = self.app.copy_request(Some(id));
+                self.wa_copy(req);
             }
             Act::Reply => {
                 self.app.replying = Some(id.to_string());
@@ -2453,6 +2648,87 @@ mod tests {
         assert!(t.starts_with("Anna, ") && t.contains("\na tutti\n\nTu, ") && t.ends_with("\ntutto"), "{t}");
         assert_eq!(word_at("ciao a tutti", 1), (0, 4));
         assert_eq!(word_at("ciao a tutti", 8), (7, 12));
+    }
+
+    fn attached(w: &mut Wa, id: &str, kind: Kind, name: &str, caption: &str, file: Option<&str>) {
+        let info = Info { kind, size: 10, mime: String::new(), name: name.into(), seconds: 0, width: 0, height: 0, thumb: Vec::new(), waveform: Vec::new(), animated: false, caption: caption.into() };
+        let path = ::wa::media_path(&w.dir, w.open.as_deref().unwrap(), id, &info);
+        if let Some(data) = file {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, data).unwrap();
+        }
+        w.media.insert(id.into(), Shown { info, pic: None });
+    }
+
+    fn all(w: &Wa) -> Vec<(String, (usize, usize))> {
+        w.msgs.iter().map(|m| (m.id.clone(), (0, body(m, w.media.get(&m.id)).len()))).collect()
+    }
+
+    #[test]
+    fn a_copy_takes_the_paths_of_the_files() {
+        let now = 1_764_590_400;
+        let dir = std::env::temp_dir().join(format!("wa-copy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut w = Wa::default();
+        w.dir = dir.clone();
+        w.open = Some("c@s.whatsapp.net".into());
+        w.msgs = vec![
+            msg("t", "c", "x@s.whatsapp.net", "Anna", now, "ecco le foto", false),
+            msg("p", "c", "x@s.whatsapp.net", "Anna", now + 60, "", false),
+            msg("d", "c", "", "", now + 120, "", true),
+            msg("v", "c", "x@s.whatsapp.net", "Anna", now + 180, "", false),
+        ];
+        attached(&mut w, "p", Kind::Image, "", "il mare", Some("jpeg"));
+        attached(&mut w, "d", Kind::Document, "conto corrente.pdf", "", Some("pdf"));
+        attached(&mut w, "v", Kind::Voice, "", "", Some("ogg"));
+        let c = w.copy_text(&all(&w));
+        let path = |id: &str| w.file_path(id).unwrap().to_string_lossy().into_owned();
+        assert!(c.has_text && c.notes.is_empty() && c.files.len() == 3);
+        assert!(c.files.iter().all(|p| p.is_absolute() && p.starts_with(&dir)));
+        let hm = |t| crate::chatui::hm(t);
+        let want = format!(
+            "Anna, {}\necco le foto\n\nAnna, {}\nil mare\n{}\n\nTu, {}\n{}\n\nAnna, {}\n{}",
+            hm(now),
+            hm(now + 60),
+            path("p"),
+            hm(now + 120),
+            path("d"),
+            hm(now + 180),
+            path("v")
+        );
+        assert_eq!(c.text, want);
+        assert!(path("d").ends_with("/conto corrente.pdf"));
+        // One attachment alone is its path; nothing else but files: no text.
+        let one = w.copy_text(&[("d".into(), (0, 0))]);
+        assert_eq!(one.text, path("d"));
+        assert!(!one.has_text);
+        assert_eq!(file_uri(&one.files[0]), format!("file://{}", path("d").replace(' ', "%20")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_copy_notes_the_file_that_is_not_there() {
+        let now = 1_764_590_400;
+        let dir = std::env::temp_dir().join(format!("wa-copy-missing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut w = Wa::default();
+        w.dir = dir.clone();
+        w.open = Some("c@s.whatsapp.net".into());
+        w.msgs = vec![
+            msg("d", "c", "x@s.whatsapp.net", "Anna", now, "", false),
+            msg("p", "c", "x@s.whatsapp.net", "Anna", now + 60, "", false),
+            msg("o", "c", "x@s.whatsapp.net", "Anna", now + 120, "📷 Foto", false),
+        ];
+        attached(&mut w, "d", Kind::Document, "relazione.pdf", "", None);
+        attached(&mut w, "p", Kind::Image, "", "", Some("jpeg"));
+        assert_eq!(w.copy_missing(&all(&w)), vec!["d".to_string()]);
+        let c = w.copy_text(&all(&w));
+        assert_eq!(c.notes.len(), 2);
+        assert!(c.text.contains("\n[non scaricato: relazione.pdf]\n"), "{}", c.text);
+        assert!(c.text.contains(&format!("\n{}\n", w.file_path("p").unwrap().display())));
+        assert!(c.text.ends_with("[non scaricato: 📷 Foto]"), "{}", c.text);
+        assert_eq!(c.files.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

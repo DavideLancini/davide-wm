@@ -44,6 +44,7 @@ Sending was checked on the real account on 2026-12-17 (the log showed verdict No
 26. Create a group on the phone (or have someone add you to one): the chat appears in the list at once, with a line "… ha creato il gruppo «…»" / "… ti ha aggiunto" and, a moment later, its name and member count; renaming it, adding or removing members, leaving it add lines. A group you are in that has no chat yet appears after Ctrl+Shift+R.
 
 27. Open the window: the pictures of the chats in view appear within a second or two (those already on the disk at once), also with no message coming; Ctrl+Q closes the window and disconnects (the journal says `quit asked`), `msg wa` connects again.
+28. Select messages with a photo, a document and a voice note (text too) and press Ctrl+C: pasting in a terminal gives the text with each file's absolute path on its own line under its sender line; files not yet downloaded are fetched first (header: scarico N file…, Esc cancels); one that fails shows `[non scaricato: …]`. Selecting only attachments and pasting in the file manager pastes the files.
 
 If something does not work, `journalctl -t davide-wa` says what was asked, what the governor and the library answered and how long it took (no message texts).
 
