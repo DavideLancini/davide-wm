@@ -35,6 +35,7 @@ pub mod avatars;
 pub mod check;
 pub mod governor;
 pub mod media;
+pub mod outbox;
 pub mod store;
 
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -48,7 +49,7 @@ use whatsapp_rust::prelude::*;
 use whatsapp_rust::types::events::Event as Wa;
 use whatsapp_rust::waproto::whatsapp as proto;
 
-use governor::{Governor, Kind, Verdict};
+use governor::{Kind, Prio, Scheduler, Turn, Verdict};
 pub use store::{Chat, Msg};
 use store::Store;
 
@@ -127,7 +128,7 @@ fn wipe_session(dir: &std::path::Path) {
 
 /// One look at the governor for what the program does on its own: yes (and it
 /// is counted) or no, with nothing said to the window.
-fn permit(gov: &Mutex<Governor>, kind: Kind) -> bool {
+fn permit(gov: &Mutex<Scheduler>, kind: Kind) -> bool {
     let verdict = gov.lock().unwrap().ask(kind, Instant::now());
     note!("governor {kind:?}: {verdict:?}");
     verdict == Verdict::Now
@@ -135,10 +136,12 @@ fn permit(gov: &Mutex<Governor>, kind: Kind) -> bool {
 
 /// A group the account was just put in: its name and its members, asked once
 /// (quietly, at the Lookup budget's pace).
-async fn fill_group(client: Arc<Client>, store: Arc<Mutex<Store>>, gov: Arc<Mutex<Governor>>, out: Arc<Out>, jid: Jid) {
-    ask_quietly(&gov, Kind::Lookup).await;
-    let t = Instant::now();
+async fn fill_group(client: Arc<Client>, store: Arc<Mutex<Store>>, gov: Arc<Mutex<Scheduler>>, out: Arc<Out>, jid: Jid) {
     let chat = jid.to_string();
+    if !ask_quietly(&gov, Kind::Lookup, &format!("group:{chat}"), Prio::Visible, &out).await {
+        return;
+    }
+    let t = Instant::now();
     match tokio::time::timeout(CALL_LIMIT, client.groups().fetch_metadata(&jid)).await {
         Ok(Ok(meta)) => {
             note!("group {chat}: {} members, {} ms", meta.participants.len(), t.elapsed().as_millis());
@@ -161,26 +164,100 @@ async fn fill_group(client: Arc<Client>, store: Arc<Mutex<Store>>, gov: Arc<Mute
     }
 }
 
-/// Waits for the governor's leave to make a call of `kind` without telling
-/// the window (for what the person did not ask for).
-async fn ask_quietly(gov: &Mutex<Governor>, kind: Kind) {
+/// How a wait for a turn ended.
+#[derive(Debug, PartialEq, Eq)]
+enum Got {
+    Go,
+    /// Taken out of the queue (`Cmd::Cancel`): not wanted any more.
+    Cancelled,
+    /// The same request was already waiting: that one will do it.
+    Merged,
+}
+
+/// A request that waited longer than this is real trouble, said as such.
+const TROUBLE: Duration = Duration::from_secs(120);
+
+static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn key_hash(key: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut h);
+    h.finish() & 0xffff_ffff
+}
+
+/// Tells the window how long `kind`'s queue is.
+fn announce(gov: &Mutex<Scheduler>, kind: Kind, out: &Out) {
+    let (waiting, eta) = {
+        let g = gov.lock().unwrap();
+        (g.loud_depth(kind), g.eta(kind, Instant::now()))
+    };
+    out.send(Event::Queue { what: kind.label().into(), waiting, eta_ms: eta.as_millis() as u64 });
+}
+
+/// Joins `kind`'s queue under `key` and waits for its turn: highest priority
+/// first, then in order, at the kind's budget. Nothing is refused for being
+/// too many; `loud` ones are shown in the window as "in coda".
+async fn wait_turn(gov: &Mutex<Scheduler>, kind: Kind, key: &str, prio: Prio, loud: bool, out: &Out) -> Got {
+    let ticket = {
+        let mut g = gov.lock().unwrap();
+        let t = g.enqueue(kind, key, prio, loud, Instant::now());
+        note!("queue {kind:?} {:08x}: {} (depth {})", key_hash(key), if t.is_some() { "enqueued" } else { "merged" }, g.depth(kind));
+        t
+    };
+    let Some(ticket) = ticket else { return Got::Merged };
+    announce(gov, kind, out);
+    let mut warned = false;
     loop {
-        let verdict = gov.lock().unwrap().ask(kind, Instant::now());
-        match verdict {
-            Verdict::Now => return,
-            Verdict::After(d) => tokio::time::sleep(d).await,
-            Verdict::Refused(d) => tokio::time::sleep(d.min(Duration::from_secs(30))).await,
-            Verdict::Banned(_) => tokio::time::sleep(Duration::from_secs(60)).await,
+        let (turn, waited) = {
+            let mut g = gov.lock().unwrap();
+            let now = Instant::now();
+            let waited = g.waited(kind, ticket, now).unwrap_or_default();
+            (g.poll(ticket, kind, now), waited)
+        };
+        match turn {
+            Turn::Go => {
+                note!("queue {kind:?} {:08x}: released after {} ms", key_hash(key), waited.as_millis());
+                announce(gov, kind, out);
+                return Got::Go;
+            }
+            Turn::Cancelled => {
+                note!("queue {kind:?} {:08x}: cancelled after {} ms", key_hash(key), waited.as_millis());
+                announce(gov, kind, out);
+                return Got::Cancelled;
+            }
+            Turn::Wait(d) => {
+                if !warned && waited > TROUBLE {
+                    warned = true;
+                    note_warn!("queue {kind:?} {:08x}: waiting for {} s", key_hash(key), waited.as_secs());
+                    out.send(Event::Limit { what: kind.label().into(), wait_ms: waited.as_millis() as u64, refused: false });
+                }
+                tokio::time::sleep(d.min(Duration::from_secs(1))).await;
+            }
         }
     }
 }
 
+/// A turn for something the person asked for, with nothing to merge with.
+async fn queued(gov: &Mutex<Scheduler>, kind: Kind, prio: Prio, out: &Out) -> Result<(), String> {
+    let key = format!("#{}", SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
+    match wait_turn(gov, kind, &key, prio, true, out).await {
+        Got::Go => Ok(()),
+        _ => Err("annullato".into()),
+    }
+}
+
+/// A turn for the program's own errand, quietly (pictures, group details).
+async fn ask_quietly(gov: &Mutex<Scheduler>, kind: Kind, key: &str, prio: Prio, out: &Out) -> bool {
+    wait_turn(gov, kind, key, prio, false, out).await == Got::Go
+}
+
 /// Asks the phone for a chat's latest messages again, for their media.
-async fn refresh_descriptors(client: &Arc<Client>, store: &Mutex<Store>, gov: &Mutex<Governor>, shared: &Shared, out: &Out, chat: &str) {
+async fn refresh_descriptors(client: &Arc<Client>, store: &Mutex<Store>, gov: &Mutex<Scheduler>, shared: &Shared, out: &Out, chat: &str) {
     let newest = store.lock().unwrap().messages(chat, 1).into_iter().next();
     let Some(newest) = newest else { return };
     let Ok(jid) = chat.parse::<Jid>() else { return };
-    if !permit(gov, Kind::Lookup) {
+    if !ask_quietly(gov, Kind::Lookup, &format!("refresh:{chat}"), Prio::Background, out).await {
         return;
     }
     if shared.asking.lock().unwrap().replace(Instant::now()).is_some_and(|t| t.elapsed() < ASKING_FOR) {
@@ -199,7 +276,7 @@ async fn refresh_descriptors(client: &Arc<Client>, store: &Mutex<Store>, gov: &M
 }
 
 /// Looks up the queued pictures, one at a time, at the governor's pace.
-async fn avatar_worker(client: Arc<Client>, gov: Arc<Mutex<Governor>>, shared: Arc<Shared>, out: Arc<Out>) {
+async fn avatar_worker(client: Arc<Client>, gov: Arc<Mutex<Scheduler>>, shared: Arc<Shared>, out: Arc<Out>) {
     use whatsapp_rust::features::{ProfilePictureLookup, ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType};
     loop {
         let next = shared.avatar_queue.lock().unwrap().pop_front();
@@ -211,7 +288,9 @@ async fn avatar_worker(client: Arc<Client>, gov: Arc<Mutex<Governor>>, shared: A
             tokio::time::sleep(Duration::from_secs(5)).await;
         }
         let Ok(jid) = jid_str.parse::<Jid>() else { continue };
-        ask_quietly(&gov, Kind::Lookup).await;
+        if !ask_quietly(&gov, Kind::Lookup, &format!("avatar:{jid_str}"), Prio::Visible, &out).await {
+            continue;
+        }
         let t = Instant::now();
         let old = shared.avatars.lock().unwrap().id(&jid_str).map(str::to_string);
         let target = if jid_str.ends_with("@g.us") { ProfilePictureTarget::Group(&jid) } else { ProfilePictureTarget::Contact(&jid) };
@@ -284,6 +363,9 @@ struct Shared {
     /// The chats whose recent messages were asked of the phone again to get
     /// their media descriptors (once each, ever).
     refreshed: Mutex<std::collections::HashSet<String>>,
+    outbox: outbox::Outbox,
+    /// One send at a time per chat, in the order they were asked.
+    chat_locks: Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 /// Whether the connection is up (the pictures wait while it is not).
@@ -319,9 +401,9 @@ fn prune_media(dir: &std::path::Path) {
 }
 
 /// Uploads a WebP file and sends it as a sticker.
-async fn send_sticker(client: &Client, store: &Mutex<Store>, gov: &Mutex<Governor>, shared: &Shared, out: &Out, chat: &str, path: &std::path::Path) -> Result<(), String> {
-    allow(gov, Kind::Message, true, out).await?;
-    allow(gov, Kind::Media, true, out).await?;
+async fn send_sticker(client: &Client, store: &Mutex<Store>, gov: &Mutex<Scheduler>, shared: &Shared, out: &Out, chat: &str, path: &std::path::Path) -> Result<(), String> {
+    queued(gov, Kind::Message, Prio::Explicit, out).await?;
+    queued(gov, Kind::Media, Prio::Explicit, out).await?;
     let data = std::fs::read(path).map_err(|e| format!("file non leggibile: {e}"))?;
     if data.len() as u64 > (1 << 20) || !data.starts_with(b"RIFF") {
         return Err("non è uno sticker WebP (fino a 1 MB)".into());
@@ -377,10 +459,10 @@ fn send_kind(ext: &str) -> (whatsapp_rust::download::MediaType, &'static str, &'
 
 /// Uploads a file and sends it: a photo, a video, a voice note, a file.
 #[allow(clippy::too_many_arguments)]
-async fn send_file(client: &Client, store: &Mutex<Store>, gov: &Mutex<Governor>, shared: &Shared, out: &Out, chat: &str, path: &std::path::Path, caption: &str, voice: Option<(u32, Vec<u8>)>) -> Result<(), String> {
+async fn send_file(client: &Client, store: &Mutex<Store>, gov: &Mutex<Scheduler>, shared: &Shared, out: &Out, chat: &str, path: &std::path::Path, caption: &str, voice: Option<(u32, Vec<u8>)>) -> Result<(), String> {
     use whatsapp_rust::media::{AudioOptions, DocumentOptions, ImageOptions, VideoOptions};
-    allow(gov, Kind::Message, true, out).await?;
-    allow(gov, Kind::Media, true, out).await?;
+    queued(gov, Kind::Message, Prio::Explicit, out).await?;
+    queued(gov, Kind::Media, Prio::Explicit, out).await?;
     let meta = std::fs::metadata(path).map_err(|e| format!("file non leggibile: {e}"))?;
     if meta.len() > FILE_LIMIT {
         return Err(format!("il file è troppo grande ({} MB)", meta.len() >> 20));
@@ -457,7 +539,13 @@ async fn send_file(client: &Client, store: &Mutex<Store>, gov: &Mutex<Governor>,
 }
 
 /// The file of a message, downloaded and decrypted if it is not on the disk.
-async fn fetch_media(client: &Client, store: &Mutex<Store>, gov: &Mutex<Governor>, shared: &Shared, out: &Out, chat: &str, id: &str) -> Result<PathBuf, String> {
+/// What `fetch_media` says when the same file was already queued.
+const MERGED: &str = "già in coda";
+/// And when it was taken out of the queue.
+pub const CANCELLED: &str = "annullato";
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_media(client: &Client, store: &Mutex<Store>, gov: &Mutex<Scheduler>, shared: &Shared, out: &Out, chat: &str, id: &str, urgent: bool) -> Result<PathBuf, String> {
     use std::io::Write;
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     let msg = store.lock().unwrap().find(chat, id).ok_or("messaggio non trovato")?;
@@ -469,7 +557,12 @@ async fn fetch_media(client: &Client, store: &Mutex<Store>, gov: &Mutex<Governor
     if info.size > FILE_LIMIT {
         return Err(format!("il file è troppo grande ({} MB)", info.size >> 20));
     }
-    allow(gov, Kind::Media, true, out).await?;
+    let (prio, key) = (if urgent { Prio::Explicit } else { Prio::Visible }, format!("{chat}\t{id}"));
+    match wait_turn(gov, Kind::Media, &key, prio, urgent, out).await {
+        Got::Go => {}
+        Got::Merged => return Err(MERGED.into()),
+        Got::Cancelled => return Err(CANCELLED.into()),
+    }
     let _slot = shared.downloads.acquire().await.map_err(|e| e.to_string())?;
     let m = media::message(&msg.media).ok_or("descrittore illeggibile")?;
     let limits = whatsapp_rust::download::DownloadLimits::default();
@@ -576,7 +669,12 @@ pub enum Cmd {
     /// the levels of its waveform, 0 to 100).
     SendFile { chat: String, path: PathBuf, caption: String, voice: Option<(u32, Vec<u8>)> },
     /// The file of a message is wanted (it is downloaded if it is not here).
-    Fetch { chat: String, id: String },
+    /// `urgent`: the person asked (a click, a copy), not the window's own
+    /// wish to show a picture in view.
+    Fetch { chat: String, id: String, urgent: bool },
+    /// These files are no longer wanted: those still waiting for their turn
+    /// are dropped from the queue.
+    Cancel { chat: String, ids: Vec<String> },
     /// Pin, silence, archive or mark a chat: the phone's list changes too.
     Chat { chat: String, act: ChatAct },
     /// Ask the server for the chat flags and the contacts' names again (a
@@ -599,7 +697,8 @@ impl Cmd {
             Cmd::Phone(c) => format!("Phone {c}"),
             Cmd::Read(c) => format!("Read {c}"),
             Cmd::Typing(c) => format!("Typing {c}"),
-            Cmd::Fetch { chat, id } => format!("Fetch {chat} {id}"),
+            Cmd::Fetch { chat, id, urgent } => format!("Fetch {chat} {id} (urgent {urgent})"),
+            Cmd::Cancel { chat, ids } => format!("Cancel {chat} ({} files)", ids.len()),
             Cmd::SendFile { chat, path, caption, voice } => format!("SendFile {chat} (a .{} file, {} chars of caption, voice {})", path.extension().map_or(String::new(), |e| e.to_string_lossy().into_owned()), caption.chars().count(), voice.is_some()),
             Cmd::Chat { chat, act } => format!("Chat {chat} {act:?}"),
             Cmd::Resync => "Resync".into(),
@@ -804,6 +903,9 @@ pub enum Event {
     /// The governor refused (`refused`) or slowed down a call: `what` is
     /// held back for `wait_ms`.
     Limit { what: String, wait_ms: u64, refused: bool },
+    /// What waits in `what`'s queue (the things the person asked for) and
+    /// roughly how long until it is through; none waiting: `waiting` is 0.
+    Queue { what: String, waiting: usize, eta_ms: u64 },
     /// The message was not sent (the reason says why): its text goes back to
     /// the composer.
     SendFailed { chat: String, text: String, reason: String },
@@ -1554,7 +1656,7 @@ async fn run(dir: PathBuf, mut cmds: UnboundedReceiver<Cmd>, out: Out) {
     for line in check::report(&dir).lines() {
         note!("check: {line}");
     }
-    let gov = Arc::new(Mutex::new(Governor::new()));
+    let gov = Arc::new(Mutex::new(Scheduler::new()));
     let (sink, kept, limits) = (out.clone(), store.clone(), gov.clone());
     let durable = Arc::new(Durable { store: store.clone(), out: out.clone(), dir: dir.clone() });
     replay_chunks(&dir, &store, &out);
@@ -1742,7 +1844,8 @@ async fn run(dir: PathBuf, mut cmds: UnboundedReceiver<Cmd>, out: Out) {
         flush(&mut s);
         out.send(Event::Chats(s.chats()));
     }
-    let shared = Arc::new(Shared { asking: Mutex::new(None), dir: dir.clone(), downloads: tokio::sync::Semaphore::new(2), followed: Mutex::new(None), avatar_queue: Mutex::new(Default::default()), avatar_wake: tokio::sync::Notify::new(), avatars: Mutex::new(avatars::Cache::open(&dir)), refreshed: Mutex::new(std::fs::read_to_string(dir.join("refreshed")).unwrap_or_default().lines().map(str::to_string).collect()) });
+    let shared = Arc::new(Shared { asking: Mutex::new(None), dir: dir.clone(), downloads: tokio::sync::Semaphore::new(2), followed: Mutex::new(None), avatar_queue: Mutex::new(Default::default()), avatar_wake: tokio::sync::Notify::new(), avatars: Mutex::new(avatars::Cache::open(&dir)), refreshed: Mutex::new(std::fs::read_to_string(dir.join("refreshed")).unwrap_or_default().lines().map(str::to_string).collect()), outbox: outbox::Outbox::open(&dir), chat_locks: Mutex::new(Default::default()) });
+    tokio::spawn(resend_outbox(client.clone(), store.clone(), gov.clone(), shared.clone(), out.clone()));
     tokio::spawn(avatar_worker(client.clone(), gov.clone(), shared.clone(), out.clone()));
     let main = bot.run();
     tokio::pin!(main);
@@ -1824,30 +1927,86 @@ async fn send_msg(client: &Client, chat: &str, jid: Jid, msg: whatsapp_rust::wap
     r
 }
 
+/// The send lock of a chat: its messages leave one at a time, in the order they were asked.
+fn chat_lock(shared: &Shared, chat: &str) -> Arc<tokio::sync::Mutex<()>> {
+    shared.chat_locks.lock().unwrap().entry(chat.to_string()).or_default().clone()
+}
+
+/// A text of the outbox: waits its turn, is sent, and leaves the outbox
+/// (sent, or failed and given back to the person).
+async fn send_text(client: &Client, store: &Mutex<Store>, gov: &Mutex<Scheduler>, shared: &Shared, out: &Out, item: outbox::Item) {
+    let outbox::Item { id, chat, reply, text } = item;
+    let reply = Some(reply).filter(|r| !r.is_empty());
+    let fail = |reason: String| {
+        note_warn!("send to {chat} ({} chars) not sent: {reason}", text.chars().count());
+        if let Err(e) = shared.outbox.done(&id) {
+            note_err!("outbox: {id} not closed: {e}");
+        }
+        out.send(Event::SendFailed { chat: chat.clone(), text: text.clone(), reason });
+    };
+    let lock = chat_lock(shared, &chat);
+    let _turn = lock.lock().await;
+    if let Err(reason) = queued(gov, Kind::Message, Prio::Explicit, out).await {
+        return fail(reason);
+    }
+    let jid = match chat.parse::<Jid>() {
+        Ok(j) => j,
+        Err(e) => return fail(format!("indirizzo della chat non valido: {e}")),
+    };
+    let quoted = reply.as_deref().and_then(|r| store.lock().unwrap().find(&chat, r));
+    let msg = reply_message(client, &text, reply.as_deref(), quoted.as_ref());
+    if let Err(e) = shared.outbox.sending(&id) {
+        note_err!("outbox: {id} not marked: {e}");
+    }
+    match send_msg(client, &chat, jid, msg.clone()).await {
+        Ok(sent) => {
+            let m = Msg { id: sent.message_id.to_string(), chat: chat.clone(), from: String::new(), name: String::new(), text: text.clone(), time: now_secs(), mine: true, media: String::new(), reply: quote_of(&msg) };
+            echo(store, out, m);
+            if let Err(e) = shared.outbox.done(&id) {
+                note_err!("outbox: {id} not closed: {e}");
+            }
+        }
+        Err(e) => fail(e),
+    }
+}
+
+/// After a start: what was written and not sent is sent now, once the
+/// connection is up; a send that was cut off is not repeated (it may have
+/// left) but said.
+async fn resend_outbox(client: Arc<Client>, store: Arc<Mutex<Store>>, gov: Arc<Mutex<Scheduler>>, shared: Arc<Shared>, out: Arc<Out>) {
+    let left = shared.outbox.recover();
+    if left.queued.is_empty() && left.cut.is_empty() {
+        return;
+    }
+    note!("outbox: {} messages to send again, {} cut off mid-send", left.queued.len(), left.cut.len());
+    for item in &left.cut {
+        note_warn!("outbox: {} to {} was cut off mid-send; not repeated", item.id, item.chat);
+        let _ = shared.outbox.done(&item.id);
+        out.send(Event::Notice(format!("un messaggio a {} è stato interrotto durante l'invio: controlla se è partito", item.chat)));
+    }
+    let waited = Instant::now();
+    while !ONLINE.load(std::sync::atomic::Ordering::SeqCst) && waited.elapsed() < Duration::from_secs(600) {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    for item in left.queued {
+        let (client, store, gov, shared, out) = (client.clone(), store.clone(), gov.clone(), shared.clone(), out.clone());
+        tokio::spawn(async move { send_text(&client, &store, &gov, &shared, &out, item).await });
+        tokio::task::yield_now().await;
+    }
+}
+
 /// One command, away from the loop.
-async fn handle(cmd: Cmd, client: Arc<Client>, store: Arc<Mutex<Store>>, gov: Arc<Mutex<Governor>>, shared: Arc<Shared>, out: Arc<Out>) {
+async fn handle(cmd: Cmd, client: Arc<Client>, store: Arc<Mutex<Store>>, gov: Arc<Mutex<Scheduler>>, shared: Arc<Shared>, out: Arc<Out>) {
     match cmd {
         Cmd::Send { chat, text, reply } => {
-            let fail = |reason: String| {
-                note_warn!("send to {chat} ({} chars) not sent: {reason}", text.chars().count());
-                out.send(Event::SendFailed { chat: chat.clone(), text: text.clone(), reason });
-            };
-            if let Err(reason) = allow(&gov, Kind::Message, true, &out).await {
-                return fail(reason);
+            // Written to the outbox before anything else: it survives a crash
+            // while it waits its turn.
+            let item = outbox::Item { id: format!("{:x}-{}", now_secs(), SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst)), chat: chat.clone(), reply: reply.clone().unwrap_or_default(), text: text.clone() };
+            if let Err(e) = shared.outbox.add(&item) {
+                note_err!("send to {chat}: outbox not written: {e}");
+                return out.send(Event::SendFailed { chat, text, reason: format!("coda di invio non scritta: {e}") });
             }
-            let jid = match chat.parse::<Jid>() {
-                Ok(j) => j,
-                Err(e) => return fail(format!("indirizzo della chat non valido: {e}")),
-            };
-            let quoted = reply.as_deref().and_then(|r| store.lock().unwrap().find(&chat, r));
-            let msg = reply_message(&client, &text, reply.as_deref(), quoted.as_ref());
-            match send_msg(&client, &chat, jid, msg.clone()).await {
-                Ok(sent) => {
-                    let m = Msg { id: sent.message_id.to_string(), chat: chat.clone(), from: String::new(), name: String::new(), text: text.clone(), time: now_secs(), mine: true, media: String::new(), reply: quote_of(&msg) };
-                    echo(&store, &out, m);
-                }
-                Err(e) => fail(e),
-            }
+            send_text(&client, &store, &gov, &shared, &out, item).await;
         }
         Cmd::Avatars(jids) => {
             let now = now_secs();
@@ -1881,13 +2040,15 @@ async fn handle(cmd: Cmd, client: Arc<Client>, store: Arc<Mutex<Store>>, gov: Ar
             }
         }
         Cmd::SendSticker { chat, path } => {
+            let lock = chat_lock(&shared, &chat);
+            let _turn = lock.lock().await;
             if let Err(reason) = send_sticker(&client, &store, &gov, &shared, &out, &chat, &path).await {
                 note_warn!("send of a sticker to {chat} not sent: {reason}");
                 out.send(Event::Notice(format!("sticker non inviato: {reason}")));
             }
         }
         Cmd::Msg { chat, id, act } => {
-            if let Err(reason) = allow(&gov, if matches!(act, MsgAct::React(_)) { Kind::Action } else { Kind::Message }, true, &out).await {
+            if let Err(reason) = queued(&gov, if matches!(act, MsgAct::React(_)) { Kind::Action } else { Kind::Message }, Prio::Explicit, &out).await {
                 return out.send(Event::Notice(reason));
             }
             if let Err(e) = message_act(&client, &store, &out, &chat, &id, act).await {
@@ -1915,11 +2076,6 @@ async fn handle(cmd: Cmd, client: Arc<Client>, store: Arc<Mutex<Store>>, gov: Ar
             // Pictures and files of messages stored before descriptors were kept:
             // the phone is asked once for this chat's latest messages, which come
             // with them (a bounded request, behind the Lookup budget).
-            let bare = store.lock().unwrap().undescribed(&chat, PAGE);
-            if bare > 0 && !shared.refreshed.lock().unwrap().contains(&chat) {
-                note!("open {chat}: {bare} of the last {PAGE} messages are media with no descriptor");
-                refresh_descriptors(&client, &store, &gov, &shared, &out, &chat).await;
-            }
             // Online and last seen: for the chat in front only, one at a time.
             if chat.ends_with("@s.whatsapp.net") && permit(&gov, Kind::Lookup) {
                 if let Ok(jid) = chat.parse::<Jid>() {
@@ -1929,6 +2085,11 @@ async fn handle(cmd: Cmd, client: Arc<Client>, store: Arc<Mutex<Store>>, gov: Ar
                     }
                     let _ = call("presence_subscribe", &chat, client.presence().subscribe(jid)).await;
                 }
+            }
+            let bare = store.lock().unwrap().undescribed(&chat, PAGE);
+            if bare > 0 && !shared.refreshed.lock().unwrap().contains(&chat) {
+                note!("open {chat}: {bare} of the last {PAGE} messages are media with no descriptor");
+                refresh_descriptors(&client, &store, &gov, &shared, &out, &chat).await;
             }
         }
         Cmd::Older { chat, have } => {
@@ -1956,9 +2117,8 @@ async fn handle(cmd: Cmd, client: Arc<Client>, store: Arc<Mutex<Store>>, gov: Ar
                 None if listed > 0 => (String::new(), false, listed + 1),
                 None => return out.send(Event::PhoneAnswer { chat, text: "nessun messaggio da cui partire".into() }),
             };
-            if let Err(reason) = allow(&gov, Kind::Lookup, false, &out).await {
-                note_warn!("phone {chat}: not asked: {reason}");
-                return out.send(Event::PhoneAnswer { chat, text: reason });
+            if wait_turn(&gov, Kind::Lookup, &format!("phone:{chat}"), Prio::Explicit, true, &out).await != Got::Go {
+                return out.send(Event::PhoneAnswer { chat, text: "richiesta già in coda".into() });
             }
             if shared.asking.lock().unwrap().replace(Instant::now()).is_some_and(|t| t.elapsed() < ASKING_FOR) {
                 note!("phone {chat}: another request is still out");
@@ -1971,18 +2131,30 @@ async fn handle(cmd: Cmd, client: Arc<Client>, store: Arc<Mutex<Store>>, gov: Ar
             }
         }
         Cmd::SendFile { chat, path, caption, voice } => {
+            let lock = chat_lock(&shared, &chat);
+            let _turn = lock.lock().await;
             if let Err(reason) = send_file(&client, &store, &gov, &shared, &out, &chat, &path, &caption, voice).await {
                 note_warn!("send of a file to {chat} not sent: {reason}");
                 out.send(Event::SendFailed { chat, text: caption, reason });
             }
         }
-        Cmd::Fetch { chat, id } => match fetch_media(&client, &store, &gov, &shared, &out, &chat, &id).await {
+        Cmd::Fetch { chat, id, urgent } => match fetch_media(&client, &store, &gov, &shared, &out, &chat, &id, urgent).await {
             Ok(path) => out.send(Event::Media { chat, id, path }),
+            Err(e) if e == MERGED => {}
             Err(e) => out.send(Event::MediaFailed { chat, id, reason: e }),
         },
+        Cmd::Cancel { chat, ids } => {
+            let n = ids.iter().filter(|id| gov.lock().unwrap().cancel(Kind::Media, &format!("{chat}\t{id}"))).count();
+            note!("cancel {chat}: {n} of {} files taken out of the queue", ids.len());
+            announce(&gov, Kind::Media, &out);
+        }
         Cmd::Read(chat) => {
             // Receipts for what the other side wrote last, not for the whole
-            // chat: one call, and only when the person is looking.
+            // chat: one call per chat however many were asked (the requests
+            // waiting for their turn are one), and only when the person is looking.
+            if wait_turn(&gov, Kind::Receipt, &format!("read:{chat}"), Prio::Visible, false, &out).await != Got::Go {
+                return;
+            }
             let (ids, sender): (Vec<String>, Option<String>) = {
                 let s = store.lock().unwrap();
                 let m: Vec<Msg> = s.messages(&chat, 20).into_iter().rev().filter(|m| !m.mine).take(5).collect();
@@ -1990,10 +2162,6 @@ async fn handle(cmd: Cmd, client: Arc<Client>, store: Arc<Mutex<Store>>, gov: Ar
             };
             if ids.is_empty() {
                 note!("read {chat}: nothing to mark");
-                return;
-            }
-            if let Err(reason) = allow(&gov, Kind::Receipt, false, &out).await {
-                note_warn!("read {chat}: skipped: {reason}");
                 return;
             }
             let (Ok(jid), sender) = (chat.parse::<Jid>(), sender.and_then(|s| s.parse::<Jid>().ok())) else {
@@ -2005,7 +2173,7 @@ async fn handle(cmd: Cmd, client: Arc<Client>, store: Arc<Mutex<Store>>, gov: Ar
             let _ = call("mark_as_read", &chat, client.mark_as_read(&jid, if group { sender.as_ref() } else { None }, &refs)).await;
         }
         Cmd::Typing(chat) => {
-            if let Err(reason) = allow(&gov, Kind::Typing, false, &out).await {
+            if let Err(reason) = stale(&gov, Kind::Typing) {
                 note_warn!("typing {chat}: skipped: {reason}");
                 return;
             }
@@ -2014,7 +2182,7 @@ async fn handle(cmd: Cmd, client: Arc<Client>, store: Arc<Mutex<Store>>, gov: Ar
             }
         }
         Cmd::Chat { chat, act } => {
-            if let Err(reason) = allow(&gov, Kind::Action, true, &out).await {
+            if let Err(reason) = queued(&gov, Kind::Action, Prio::Explicit, &out).await {
                 return out.send(Event::Notice(reason));
             }
             let Ok(jid) = chat.parse::<Jid>() else { return };
@@ -2046,7 +2214,7 @@ async fn handle(cmd: Cmd, client: Arc<Client>, store: Arc<Mutex<Store>>, gov: Ar
             }
         }
         Cmd::Resync => {
-            if let Err(reason) = allow(&gov, Kind::Lookup, false, &out).await {
+            if let Err(reason) = queued(&gov, Kind::Lookup, Prio::Explicit, &out).await {
                 return out.send(Event::Notice(format!("risincronizzazione: {reason}")));
             }
             use whatsapp_rust::{AppStateResyncMode, WAPatchName};
@@ -2091,29 +2259,15 @@ async fn handle(cmd: Cmd, client: Arc<Client>, store: Arc<Mutex<Store>>, gov: Ar
     }
 }
 
-/// Asks the governor; waits when it says to (for what the person asked
-/// for), refuses otherwise. The window is told of every delay and refusal;
-/// the error is the reason, for the person.
-async fn allow(gov: &Mutex<Governor>, kind: Kind, wait: bool, out: &Out) -> Result<(), String> {
-    let limit = |wait: Duration, refused: bool| out.send(Event::Limit { what: kind.label().into(), wait_ms: wait.as_millis() as u64, refused });
-    loop {
-        let verdict = gov.lock().unwrap().ask(kind, Instant::now());
-        note!("governor {kind:?}: {verdict:?}");
-        match verdict {
-            Verdict::Now => return Ok(()),
-            Verdict::After(d) if wait => {
-                // A short gap between two messages is routine; a long wait is told.
-                if d > Duration::from_secs(3) {
-                    limit(d, false);
-                }
-                tokio::time::sleep(d).await;
-            }
-            Verdict::After(d) => return Err(format!("troppo presto, ancora {} ms", d.as_millis())),
-            Verdict::Refused(d) => {
-                limit(d, true);
-                return Err(format!("limite {}: riprova tra {} s", kind.label(), d.as_secs() + 1));
-            }
-            Verdict::Banned(d) => return Err(format!("numero sospeso da WhatsApp, ancora {} min", d.as_secs().div_ceil(60))),
+/// For what goes stale (typing, presence): done now or not at all, and no
+/// word to the window.
+fn stale(gov: &Mutex<Scheduler>, kind: Kind) -> Result<(), String> {
+    let verdict = gov.lock().unwrap().ask(kind, Instant::now());
+    match verdict {
+        Verdict::Now => Ok(()),
+        v => {
+            note!("governor {kind:?}: dropped, {v:?}");
+            Err(format!("{v:?}"))
         }
     }
 }

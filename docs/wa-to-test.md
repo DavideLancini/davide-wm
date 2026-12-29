@@ -45,6 +45,7 @@ Sending was checked on the real account on 2026-12-17 (the log showed verdict No
 
 27. Open the window: the pictures of the chats in view appear within a second or two (those already on the disk at once), also with no message coming; Ctrl+Q closes the window and disconnects (the journal says `quit asked`), `msg wa` connects again.
 28. Select messages with a photo, a document and a voice note (text too) and press Ctrl+C: pasting in a terminal gives the text with each file's absolute path on its own line under its sender line; files not yet downloaded are fetched first (header: scarico N file…, Esc cancels); one that fails shows `[non scaricato: …]`. Selecting only attachments and pasting in the file manager pastes the files.
+29. Select ten files and copy: the header counts `scarico 3 di 10, circa N s` and nothing says "limite file"; Esc stops it. Paste ten lines quickly in a chat: they leave in order, the header says `messaggi: N in coda`. `journalctl -t davide-wa | grep queue` shows enqueued/released/cancelled. Kill the compositor with messages queued: after the restart they go out once.
 
 If something does not work, `journalctl -t davide-wa` says what was asked, what the governor and the library answered and how long it took (no message texts).
 

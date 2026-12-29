@@ -510,6 +510,7 @@ fn draw_body(c: &mut Canvas, g: &mut Glyphs, wa: &Wa, size: (i32, i32), focused:
     let (line, color) = match &alert {
         Some((colour, text)) => (text.clone(), *colour),
         None if wa.note.is_some() => (wa.note.clone().unwrap_or_default(), theme::DIM),
+        None if wa.queue_line().is_some() => (wa.queue_line().unwrap_or_default(), theme::DIM),
         None if reply_line.is_some() => (reply_line.unwrap_or_default(), SKIN.accent),
         None if live.is_some() && hint.is_empty() => (live.unwrap_or_default(), SKIN.accent),
         None if !hint.is_empty() => (hint.to_string(), theme::DIM),

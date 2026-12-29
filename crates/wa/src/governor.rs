@@ -3,10 +3,13 @@
 //! Everything the account sends goes through a `Governor`, which says when it
 //! may happen: what the person does is let through at a human pace, what the
 //! program would do on its own (profile pictures, group details, receipts for
-//! messages nobody looked at) is spaced out and capped, and a burst is
-//! refused rather than queued.
+//! messages nobody looked at) is spaced out and capped. What the person asked
+//! for, or must happen in the end (sends, files, pictures, history), is not
+//! refused when it comes in a burst: the `Scheduler` queues it per kind and
+//! releases it at the kind's budget, nothing lost; what goes stale (typing,
+//! presence) is still dropped when late.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 /// Kinds of calls, each with its own budget.
@@ -102,6 +105,13 @@ impl Governor {
         self.banned = None;
     }
 
+    /// How many calls of `kind` the budget still allows in the minute.
+    pub fn free(&self, kind: Kind, now: Instant) -> usize {
+        let b = kind.budget();
+        let used = self.kinds.iter().find(|(k, _)| *k == kind).map_or(0, |(_, l)| l.iter().filter(|t| now.duration_since(**t) < b.per).count());
+        b.max.saturating_sub(used)
+    }
+
     /// May a call of `kind` happen at `now`? `Now` counts it.
     pub fn ask(&mut self, kind: Kind, now: Instant) -> Verdict {
         match self.banned {
@@ -133,6 +143,149 @@ impl Governor {
         }
         log.push_back(now);
         Verdict::Now
+    }
+}
+
+/// How much a queued request matters, inside its kind: what the person
+/// just asked for goes before what is on screen, which goes before what the
+/// program wants to know for itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Prio {
+    Background,
+    Visible,
+    Explicit,
+}
+
+/// A place in a kind's queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ticket(u64);
+
+/// Where a ticket stands.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Turn {
+    /// Go ahead (it is counted and the ticket is spent).
+    Go,
+    /// Not yet: look again after this long.
+    Wait(Duration),
+    /// It was cancelled; the ticket is spent.
+    Cancelled,
+}
+
+struct Entry {
+    ticket: Ticket,
+    key: String,
+    prio: Prio,
+    since: Instant,
+    /// Whether the window is told of it (a quiet one is the program's own).
+    loud: bool,
+}
+
+/// The governor with a queue per kind: requests wait their turn (highest
+/// priority first, then in order of arrival) and are released one at a time
+/// at the kind's rate.
+#[derive(Default)]
+pub struct Scheduler {
+    gov: Governor,
+    queues: HashMap<Kind, Vec<Entry>>,
+    next: u64,
+}
+
+impl Scheduler {
+    pub fn new() -> Scheduler {
+        Scheduler::default()
+    }
+
+    pub fn ban(&mut self, until: Instant) {
+        self.gov.ban(until);
+    }
+
+    pub fn unban(&mut self) {
+        self.gov.unban();
+    }
+
+    /// For what is dropped when late rather than queued (typing, presence):
+    /// the governor's verdict, but never ahead of what is already waiting.
+    pub fn ask(&mut self, kind: Kind, now: Instant) -> Verdict {
+        if self.depth(kind) > 0 {
+            return Verdict::After(Duration::from_millis(250));
+        }
+        self.gov.ask(kind, now)
+    }
+
+    /// Joins `kind`'s queue under `key`. A key already waiting is not queued
+    /// twice: its priority is raised if this one matters more, and `None`
+    /// says so.
+    pub fn enqueue(&mut self, kind: Kind, key: &str, prio: Prio, loud: bool, now: Instant) -> Option<Ticket> {
+        let q = self.queues.entry(kind).or_default();
+        if let Some(e) = q.iter_mut().find(|e| e.key == key) {
+            e.prio = e.prio.max(prio);
+            e.loud |= loud;
+            return None;
+        }
+        self.next += 1;
+        let ticket = Ticket(self.next);
+        q.push(Entry { ticket, key: key.to_string(), prio, since: now, loud });
+        Some(ticket)
+    }
+
+    /// Takes a waiting request out. Whether there was one.
+    pub fn cancel(&mut self, kind: Kind, key: &str) -> bool {
+        let Some(q) = self.queues.get_mut(&kind) else { return false };
+        let n = q.len();
+        q.retain(|e| e.key != key);
+        q.len() != n
+    }
+
+    /// The request's turn: it goes when it is the first of its queue (by
+    /// priority, then arrival) and the budget allows.
+    pub fn poll(&mut self, ticket: Ticket, kind: Kind, now: Instant) -> Turn {
+        let Some(q) = self.queues.get(&kind) else { return Turn::Cancelled };
+        if !q.iter().any(|e| e.ticket == ticket) {
+            return Turn::Cancelled;
+        }
+        let head = q.iter().max_by_key(|e| (e.prio, std::cmp::Reverse(e.ticket.0))).map(|e| e.ticket);
+        if head != Some(ticket) {
+            return Turn::Wait(Duration::from_millis(200));
+        }
+        let wait = match self.gov.ask(kind, now) {
+            Verdict::Now => {
+                if let Some(q) = self.queues.get_mut(&kind) {
+                    q.retain(|e| e.ticket != ticket);
+                }
+                return Turn::Go;
+            }
+            Verdict::After(d) | Verdict::Refused(d) => d,
+            Verdict::Banned(d) => d.min(Duration::from_secs(30)),
+        };
+        Turn::Wait(wait.max(Duration::from_millis(20)))
+    }
+
+    /// How many wait in `kind`'s queue, and how many of those the window is
+    /// told about.
+    pub fn depth(&self, kind: Kind) -> usize {
+        self.queues.get(&kind).map_or(0, Vec::len)
+    }
+
+    pub fn loud_depth(&self, kind: Kind) -> usize {
+        self.queues.get(&kind).map_or(0, |q| q.iter().filter(|e| e.loud).count())
+    }
+
+    /// Roughly how long until the queue is empty: the calls the minute still
+    /// allows at the kind's gap, the rest at its sustained rate.
+    pub fn eta(&self, kind: Kind, now: Instant) -> Duration {
+        let n = self.depth(kind);
+        let b = kind.budget();
+        let free = self.gov.free(kind, now).min(n);
+        b.gap * free as u32 + (b.per / b.max as u32) * (n - free) as u32
+    }
+
+    /// How long the ticket's request has waited.
+    pub fn waited(&self, kind: Kind, ticket: Ticket, now: Instant) -> Option<Duration> {
+        self.queues.get(&kind)?.iter().find(|e| e.ticket == ticket).map(|e| now.duration_since(e.since))
+    }
+
+    pub fn banned(&self, now: Instant) -> Option<Duration> {
+        self.gov.banned.filter(|u| *u > now).map(|u| u - now)
     }
 }
 
@@ -214,5 +367,98 @@ mod tests {
         assert_eq!(g.ask(Kind::Message, t + Duration::from_secs(100)), Verdict::Banned(Duration::from_secs(500)));
         assert!(matches!(g.ask(Kind::Typing, t), Verdict::Banned(_)));
         assert_eq!(g.ask(Kind::Message, t + Duration::from_secs(601)), Verdict::Now);
+    }
+
+    /// Runs the scheduler on a fake clock: every request polls each 100 ms.
+    fn drain(s: &mut Scheduler, kind: Kind, tickets: &[(Ticket, &'static str)], t0: Instant) -> Vec<(&'static str, Duration)> {
+        let mut now = t0;
+        let mut waiting: Vec<_> = tickets.to_vec();
+        let mut out = Vec::new();
+        while !waiting.is_empty() {
+            waiting.retain(|(t, name)| match s.poll(*t, kind, now) {
+                Turn::Go => {
+                    out.push((*name, now - t0));
+                    false
+                }
+                Turn::Wait(_) => true,
+                Turn::Cancelled => false,
+            });
+            now += Duration::from_millis(100);
+            assert!(now - t0 < Duration::from_secs(3600), "never drained");
+        }
+        out
+    }
+
+    const NAMES: [&str; 20] = ["f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12", "f13", "f14", "f15", "f16", "f17", "f18", "f19"];
+
+    #[test]
+    fn a_burst_of_downloads_waits_in_order_at_the_budget() {
+        let mut s = Scheduler::new();
+        let t = Instant::now();
+        let tickets: Vec<_> = NAMES.iter().map(|n| (s.enqueue(Kind::Media, n, Prio::Explicit, true, t).unwrap(), *n)).collect();
+        assert_eq!(s.depth(Kind::Media), 20);
+        let done = drain(&mut s, Kind::Media, &tickets, t);
+        assert_eq!(done.iter().map(|d| d.0).collect::<Vec<_>>(), NAMES);
+        // None refused, none lost; 6 a minute: the 20th goes in the fourth minute, and no minute holds more than 6.
+        assert_eq!(done.len(), 20);
+        assert!(done[19].1 >= Duration::from_secs(180) && done[19].1 < Duration::from_secs(240), "{:?}", done[19].1);
+        for w in done.windows(7) {
+            assert!(w[6].1 - w[0].1 >= Duration::from_secs(60), "7 in under a minute");
+        }
+        assert_eq!(s.depth(Kind::Media), 0);
+    }
+
+    #[test]
+    fn a_waiting_request_can_be_cancelled_and_a_duplicate_is_one() {
+        let mut s = Scheduler::new();
+        let t = Instant::now();
+        let a = s.enqueue(Kind::Media, "a", Prio::Visible, false, t).unwrap();
+        let b = s.enqueue(Kind::Media, "b", Prio::Visible, false, t).unwrap();
+        let c = s.enqueue(Kind::Media, "c", Prio::Visible, false, t).unwrap();
+        assert!(s.enqueue(Kind::Media, "b", Prio::Explicit, true, t).is_none(), "the same key is one request");
+        assert_eq!(s.depth(Kind::Media), 3);
+        assert!(s.cancel(Kind::Media, "a"));
+        assert!(!s.cancel(Kind::Media, "a"));
+        assert_eq!(s.poll(a, Kind::Media, t), Turn::Cancelled);
+        // b was raised to Explicit by its duplicate: it goes before c.
+        assert_eq!(s.poll(c, Kind::Media, t), Turn::Wait(Duration::from_millis(200)));
+        assert_eq!(s.poll(b, Kind::Media, t), Turn::Go);
+        let done = drain(&mut s, Kind::Media, &[(c, "c")], t);
+        assert_eq!(done[0].0, "c");
+    }
+
+    #[test]
+    fn what_the_person_asked_goes_before_what_is_in_view_before_the_background() {
+        let mut s = Scheduler::new();
+        let t = Instant::now();
+        let bg = s.enqueue(Kind::Lookup, "bg", Prio::Background, false, t).unwrap();
+        let view = s.enqueue(Kind::Lookup, "view", Prio::Visible, false, t).unwrap();
+        let asked = s.enqueue(Kind::Lookup, "asked", Prio::Explicit, true, t).unwrap();
+        let done = drain(&mut s, Kind::Lookup, &[(bg, "bg"), (view, "view"), (asked, "asked")], t);
+        assert_eq!(done.iter().map(|d| d.0).collect::<Vec<_>>(), ["asked", "view", "bg"]);
+    }
+
+    #[test]
+    fn thirty_sends_keep_their_order_and_none_is_refused() {
+        let mut s = Scheduler::new();
+        let t = Instant::now();
+        let names: Vec<&'static str> = (0..30).map(|i| &*Box::leak(format!("m{i}").into_boxed_str())).collect();
+        let tickets: Vec<_> = names.iter().map(|n| (s.enqueue(Kind::Message, n, Prio::Explicit, true, t).unwrap(), *n)).collect();
+        let done = drain(&mut s, Kind::Message, &tickets, t);
+        assert_eq!(done.iter().map(|d| d.0).collect::<Vec<_>>(), names);
+        // 20 a minute: the 30th is out in the second minute.
+        assert!(done[29].1 >= Duration::from_secs(60) && done[29].1 < Duration::from_secs(120), "{:?}", done[29].1);
+        assert!(s.eta(Kind::Message, t) == Duration::ZERO);
+    }
+
+    #[test]
+    fn what_is_dropped_when_late_does_not_jump_the_queue() {
+        let mut s = Scheduler::new();
+        let t = Instant::now();
+        let a = s.enqueue(Kind::Lookup, "a", Prio::Explicit, true, t).unwrap();
+        assert!(matches!(s.ask(Kind::Lookup, t), Verdict::After(_)));
+        assert_eq!(s.poll(a, Kind::Lookup, t), Turn::Go);
+        assert_eq!(s.ask(Kind::Typing, t), Verdict::Now);
+        assert!(s.eta(Kind::Media, t).is_zero());
     }
 }

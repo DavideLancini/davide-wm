@@ -43,6 +43,8 @@ const SHOWN: Duration = Duration::from_secs(2);
 const FAILURE_SHOWN: Duration = Duration::from_secs(30);
 /// A message still on its way after this long is shown as slow.
 const SLOW_SEND: Duration = Duration::from_secs(3);
+/// A send waiting in the queue is slow only after this long.
+const QUEUE_TROUBLE: Duration = Duration::from_secs(120);
 
 mod key {
     pub const RETURN: u32 = 0xff0d;
@@ -153,6 +155,7 @@ fn word_at(text: &str, at: usize) -> (usize, usize) {
 pub struct CopyJob {
     req: Vec<(String, (usize, usize))>,
     pending: Vec<String>,
+    total: usize,
     failed: Vec<(String, String)>,
 }
 
@@ -464,6 +467,8 @@ pub struct Wa {
     drop: Option<u32>,
     /// A copy waiting for the files of the messages it takes.
     copying: Option<CopyJob>,
+    /// What waits in the back end's queues: what, how many, roughly how long.
+    queues: HashMap<String, (usize, Duration)>,
     /// Why a file did not come, by message id.
     reasons: HashMap<String, String>,
     /// Where the data directory is (the files are under `media/`).
@@ -489,7 +494,7 @@ pub struct Wa {
 
 impl Default for Wa {
     fn default() -> Wa {
-        Wa { windows: Vec::new(), backend: None, step: Step::Starting, notice: None, failure: None, drafts: Vec::new(), held: None, ban: None, sending: Vec::new(), chats: Vec::new(), open: None, msgs: Vec::new(), list_scroll: Scroller::new(), folder: 0, filter: Editor::new(), picked: 0, focus: Focus::Filter, scroll: Scroller::new(), extent: (0.0, String::new()), follow_key: String::new(), exhausted: false, phone_line: None, phone_asked: None, asked: None, composer: Editor::new(), active: false, typing: None, menu: None, media: HashMap::new(), acks: HashMap::new(), reactions: HashMap::new(), typing_in: HashMap::new(), online: HashMap::new(), replying: None, editing: None, forwarding: None, files: HashMap::new(), follow: HashMap::new(), fetching: HashSet::new(), fetch_failed: HashSet::new(), playing: None, player: None, recorder: None, recording: None, dropping: false, drop: None, copying: None, reasons: HashMap::new(), dir: ::wa::dir(), emojis: None, stickers: None, sticker_pics: HashMap::new(), avatars: HashMap::new(), avatars_asked: HashSet::new(), sel: None, selecting: false, chooser: None, note: None, notices: Vec::new(), notified: Vec::new() }
+        Wa { windows: Vec::new(), backend: None, step: Step::Starting, notice: None, failure: None, drafts: Vec::new(), held: None, ban: None, sending: Vec::new(), chats: Vec::new(), open: None, msgs: Vec::new(), list_scroll: Scroller::new(), folder: 0, filter: Editor::new(), picked: 0, focus: Focus::Filter, scroll: Scroller::new(), extent: (0.0, String::new()), follow_key: String::new(), exhausted: false, phone_line: None, phone_asked: None, asked: None, composer: Editor::new(), active: false, typing: None, menu: None, media: HashMap::new(), acks: HashMap::new(), reactions: HashMap::new(), typing_in: HashMap::new(), online: HashMap::new(), replying: None, editing: None, forwarding: None, files: HashMap::new(), follow: HashMap::new(), fetching: HashSet::new(), fetch_failed: HashSet::new(), playing: None, player: None, recorder: None, recording: None, dropping: false, drop: None, copying: None, queues: HashMap::new(), reasons: HashMap::new(), dir: ::wa::dir(), emojis: None, stickers: None, sticker_pics: HashMap::new(), avatars: HashMap::new(), avatars_asked: HashSet::new(), sel: None, selecting: false, chooser: None, note: None, notices: Vec::new(), notified: Vec::new() }
     }
 }
 
@@ -790,7 +795,16 @@ impl Wa {
             return Some((Level::Limit, text));
         }
         let oldest = self.sending.iter().map(|t| now.saturating_duration_since(*t)).max()?;
-        (oldest > SLOW_SEND).then(|| (Level::Limit, format!("invio in corso da {} s", oldest.as_secs())))
+        let limit = if self.queues.contains_key("messaggi") { QUEUE_TROUBLE } else { SLOW_SEND };
+        (oldest > limit).then(|| (Level::Limit, format!("invio in corso da {} s", oldest.as_secs())))
+    }
+
+    /// What waits in the back end, for the header: not a failure, a queue.
+    pub(crate) fn queue_line(&self) -> Option<String> {
+        let mut all: Vec<_> = self.queues.iter().collect();
+        all.sort();
+        let parts: Vec<String> = all.iter().map(|(what, (n, eta))| format!("{what}: {n} in coda, circa {} s", eta.as_secs().max(1))).collect();
+        (!parts.is_empty()).then(|| parts.join(" · "))
     }
 
     /// Something in the indicator changes with time.
@@ -813,6 +827,16 @@ impl Wa {
     /// Opens a chat: its messages are asked for, the view goes to the end.
     fn open_chat(&mut self, id: &str) -> Vec<Cmd> {
         self.keep_draft();
+        let mut cmds = Vec::new();
+        if let Some(old) = self.open.clone().filter(|o| o != id) {
+            // Files wanted for the chat left behind are not wanted any more.
+            let ids: Vec<String> = self.fetching.drain().collect();
+            self.follow.clear();
+            self.copying = None;
+            if !ids.is_empty() {
+                cmds.push(Cmd::Cancel { chat: old, ids });
+            }
+        }
         self.open = Some(id.to_string());
         self.msgs.clear();
         self.reactions.clear();
@@ -827,7 +851,8 @@ impl Wa {
             self.composer.insert_text(&text);
         }
         self.focus = Focus::Composer;
-        vec![Cmd::Open(id.to_string())]
+        cmds.push(Cmd::Open(id.to_string()));
+        cmds
     }
 
     /// What was written in the open chat and not sent stays for when it is opened again.
@@ -1281,7 +1306,7 @@ impl Client<Wa> {
             return self.wa_copy_finish(&req, &[]);
         }
         note!("window: copy of {} messages waits for {} files", req.len(), pending.len());
-        self.app.copying = Some(CopyJob { req, pending, failed: Vec::new() });
+        self.app.copying = Some(CopyJob { req, total: pending.len(), pending, failed: Vec::new() });
         self.wa_copy_go_on();
     }
 
@@ -1304,7 +1329,10 @@ impl Client<Wa> {
             return self.wa_copy_finish(&req, &failed);
         }
         let next = job.pending[0].clone();
-        self.app.say(&format!("scarico {} file…", job.pending.len()));
+        let total = job.total;
+        let done = total.saturating_sub(job.pending.len());
+        let eta = self.app.queues.get("file").map_or(Duration::from_secs(10 * job.pending.len() as u64), |q| q.1);
+        self.app.say(&format!("scarico {} di {total}, circa {} s", done + 1, eta.as_secs().max(1)));
         self.app.copying = Some(job);
         if !self.app.fetching.contains(&next) {
             self.wa_want(&next, Follow::View);
@@ -1386,6 +1414,13 @@ impl Client<Wa> {
                 Event::Notice(n) => {
                     note!("window: notice shown: {n}");
                     t.notice = Some(n);
+                }
+                Event::Queue { what, waiting, eta_ms } => {
+                    if waiting == 0 {
+                        t.queues.remove(&what);
+                    } else {
+                        t.queues.insert(what, (waiting, Duration::from_millis(eta_ms)));
+                    }
                 }
                 Event::Limit { what, wait_ms, refused } => {
                     let (now, wait) = (Instant::now(), Duration::from_millis(wait_ms));
@@ -1494,7 +1529,7 @@ impl Client<Wa> {
                     t.follow.remove(&id);
                     t.note = None;
                     t.reasons.insert(id.clone(), reason.clone());
-                    if t.copying.is_none() {
+                    if t.copying.is_none() && reason != ::wa::CANCELLED {
                         t.failure = Some((reason, Instant::now() + FAILURE_SHOWN));
                     }
                 }
@@ -1608,6 +1643,7 @@ impl Client<Wa> {
         let t = &mut self.app;
         let mut cmds = Vec::new();
         let mut copy = None;
+        let mut cancel = None;
         let mut older = false;
         // Ctrl+Tab: the next folder (Ctrl+Shift+Tab: the one before).
         if (t.emojis.is_some() || t.stickers.is_some()) && sym == key::ESCAPE {
@@ -1622,7 +1658,15 @@ impl Client<Wa> {
         } else if t.menu.is_some() && sym == key::ESCAPE {
             t.menu = None;
         } else if sym == key::ESCAPE && t.copying.is_some() {
-            t.copying = None;
+            if let Some(job) = t.copying.take() {
+                if let Some(chat) = t.open.clone() {
+                    cancel = Some(Cmd::Cancel { chat, ids: job.pending.clone() });
+                }
+                for id in &job.pending {
+                    t.fetching.remove(id);
+                    t.follow.remove(id);
+                }
+            }
             t.say("copia annullata");
         } else if sym == key::ESCAPE && t.sel.is_some() {
             t.sel = None;
@@ -1734,6 +1778,9 @@ impl Client<Wa> {
             }
         }
         for cmd in cmds {
+            self.wa_send(cmd);
+        }
+        if let Some(cmd) = cancel {
             self.wa_send(cmd);
         }
         if let Some(req) = copy {
@@ -2157,6 +2204,12 @@ impl Client<Wa> {
 
     /// The file of a message, to do `f` with when it is here.
     fn wa_want(&mut self, id: &str, f: Follow) {
+        self.wa_want_as(id, f, true);
+    }
+
+    /// As `wa_want`; `urgent` is what the person asked for, not a picture
+    /// the window shows on its own.
+    fn wa_want_as(&mut self, id: &str, f: Follow, urgent: bool) {
         if let Some(path) = self.app.files.get(id).filter(|p| p.exists()).cloned() {
             return self.wa_follow_file(id, &path, f);
         }
@@ -2168,7 +2221,7 @@ impl Client<Wa> {
         self.app.follow.insert(id.to_string(), f);
         self.app.fetching.insert(id.to_string());
         self.app.say("scarico il file…");
-        self.wa_send(Cmd::Fetch { chat, id: id.to_string() });
+        self.wa_send(Cmd::Fetch { chat, id: id.to_string(), urgent });
     }
 
     /// An act chosen in a message's menu.
@@ -2343,7 +2396,7 @@ impl Client<Wa> {
         }
         let room = 2usize.saturating_sub(self.app.fetching.len());
         for id in want.into_iter().take(room) {
-            self.wa_want(&id, Follow::View);
+            self.wa_want_as(&id, Follow::View, false);
         }
     }
 
@@ -2729,6 +2782,19 @@ mod tests {
         assert!(c.text.ends_with("[non scaricato: 📷 Foto]"), "{}", c.text);
         assert_eq!(c.files.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_queue_is_a_line_in_the_header_not_a_failure() {
+        let now = Instant::now();
+        let mut w = Wa::default();
+        w.queues.insert("file".into(), (9, Duration::from_secs(40)));
+        w.sending.push(now);
+        w.queues.insert("messaggi".into(), (3, Duration::from_secs(9)));
+        assert_eq!(w.queue_line().as_deref(), Some("file: 9 in coda, circa 40 s · messaggi: 3 in coda, circa 9 s"));
+        // A send waiting its turn is not slow until it has waited two minutes.
+        assert_eq!(w.indicator(now + Duration::from_secs(30)), None);
+        assert_eq!(w.indicator(now + Duration::from_secs(130)).map(|i| i.0), Some(Level::Limit));
     }
 
     #[test]
