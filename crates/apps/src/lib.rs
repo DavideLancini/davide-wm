@@ -31,6 +31,8 @@ pub mod mail;
 pub mod notes;
 pub mod textedit;
 pub mod tasks;
+#[cfg(test)]
+mod snapshots;
 pub mod tg;
 pub mod theme;
 pub mod wa;
