@@ -8,5 +8,10 @@ pub mod model;
 pub mod skin;
 #[cfg(test)]
 pub mod testing;
+pub mod app;
 pub mod draw;
+pub mod service;
+pub mod view;
+pub mod store;
 pub mod emojis;
+pub mod strings;

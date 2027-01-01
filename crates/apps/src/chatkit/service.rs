@@ -1,6 +1,7 @@
-//! tg's session bus service: its name keeps a single instance (a second
-//! `davide-tg` asks the first for its window and exits), and the desktop
-//! notifications of the messages that arrive, with their clicks.
+//! The chat app's session bus service: its name keeps a single instance (a
+//! second one asks the first for its window and exits), the file chooser's
+//! dialogue, and the desktop notifications of the messages that arrive, with
+//! their clicks.
 
 use std::collections::HashMap;
 use std::os::fd::RawFd;
@@ -8,14 +9,14 @@ use std::time::Duration;
 
 use dbus::{Bus, Message, Value};
 
-use ::tg::ChatId;
+use std::marker::PhantomData;
 
-use super::{Notice, Open, Tg, Want};
+use super::app::{ChatApp, Notice, Open, Want};
+use super::engine::Engine;
+use super::model::{ChatId, MsgId};
 use crate::bus::{dict, fallback, option, paths, send, strings, INTROSPECTION_HEAD};
 use crate::client::{Client, Service, State};
 
-pub const NAME: &str = "net.lancini.DavideTg";
-const PATH: &str = "/net/lancini/DavideTg";
 const NOTIFICATIONS: &str = "org.freedesktop.Notifications";
 const NOTIFICATIONS_PATH: &str = "/org/freedesktop/Notifications";
 const PORTAL: &str = "org.freedesktop.portal.Desktop";
@@ -23,14 +24,9 @@ const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
 const FILECHOOSER: &str = "org.freedesktop.portal.FileChooser";
 const REQUEST: &str = "org.freedesktop.portal.Request";
 
-const INTROSPECTION: &str = r#"<node>
- <interface name="net.lancini.DavideTg">
-  <method name="Open"/>
- </interface>
-</node>"#;
-
-pub struct TgBus {
+pub struct ChatBus<E: Engine> {
     bus: Bus,
+    engine: PhantomData<E>,
     /// Notifications shown: key, the server's id.
     shown: HashMap<u64, u32>,
     /// Notify calls waiting for their id: serial, key.
@@ -49,7 +45,7 @@ enum Chosen {
     /// The files picked, if any.
     Files(Vec<std::path::PathBuf>),
     /// Where a message's file goes (none if the dialogue was dropped).
-    Saved { chat: ChatId, id: i32, to: Option<std::path::PathBuf> },
+    Saved { chat: ChatId, id: MsgId, to: Option<std::path::PathBuf> },
 }
 
 /// Where the file chooser is: the call waiting for its request, then the
@@ -59,19 +55,27 @@ enum Pick {
     Open(String, Want),
 }
 
-impl TgBus {
+impl<E: Engine> ChatBus<E> {
+    fn name() -> &'static str {
+        E::SKIN.bus.0
+    }
+
+    fn introspection() -> String {
+        format!("{INTROSPECTION_HEAD}\n<node>\n <interface name=\"{}\">\n  <method name=\"Open\"/>\n </interface>\n</node>", Self::name())
+    }
+
     /// Takes our name; if another instance has it, asks that one for its
     /// window and gives None.
-    pub fn start() -> Result<Option<TgBus>, dbus::Error> {
+    pub fn start() -> Result<Option<ChatBus<E>>, dbus::Error> {
         let mut bus = Bus::session()?;
-        if !bus.request_name(NAME, 4)? {
-            bus.call(Message::call(NAME, PATH, NAME, "Open", Vec::new()), Duration::from_secs(5))?;
+        if !bus.request_name(Self::name(), 4)? {
+            bus.call(Message::call(Self::name(), E::SKIN.bus.1, Self::name(), "Open", Vec::new()), Duration::from_secs(5))?;
             return Ok(None);
         }
         if let Err(e) = bus.add_match(&format!("type='signal',interface='{NOTIFICATIONS}'")) {
             log!("notifications: {e}");
         }
-        Ok(Some(TgBus { bus, shown: HashMap::new(), sent: HashMap::new(), pick: None }))
+        Ok(Some(ChatBus { bus, engine: PhantomData, shown: HashMap::new(), sent: HashMap::new(), pick: None }))
     }
 
     /// Shows a notification for `key`, replacing the one before.
@@ -99,7 +103,7 @@ impl TgBus {
 
     /// Asks the session's file chooser (davide-wm's portal): for files to
     /// send, or for where to save one.
-    fn pick_files(&mut self, c: &mut Client<Tg>, want: Want) {
+    fn pick_files(&mut self, c: &mut Client<ChatApp<E>>, want: Want) {
         if self.pick.is_some() {
             return;
         }
@@ -115,7 +119,7 @@ impl TgBus {
     }
 
     /// The chooser's answers: its request, then its response.
-    fn chooser(&mut self, c: &mut Client<Tg>, m: &Message) -> Chosen {
+    fn chooser(&mut self, c: &mut Client<ChatApp<E>>, m: &Message) -> Chosen {
         match (&self.pick, m.reply_serial) {
             (Some(Pick::Asked(serial, want)), Some(r)) if *serial == r => {
                 self.pick = match m.body.first() {
@@ -143,16 +147,16 @@ impl TgBus {
         Chosen::No
     }
 
-    fn message(&mut self, c: &mut Client<Tg>, s: &mut State, m: Message) {
+    fn message(&mut self, c: &mut Client<ChatApp<E>>, s: &mut State, m: Message) {
         match self.chooser(c, &m) {
             Chosen::No => {}
             Chosen::Handled => return,
-            Chosen::Files(files) => return c.tg_attached(s, files),
-            Chosen::Saved { chat, id, to } => return if let Some(to) = to { c.tg_saved(s, chat, id, to) },
+            Chosen::Files(files) => return c.chat_attached(s, files),
+            Chosen::Saved { chat, id, to } => return if let Some(to) = to { c.chat_saved(s, chat, id, to) },
         }
         let id = m.body.first().and_then(Value::as_u32);
         let key = self.shown.iter().find(|(_, v)| Some(**v) == id).map(|(k, _)| *k);
-        if m.is_call(NAME, "Open") {
+        if m.is_call(Self::name(), "Open") {
             c.request(Open);
             send(&mut self.bus, m.reply(Vec::new()));
         } else if let Some(serial) = m.reply_serial {
@@ -161,19 +165,19 @@ impl TgBus {
             }
         } else if m.is_signal(NOTIFICATIONS, "ActionInvoked") {
             if let Some(key) = key {
-                c.tg_notice(s, key);
+                c.chat_notice(s, key);
             }
         } else if m.is_signal(NOTIFICATIONS, "NotificationClosed") {
             if let Some(key) = key {
                 self.shown.remove(&key);
             }
         } else {
-            fallback(&mut self.bus, &m, &format!("{INTROSPECTION_HEAD}\n{INTROSPECTION}"));
+            fallback(&mut self.bus, &m, &Self::introspection());
         }
     }
 }
 
-impl Service<Tg> for TgBus {
+impl<E: Engine> Service<ChatApp<E>> for ChatBus<E> {
     fn fd(&self) -> RawFd {
         self.bus.raw_fd()
     }
@@ -182,7 +186,7 @@ impl Service<Tg> for TgBus {
         self.bus.pending()
     }
 
-    fn dispatch(&mut self, c: &mut Client<Tg>, s: &mut State) -> Result<(), dbus::Error> {
+    fn dispatch(&mut self, c: &mut Client<ChatApp<E>>, s: &mut State) -> Result<(), dbus::Error> {
         self.bus.read()?;
         while let Some(m) = self.bus.pop() {
             self.message(c, s, m);
@@ -190,7 +194,7 @@ impl Service<Tg> for TgBus {
         Ok(())
     }
 
-    fn after(&mut self, c: &mut Client<Tg>) {
+    fn after(&mut self, c: &mut Client<ChatApp<E>>) {
         if let Some(want) = c.app.take_chooser() {
             self.pick_files(c, want);
         }
@@ -206,6 +210,7 @@ impl Service<Tg> for TgBus {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chatkit::testing::FakeEngine;
     use std::process::Command;
 
     /// The paperclip's dialogue on a private bus with a stand-in portal:
@@ -249,9 +254,9 @@ mod tests {
             }
         });
         let (ours, _theirs) = std::os::unix::net::UnixStream::pair().unwrap();
-        let mut c = Client::with_stream(ours, Tg::default()).unwrap();
-        let mut tg = TgBus::start().unwrap().unwrap();
-        let answer = |tg: &mut TgBus, c: &mut Client<Tg>| {
+        let mut c = Client::with_stream(ours, ChatApp::<FakeEngine>::new(FakeEngine::new(Default::default()))).unwrap();
+        let mut tg = ChatBus::<FakeEngine>::start().unwrap().unwrap();
+        let answer = |tg: &mut ChatBus::<FakeEngine>, c: &mut Client<ChatApp<FakeEngine>>| {
             for _ in 0..200 {
                 tg.bus.read().unwrap();
                 while let Some(m) = tg.bus.pop() {
@@ -267,9 +272,9 @@ mod tests {
         tg.pick_files(&mut c, Want::Send);
         assert_eq!(answer(&mut tg, &mut c), Chosen::Files(vec!["/tmp/a b.txt".into()]));
         assert!(tg.pick.is_none());
-        let chat = ChatId::user(7).unwrap();
-        tg.pick_files(&mut c, Want::Save { chat, id: 4, name: "relazione.pdf".into() });
-        assert_eq!(answer(&mut tg, &mut c), Chosen::Saved { chat, id: 4, to: Some("/tmp/out.pdf".into()) });
+        let chat = ChatId::new("7");
+        tg.pick_files(&mut c, Want::Save { chat, id: MsgId::new("4"), name: "relazione.pdf".into() });
+        assert_eq!(answer(&mut tg, &mut c), Chosen::Saved { chat, id: MsgId::new("4"), to: Some("/tmp/out.pdf".into()) });
         assert!(tg.pick.is_none());
         stand_in.join().unwrap();
         daemon.kill().unwrap();

@@ -55,6 +55,10 @@ impl Engine for FakeEngine {
     fn send(&mut self, cmd: Command) {
         self.sent.push(cmd);
     }
+
+    fn cache_dir(&self) -> std::path::PathBuf {
+        std::env::temp_dir().join("chatkit-test")
+    }
 }
 
 #[cfg(test)]

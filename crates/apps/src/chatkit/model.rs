@@ -36,19 +36,52 @@ impl std::fmt::Debug for Pic {
     }
 }
 
+/// The interned names: by number, and by name.
+type Names = (Vec<Rc<str>>, std::collections::HashMap<Rc<str>, u32>);
+
+thread_local! {
+    static NAMES: std::cell::RefCell<Names> = Default::default();
+}
+
+/// A name as a small number: ids are interned, so they are `Copy` and cheap
+/// to compare and hash. (One table for the process; the window and the engine
+/// share a thread.)
+fn intern(s: &str) -> u32 {
+    NAMES.with(|n| {
+        let (list, map) = &mut *n.borrow_mut();
+        if let Some(i) = map.get(s) {
+            return *i;
+        }
+        let rc: Rc<str> = Rc::from(s);
+        list.push(rc.clone());
+        map.insert(rc, list.len() as u32 - 1);
+        list.len() as u32 - 1
+    })
+}
+
+fn name_of(i: u32) -> Rc<str> {
+    NAMES.with(|n| n.borrow().0[i as usize].clone())
+}
+
 macro_rules! id {
     ($(#[$doc:meta])* $name:ident) => {
         $(#[$doc])*
-        #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
-        pub struct $name(pub Rc<str>);
+        #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        pub struct $name(u32);
 
         impl $name {
             pub fn new(s: impl AsRef<str>) -> $name {
-                $name(Rc::from(s.as_ref()))
+                $name(intern(s.as_ref()))
             }
 
-            pub fn as_str(&self) -> &str {
-                &self.0
+            pub fn as_str(&self) -> Rc<str> {
+                name_of(self.0)
+            }
+        }
+
+        impl Default for $name {
+            fn default() -> $name {
+                $name::new("")
             }
         }
 
@@ -60,13 +93,19 @@ macro_rules! id {
 
         impl From<String> for $name {
             fn from(s: String) -> $name {
-                $name(Rc::from(s))
+                $name::new(s)
             }
         }
 
         impl std::fmt::Display for $name {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str(&self.0)
+                f.write_str(&name_of(self.0))
+            }
+        }
+
+        impl std::fmt::Debug for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "{}({:?})", stringify!($name), &*name_of(self.0))
             }
         }
     };
@@ -124,6 +163,8 @@ pub struct Preview {
     /// The text, or the media's label ("[foto]").
     pub text: String,
     pub time: i64,
+    /// The message's `sort`.
+    pub sort: i64,
     pub mine: bool,
     /// Who wrote it, in a group.
     pub sender: String,

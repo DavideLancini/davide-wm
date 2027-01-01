@@ -134,7 +134,9 @@ pub struct Health {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PageDef {
     pub id: &'static str,
+    /// The page's title, and the short word on the rail's button.
     pub title: &'static str,
+    pub short: &'static str,
     pub icon: char,
 }
 
@@ -285,6 +287,8 @@ pub trait Engine: Sized + 'static {
     /// What arrived, translated.
     fn poll(&mut self, out: &mut Vec<Update>);
     fn send(&mut self, cmd: Command);
+    /// Where the window keeps what it fetches for the service (pasted pictures, voice messages).
+    fn cache_dir(&self) -> std::path::PathBuf;
     /// The answer to a login field; an error is shown under it.
     fn login_submit(&mut self, _step: &LoginStep, _text: &str) -> Result<(), String> {
         Ok(())

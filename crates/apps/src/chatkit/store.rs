@@ -7,8 +7,9 @@ use std::path::PathBuf;
 
 use std::time::{Duration, Instant};
 
-use ::tg::{Chat, ChatId, Cmd, Doing, Event, Folder, Kind, Msg, Pack, Sticker};
-use files::png::Image;
+use super::engine::{At, Caps, ChatAct, Command, PageHow, Scope, Target, Update, Why};
+use super::model::*;
+use super::skin::{ChatSkin, TELEGRAM};
 
 use crate::audio::{PlayEvent, RecordEvent};
 use crate::chatui::Scroller;
@@ -49,7 +50,7 @@ pub enum Focus {
 #[derive(Default)]
 pub struct History {
     /// Oldest first.
-    pub messages: Vec<Msg>,
+    pub messages: Vec<Message>,
     /// Nothing older to load.
     pub complete: bool,
     /// An older page is on its way.
@@ -61,25 +62,23 @@ pub struct History {
     pub newer_loading: bool,
     /// Asked for at the first unread message: the last read id and how many
     /// are unread, to find it when the messages come.
-    unread_after: Option<(i32, i32)>,
+    unread_after: Option<(i64, u32)>,
     /// The first unread message (a divider stands before it) and how many there were.
-    pub unread_from: Option<i32>,
-    pub unread_n: i32,
+    pub unread_from: Option<MsgId>,
+    pub unread_n: u32,
 }
 
 /// The first unread incoming message of `messages`: the first after
 /// `read_inbox`; when that is not known, the `unread`th incoming from the end.
-fn first_unread(messages: &[Msg], read_inbox: i32, unread: i32) -> Option<i32> {
-    let incoming = || messages.iter().filter(|m| !m.out && !m.service);
-    if read_inbox > 0 {
-        return incoming().find(|m| m.id > read_inbox).map(|m| m.id);
+fn first_unread(messages: &[Message], read_upto: i64, unread: u32) -> Option<MsgId> {
+    let incoming = || messages.iter().filter(|m| !m.from.mine && !m.service);
+    if read_upto > 0 {
+        return incoming().find(|m| m.sort > read_upto).map(|m| m.id);
     }
-    let all: Vec<&Msg> = incoming().collect();
+    let all: Vec<&Message> = incoming().collect();
     all.get(all.len().saturating_sub(unread.max(1) as usize)).map(|m| m.id)
 }
 
-/// Unread messages from this many on are looked for where they are, not in the latest page.
-pub(super) const FAR_UNREAD: i32 = 45;
 /// At most one read mark this often (the newest visible message wins).
 const READ_EVERY: Duration = Duration::from_millis(400);
 
@@ -113,7 +112,7 @@ pub enum PlayState {
 /// The audio message being played (one at a time).
 pub struct Playback {
     pub chat: ChatId,
-    pub id: i32,
+    pub id: MsgId,
     pub state: PlayState,
     /// Seconds played, and in all.
     pub pos: f64,
@@ -124,7 +123,7 @@ pub struct Playback {
 /// The voice message being recorded.
 pub struct Recording {
     pub chat: ChatId,
-    pub reply_to: Option<i32>,
+    pub reply_to: Option<MsgId>,
     pub secs: f64,
     /// How loud each recent moment was, 0–1, the last 100 ms each.
     pub levels: Vec<f32>,
@@ -132,7 +131,7 @@ pub struct Recording {
 
 /// The reactions picker, opened from a message's menu.
 pub struct Picker {
-    pub msg: i32,
+    pub msg: MsgId,
     /// Its top left corner, in the window.
     pub at: (i32, i32),
     pub hover: usize,
@@ -144,22 +143,22 @@ pub use crate::chatkit::draw::panels::{EmojiPanel, StickerPanel, PICKER_COLS, ST
 /// now, each a message and a byte of its text.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sel {
-    pub anchor: (i32, usize),
-    pub head: (i32, usize),
+    pub anchor: (MsgId, usize),
+    pub head: (MsgId, usize),
 }
 
 /// A piece of what a copy holds: text, or an attachment (copied as its path).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Piece {
     Text(String),
-    File { chat: ChatId, id: i32, name: String },
+    File { chat: ChatId, id: MsgId, name: String },
 }
 
 /// A copy waiting for its attachments to be on disk, one download at a time.
 pub struct CopyJob {
     /// Per message: the sender-and-time line (across several), what it holds.
     blocks: Vec<(Option<String>, Vec<Piece>)>,
-    files: Vec<(ChatId, i32, String)>,
+    files: Vec<(ChatId, MsgId, String)>,
     got: Vec<Result<PathBuf, String>>,
 }
 
@@ -179,7 +178,7 @@ const TYPING_EVERY: Duration = Duration::from_secs(4);
 
 /// Someone typing, recording or sending in a chat.
 pub struct Typist {
-    pub who: Option<ChatId>,
+    pub who: Option<PersonId>,
     pub doing: Doing,
     until: Instant,
 }
@@ -213,10 +212,8 @@ pub enum Act {
     PinMessage,
     UnpinMessage,
     // What can be done to a chat, from its entry in the list.
-    /// Asks the person for an end-to-end encrypted chat.
-    StartSecret,
-    /// Ends a secret chat, on both sides.
-    CloseSecret,
+    /// What the engine adds to a chat's menu.
+    Extra(&'static str),
     MarkRead,
     MarkUnread,
     Pin,
@@ -246,8 +243,7 @@ impl Act {
             Act::React => "Reagisci…",
             Act::PinMessage => "Fissa il messaggio",
             Act::UnpinMessage => "Non fissare più",
-            Act::StartSecret => "Avvia una chat segreta",
-            Act::CloseSecret => "Chiudi la chat segreta",
+            Act::Extra(id) => super::strings::extra_label(id),
             Act::MarkRead => "Segna come letta",
             Act::MarkUnread => "Segna come non letta",
             Act::Pin => "Fissa in alto",
@@ -271,7 +267,7 @@ impl Act {
             Act::OpenLink | Act::Open => "o",
             Act::Save => "s",
             Act::Show | Act::CopyPath | Act::CopyImage | Act::Select => "",
-            Act::React | Act::PinMessage | Act::UnpinMessage | Act::StartSecret | Act::CloseSecret => "",
+            Act::React | Act::PinMessage | Act::UnpinMessage | Act::Extra(_) => "",
             Act::MarkRead | Act::MarkUnread => "Ctrl+U",
             Act::Pin | Act::Unpin => "Ctrl+P",
             Act::Mute | Act::Unmute => "Ctrl+M",
@@ -283,7 +279,7 @@ impl Act {
 
 /// The menu of a message, opened with the right button.
 pub struct Menu {
-    pub msg: i32,
+    pub msg: MsgId,
     /// The menu is a chat's, not a message's.
     pub chat: Option<ChatId>,
     /// Its top left corner, in the window.
@@ -301,8 +297,8 @@ pub struct Notice {
 
 /// What a key did, besides changing the state.
 #[derive(Default)]
-pub struct Reaction {
-    pub cmds: Vec<Cmd>,
+pub struct Effects {
+    pub cmds: Vec<Command>,
     pub copy: Option<String>,
     /// A link for the browser.
     pub open: Option<String>,
@@ -312,7 +308,7 @@ pub struct Reaction {
     /// The file chooser is wanted, to send files.
     pub attach: bool,
     /// A file to save: the chooser is wanted for its destination (chat, message, name).
-    pub save: Option<(ChatId, i32, String)>,
+    pub save: Option<(ChatId, MsgId, String)>,
     /// The attachments' `file://` URIs (a list), offered with the text.
     pub uris: Option<String>,
     /// A picture for the clipboard: its type and bytes.
@@ -321,13 +317,13 @@ pub struct Reaction {
     pub unhandled: bool,
 }
 
-impl Reaction {
-    fn cmd(cmd: Cmd) -> Reaction {
-        Reaction { cmds: vec![cmd], ..Reaction::default() }
+impl Effects {
+    fn cmd(cmd: Command) -> Effects {
+        Effects { cmds: vec![cmd], ..Effects::default() }
     }
 }
 
-pub struct Chats {
+pub struct Store {
     pub list: Vec<Chat>,
     pub open: Option<ChatId>,
     pub history: HashMap<ChatId, History>,
@@ -340,38 +336,40 @@ pub struct Chats {
     /// The highlighted entry of the list, while filtering or with no chat
     /// open.
     pub picked: usize,
-    pub folders: Vec<Folder>,
+    pub folders: Vec<FolderRule>,
     /// The folder shown (an index of `folders`, one past them the
     /// archive), else all the chats.
-    pub folder: Option<usize>,
+    pub folder: usize,
     /// The tab to show once the folders are known (after an upgrade of the compositor).
     pub tab: Option<usize>,
+    /// The same, by the folder's id (snapshots of the newer form).
+    pub tab_id: Option<String>,
     /// First entry of the list on screen.
     pub list_top: usize,
-    pub selected: Option<i32>,
+    pub selected: Option<MsgId>,
     /// Rows of the message view scrolled up from the bottom.
     pub scroll: usize,
-    pub reply: Option<i32>,
-    pub editing: Option<i32>,
+    pub reply: Option<MsgId>,
+    pub editing: Option<MsgId>,
     /// Messages to forward once a chat is picked: from, ids.
-    pub forward: Option<(ChatId, Vec<i32>)>,
+    pub forward: Option<(ChatId, Vec<MsgId>)>,
     /// A search's results, newest first, shown instead of the history.
-    pub found: Option<(String, Vec<Msg>)>,
+    pub found: Option<(String, Vec<Message>)>,
     /// Delete pressed once on this message: once more deletes it.
-    pub confirm: Option<i32>,
+    pub confirm: Option<MsgId>,
     /// A line for the user: what happened, or what a key will do.
     pub note: Option<String>,
     /// The window has the keyboard: what arrives in the open chat is read.
     pub active: bool,
     pub menu: Option<Menu>,
     /// Pictures of messages, as downloaded.
-    pub pictures: HashMap<(ChatId, i32), Image>,
+    pub pictures: HashMap<(ChatId, MsgId), Pic>,
     /// Pictures asked for.
-    wanted: HashSet<(ChatId, i32)>,
+    wanted: HashSet<(ChatId, MsgId)>,
     /// Profile pictures, as downloaded.
-    pub avatars: HashMap<ChatId, Image>,
+    pub avatars: HashMap<PersonId, Pic>,
     /// Profile pictures asked for.
-    avatars_wanted: HashSet<ChatId>,
+    avatars_wanted: HashSet<PersonId>,
     /// Notifications to show.
     pub notices: Vec<Notice>,
     pub playback: Option<Playback>,
@@ -381,7 +379,7 @@ pub struct Chats {
     /// Who is typing where.
     pub typing: HashMap<ChatId, Vec<Typist>>,
     /// Each chat's latest pinned message, once known.
-    pub pinned: HashMap<ChatId, Option<Msg>>,
+    pub pinned: HashMap<ChatId, Option<Message>>,
     /// The emoji one can react with.
     pub reaction_list: Vec<String>,
     reactions_asked: bool,
@@ -396,12 +394,12 @@ pub struct Chats {
     /// Height of the messages' view, as last laid out.
     pub view_h: i32,
     /// The newest message seen in view not yet marked read, and when a mark was last sent.
-    read_pending: Option<(ChatId, i32)>,
+    read_pending: Option<(ChatId, MsgId)>,
     read_sent: Option<Instant>,
     /// A copy of the selection waiting for downloads.
     pub copying: Option<CopyJob>,
     /// Downloads of a cancelled copy still to arrive, to be dropped.
-    pub dropped: HashSet<(ChatId, i32)>,
+    pub dropped: HashSet<(ChatId, MsgId)>,
     /// The messages' scroll, in pixels up from the bottom; `scroll` (whole
     /// rows) is what it comes to, and whoever sets `scroll` moves it there.
     pub msgs: Scroller,
@@ -412,24 +410,30 @@ pub struct Chats {
     pub entry_px: i32,
     /// The newest message and number of rows last laid out, to keep the view
     /// still when content comes in below it.
-    anchor: (Option<ChatId>, Option<i32>, usize, bool),
+    anchor: (Option<ChatId>, Option<MsgId>, usize, bool),
     /// Where the button went down on text: dragging extends the selection from here.
-    pub drag_from: Option<(i32, usize)>,
+    pub drag_from: Option<(MsgId, usize)>,
     /// What a download asked for is to be followed by.
-    pub follow: HashMap<(ChatId, i32), Follow>,
+    pub follow: HashMap<(ChatId, MsgId), Follow>,
     /// The installed sticker sets, once the back end has said.
-    pub sticker_sets: Option<Vec<(Pack, String)>>,
+    pub sticker_sets: Option<Vec<StickerPack>>,
     sticker_sets_asked: bool,
     /// What the packs asked for hold.
-    pub sticker_items: HashMap<Pack, Vec<Sticker>>,
-    sticker_asked: std::collections::HashSet<Pack>,
+    pub sticker_items: HashMap<String, Vec<Sticker>>,
+    sticker_asked: std::collections::HashSet<String>,
     /// The stickers' pictures, as downloaded, and those asked for.
-    pub sticker_pics: HashMap<i64, Image>,
-    sticker_wanted: std::collections::HashSet<i64>,
+    pub sticker_pics: HashMap<String, Pic>,
+    sticker_wanted: std::collections::HashSet<String>,
     /// The Stars balance and history, once fetched.
-    pub stars: Option<(i64, Vec<::tg::StarTx>)>,
+    pub stars: Option<Page>,
     /// The Stars page is shown in place of the chat.
     pub stars_open: bool,
+    /// What the engine can do.
+    pub caps: Caps,
+    /// The service's colours and names.
+    pub skin: &'static ChatSkin,
+    /// What the engine adds to each chat's menu (ids of `ExtraAct`).
+    pub extra_acts: HashMap<ChatId, Vec<&'static str>>,
     stars_asked: bool,
     /// When our own typing was last announced.
     last_ping: Option<Instant>,
@@ -439,9 +443,20 @@ fn lower(s: &str) -> String {
     s.to_lowercase()
 }
 
-impl Chats {
-    pub fn new() -> Chats {
-        Chats {
+impl Default for Store {
+    fn default() -> Store {
+        Store::new()
+    }
+}
+
+/// The line of the list that stands for `m`.
+pub fn preview_of(m: &Message) -> Preview {
+    Preview { text: m.preview(), time: m.time, sort: m.sort, mine: m.from.mine, sender: m.from.name.clone(), service: m.service }
+}
+
+impl Store {
+    pub fn new() -> Store {
+        Store {
             list: Vec::new(),
             open: None,
             history: HashMap::new(),
@@ -451,8 +466,9 @@ impl Chats {
             find: Editor::new(),
             picked: 0,
             folders: Vec::new(),
-            folder: None,
+            folder: 0,
             tab: None,
+            tab_id: None,
             list_top: 0,
             selected: None,
             scroll: 0,
@@ -501,13 +517,16 @@ impl Chats {
             sticker_wanted: Default::default(),
             stars: None,
             stars_open: false,
+            caps: Caps::default(),
+            skin: &TELEGRAM,
+            extra_acts: HashMap::new(),
             stars_asked: false,
             last_ping: None,
         }
     }
 
     /// The window got or lost the keyboard; getting it reads the open chat.
-    pub fn set_active(&mut self, active: bool) -> Vec<Cmd> {
+    pub fn set_active(&mut self, active: bool) -> Vec<Command> {
         self.active = active;
         match self.open {
             Some(o) if active => self.open_chat(o),
@@ -538,12 +557,9 @@ impl Chats {
     pub fn visible(&self) -> Vec<usize> {
         let f = lower(self.filter.text().trim());
         if !f.is_empty() {
-            return (0..self.list.len()).filter(|i| lower(&self.list[*i].name).contains(&f)).collect();
+            return (0..self.list.len()).filter(|i| lower(&self.list[*i].title).contains(&f)).collect();
         }
-        let archive = self.folder == Some(self.folders.len());
-        let Some(folder) = self.folder.and_then(|k| self.folders.get(k)) else {
-            return (0..self.list.len()).filter(|i| self.list[*i].archived == archive).collect();
-        };
+        let Some(folder) = self.folders.get(self.folder) else { return (0..self.list.len()).filter(|i| !self.list[*i].archived).collect() };
         let pinned = folder.pinned.iter().filter_map(|id| self.list.iter().position(|c| c.id == *id));
         let rest = (0..self.list.len()).filter(|i| folder.holds(&self.list[*i]) && !folder.pinned.contains(&self.list[*i].id));
         pinned.chain(rest).collect()
@@ -552,25 +568,18 @@ impl Chats {
     /// The tabs over the list: all the chats, the folders, the archive if
     /// it has chats; each with its number of chats with unread messages.
     pub fn tabs(&self) -> Vec<(String, usize)> {
-        let unread = |f: Option<&Folder>, archived: bool| self.list.iter().filter(|c| c.unread > 0 && f.map_or(c.archived == archived, |f| f.holds(c))).count();
-        let mut tabs = vec![("Tutte".to_string(), unread(None, false))];
-        tabs.extend(self.folders.iter().map(|f| (f.title.clone(), unread(Some(f), false))));
-        if self.list.iter().any(|c| c.archived) {
-            tabs.push(("Archivio".to_string(), unread(None, true)));
-        }
-        tabs
+        self.folders.iter().filter(|f| !f.hide_when_empty || self.list.iter().any(|c| f.holds(c))).map(|f| (f.title.clone(), self.list.iter().filter(|c| c.unread > 0 && f.holds(c)).count())).collect()
     }
 
     /// Shows tab `k` (0 all the chats, then the folders, the archive).
     pub fn set_folder(&mut self, k: usize) {
-        self.folder = k.checked_sub(1).filter(|f| *f < self.tabs().len() - 1);
+        self.folder = k.min(self.tabs().len().saturating_sub(1));
         (self.list_top, self.picked) = (0, 0);
     }
 
     fn step_folder(&mut self, delta: isize) {
         let n = self.tabs().len() as isize;
-        let at = self.folder.map_or(0, |f| f as isize + 1);
-        self.set_folder((at + delta).rem_euclid(n) as usize);
+        self.set_folder((self.folder as isize + delta).rem_euclid(n) as usize);
     }
 
     /// Puts the keys in the list's search field, the highlight on the open
@@ -585,8 +594,8 @@ impl Chats {
     /// was asked for that way: the divider goes before it and the view there.
     fn find_unread(&mut self, chat: ChatId) -> bool {
         let Some(h) = self.history.get_mut(&chat) else { return false };
-        let Some((read_inbox, unread)) = h.unread_after.take() else { return false };
-        h.unread_from = first_unread(&h.messages, read_inbox, unread);
+        let Some((read_upto, unread)) = h.unread_after.take() else { return false };
+        h.unread_from = first_unread(&h.messages, read_upto, unread);
         h.unread_n = unread;
         let found = h.unread_from.is_some();
         self.jump_unread |= found && self.open == Some(chat);
@@ -595,12 +604,12 @@ impl Chats {
 
     /// When the open chat's first unread message has come, puts it at the top
     /// of the view (`view_h` pixels high, rows of `ch`), its divider above it.
-    pub fn jump_to_unread(&mut self, rows: &[super::draw::Row], view_h: i32, ch: i32) {
+    pub fn jump_to_unread(&mut self, rows: &[super::view::Row], view_h: i32, ch: i32) {
         if !self.jump_unread {
             return;
         }
         let from = self.open.and_then(|o| self.history.get(&o)).and_then(|h| h.unread_from);
-        if let Some(k) = from.and_then(|id| super::draw::divider_row(rows, id)) {
+        if let Some(k) = from.and_then(|id| super::view::divider_row(rows, id)) {
             self.msgs.set(((rows.len() - k) as i32 * ch - view_h).max(0) as f32);
             self.mirror_scroll();
         }
@@ -615,7 +624,7 @@ impl Chats {
 
     /// Back to the newest messages: gliding when they are here, else
     /// loaded first.
-    pub fn jump_bottom(&mut self) -> Vec<Cmd> {
+    pub fn jump_bottom(&mut self) -> Vec<Command> {
         let Some(chat) = self.open else { return Vec::new() };
         self.settle_scroll();
         match self.history.get_mut(&chat) {
@@ -623,7 +632,7 @@ impl Chats {
                 (h.loading, h.gap_below) = (true, false);
                 self.msgs.set(0.0);
                 self.mirror_scroll();
-                vec![Cmd::Open(chat)]
+                vec![Command::Open { chat, at: At::Latest }]
             }
             _ => {
                 self.msgs.go_to(0.0);
@@ -634,7 +643,7 @@ impl Chats {
 
     /// The view at the newest message at once (after sending); the latest
     /// page first when the window holds a stretch of the middle.
-    fn go_to_bottom(&mut self) -> Vec<Cmd> {
+    fn go_to_bottom(&mut self) -> Vec<Command> {
         self.scroll = 0;
         self.msgs.set(0.0);
         match self.open {
@@ -644,7 +653,7 @@ impl Chats {
     }
 
     /// The page after the window's, when the view nears its end.
-    pub fn newer(&mut self) -> Vec<Cmd> {
+    pub fn newer(&mut self) -> Vec<Command> {
         let Some(chat) = self.open else { return Vec::new() };
         let Some(h) = self.history.get_mut(&chat) else { return Vec::new() };
         if !h.gap_below || h.newer_loading || h.loading {
@@ -652,16 +661,17 @@ impl Chats {
         }
         let Some(last) = h.messages.last() else { return Vec::new() };
         h.newer_loading = true;
-        vec![Cmd::Newer { chat, after: last.id }]
+        vec![Command::Newer { chat, after: last.id }]
     }
 
     /// The incoming messages in view tell how far the chat is read: the
     /// mark goes out for the newest, once in a while (`flush_read`).
-    pub fn read_visible(&mut self, newest_visible: Option<i32>, now: Instant) -> Vec<Cmd> {
+    pub fn read_visible(&mut self, newest_visible: Option<MsgId>, now: Instant) -> Vec<Command> {
         let (Some(chat), true) = (self.open, self.active) else { return Vec::new() };
-        let read = self.chat(chat).map_or(i32::MAX, |c| c.read_inbox);
-        if let Some(id) = newest_visible.filter(|id| *id > read) {
-            if self.read_pending.is_none_or(|p| p.0 != chat || p.1 < id) {
+        let read = self.chat(chat).map_or(i64::MAX, |c| c.read_upto.unwrap_or(0));
+        let sort_of = |s: &Store, id: MsgId| s.history.get(&chat).and_then(|h| h.messages.iter().find(|m| m.id == id)).map_or(0, |m| m.sort);
+        if let Some(id) = newest_visible.filter(|id| sort_of(self, *id) > read) {
+            if self.read_pending.is_none_or(|p| p.0 != chat || sort_of(self, p.1) < sort_of(self, id)) {
                 self.read_pending = Some((chat, id));
             }
         }
@@ -674,8 +684,9 @@ impl Chats {
     }
 
     /// Sends the waiting read mark if none went lately.
-    pub fn flush_read(&mut self, now: Instant) -> Vec<Cmd> {
+    pub fn flush_read(&mut self, now: Instant) -> Vec<Command> {
         let Some((chat, max_id)) = self.read_pending else { return Vec::new() };
+        let sort_of = |s: &Store, id: MsgId| s.history.get(&chat).and_then(|h| h.messages.iter().find(|m| m.id == id)).map_or(0, |m| m.sort);
         if self.open != Some(chat) || !self.active {
             self.read_pending = None;
             return Vec::new();
@@ -684,12 +695,13 @@ impl Chats {
             return Vec::new();
         }
         (self.read_pending, self.read_sent) = (None, Some(now));
-        let before = self.chat(chat).map_or(0, |c| c.read_inbox);
-        let (newest, counted) = self.history.get(&chat).map_or((0, 0), |h| (h.messages.last().map_or(0, |m| m.id), h.messages.iter().filter(|m| !m.out && !m.service && m.id > before && m.id <= max_id).count() as i32));
+        let before = self.chat(chat).map_or(0, |c| c.read_upto.unwrap_or(0));
+        let upto = sort_of(self, max_id);
+        let (newest, counted) = self.history.get(&chat).map_or((0, 0), |h| (h.messages.last().map_or(0, |m| m.sort), h.messages.iter().filter(|m| !m.from.mine && !m.service && m.sort > before && m.sort <= upto).count() as u32));
         let Some(c) = self.chat_mut(chat) else { return Vec::new() };
-        c.read_inbox = max_id;
-        c.unread = if max_id >= newest.max(c.last.as_ref().map_or(0, |l| l.id)) { 0 } else { (c.unread - counted).max(0) };
-        vec![if c.secret { Cmd::Read(chat) } else { Cmd::ReadUpTo { chat, max_id } }]
+        c.read_upto = Some(upto);
+        c.unread = if upto >= newest.max(c.last.as_ref().map_or(0, |l| l.sort)) { 0 } else { c.unread.saturating_sub(counted) };
+        vec![Command::ReadTo { chat, msg: max_id }]
     }
 
     /// The open chat is left: its divider goes.
@@ -713,29 +725,29 @@ impl Chats {
     }
 
     /// The messages the selection covers and, in each, the bytes of its text.
-    pub fn sel_list(&self) -> Vec<(&Msg, (usize, usize))> {
+    pub fn sel_list(&self) -> Vec<(&Message, (usize, usize))> {
         let Some(s) = self.sel else { return Vec::new() };
         let shown = self.shown();
-        let at = |id: i32| shown.iter().position(|m| m.id == id);
+        let at = |id: MsgId| shown.iter().position(|m| m.id == id);
         let (Some(a), Some(b)) = (at(s.anchor.0), at(s.head.0)) else { return Vec::new() };
         let ((i, from), (j, to)) = if (a, s.anchor.1) <= (b, s.head.1) { ((a, s.anchor.1), (b, s.head.1)) } else { ((b, s.head.1), (a, s.anchor.1)) };
         (i..=j)
             .filter(|k| !shown[*k].service)
             .map(|k| {
                 let m = shown[k];
-                let len = m.text.len();
+                let len = m.body.text.len();
                 (m, (if k == i { from.min(len) } else { 0 }, if k == j { to.min(len) } else { len }))
             })
             .collect()
     }
 
     /// The selected bytes of each message, by id.
-    pub fn sel_spans(&self) -> HashMap<i32, (usize, usize)> {
+    pub fn sel_spans(&self) -> HashMap<MsgId, (usize, usize)> {
         self.sel_list().into_iter().map(|(m, s)| (m.id, s)).collect()
     }
 
     /// Whether message `id` is part of the selection.
-    pub fn sel_touches(&self, id: i32) -> bool {
+    pub fn sel_touches(&self, id: MsgId) -> bool {
         self.sel_list().iter().any(|(m, _)| m.id == id)
     }
 
@@ -749,28 +761,28 @@ impl Chats {
         for (m, (from, to)) in list {
             let mut pieces = Vec::new();
             let text = if from < to {
-                m.text[from..to].to_string()
-            } else if m.text.is_empty() && !m.file {
-                m.media.as_ref().map(|l| format!("[{l}]")).unwrap_or_default()
+                m.body.text[from..to].to_string()
+            } else if m.body.text.is_empty() && !m.attach.as_ref().is_some_and(Attachment::is_file) {
+                m.attach.as_ref().map(|a| format!("[{}]", a.label())).unwrap_or_default()
             } else {
                 String::new()
             };
             if !text.is_empty() {
                 pieces.push(Piece::Text(text));
             }
-            if m.file && from == 0 && to == m.text.len() {
-                pieces.push(Piece::File { chat: m.chat, id: m.id, name: m.file_name.clone().unwrap_or_default() });
+            if m.attach.as_ref().is_some_and(Attachment::is_file) && from == 0 && to == m.body.text.len() {
+                pieces.push(Piece::File { chat: m.chat, id: m.id, name: m.attach.as_ref().map(|a| a.name.clone()).unwrap_or_default() });
             }
             if !pieces.is_empty() {
-                let who = if m.out { "Tu" } else { m.sender.as_str() };
-                blocks.push((several.then(|| format!("{who}, {}", crate::chatui::hm(m.date))), pieces));
+                let who = if m.from.mine { "Tu" } else { m.from.name.as_str() };
+                blocks.push((several.then(|| format!("{who}, {}", crate::chatui::hm(m.time))), pieces));
             }
         }
         blocks
     }
 
     /// The blocks as text, an attachment as what `file` says of it.
-    fn assemble(blocks: &[(Option<String>, Vec<Piece>)], file: impl Fn(&ChatId, i32, &str) -> String) -> String {
+    fn assemble(blocks: &[(Option<String>, Vec<Piece>)], file: impl Fn(&ChatId, MsgId, &str) -> String) -> String {
         let block = |(head, pieces): &(Option<String>, Vec<Piece>)| {
             let lines: Vec<String> = pieces.iter().map(|p| match p { Piece::Text(t) => t.clone(), Piece::File { chat, id, name } => file(chat, *id, name) }).collect();
             match head {
@@ -783,32 +795,32 @@ impl Chats {
 
     /// The selected text, attachments by their names.
     pub fn sel_text(&self) -> Option<String> {
-        let text = Chats::assemble(&self.sel_blocks(), |_, _, name| name.to_string());
+        let text = Store::assemble(&self.sel_blocks(), |_, _, name| name.to_string());
         Some(text).filter(|t| !t.is_empty())
     }
 
     /// Copies the selection: text at once; with attachments in it, their
     /// absolute paths, each downloaded first (one after the other), then the
     /// whole goes to the clipboard. None: nothing selected.
-    pub fn copy_selection(&mut self) -> Option<Reaction> {
+    pub fn copy_selection(&mut self) -> Option<Effects> {
         let blocks = self.sel_blocks();
         if blocks.is_empty() {
             return None;
         }
-        let files: Vec<(ChatId, i32, String)> = blocks.iter().flat_map(|b| b.1.iter()).filter_map(|p| match p { Piece::File { chat, id, name } => Some((*chat, *id, name.clone())), _ => None }).collect();
+        let files: Vec<(ChatId, MsgId, String)> = blocks.iter().flat_map(|b| b.1.iter()).filter_map(|p| match p { Piece::File { chat, id, name } => Some((*chat, *id, name.clone())), _ => None }).collect();
         if files.is_empty() {
-            return Some(Reaction { copy: Some(Chats::assemble(&blocks, |_, _, n| n.to_string())), ..Reaction::default() });
+            return Some(Effects { copy: Some(Store::assemble(&blocks, |_, _, n| n.to_string())), ..Effects::default() });
         }
         let first = (files[0].0, files[0].1);
         self.note = Some(format!("scarico {} file…", files.len()));
         self.copying = Some(CopyJob { blocks, files, got: Vec::new() });
-        Some(Reaction::cmd(Cmd::Download { chat: first.0, id: first.1 }))
+        Some(Effects::cmd(Command::Fetch { chat: first.0, msg: first.1, why: Why::Copy, urgent: true }))
     }
 
     /// The download of the copy's current attachment ended: the next is asked
     /// for, or, with all done, the copy is made (a failed one stands as a
     /// note line). None when no copy waits for it.
-    pub fn copy_progress(&mut self, chat: Option<(ChatId, i32)>, result: Result<PathBuf, String>) -> Option<Reaction> {
+    pub fn copy_progress(&mut self, chat: Option<(ChatId, MsgId)>, result: Result<PathBuf, String>) -> Option<Effects> {
         let job = self.copying.as_mut()?;
         let at = job.got.len();
         if chat.is_some_and(|c| c != (job.files[at].0, job.files[at].1)) {
@@ -818,12 +830,12 @@ impl Chats {
         if job.got.len() < job.files.len() {
             let (chat, id, _) = &job.files[job.got.len()];
             self.note = Some(format!("scarico {} file…", job.files.len() - job.got.len()));
-            return Some(Reaction::cmd(Cmd::Download { chat: *chat, id: *id }));
+            return Some(Effects::cmd(Command::Fetch { chat: *chat, msg: *id, why: Why::Copy, urgent: true }));
         }
         let job = self.copying.take()?;
         self.note = None;
-        let path_of = |chat: &ChatId, id: i32| job.files.iter().position(|f| f.0 == *chat && f.1 == id).and_then(|k| job.got[k].as_ref().ok());
-        let text = Chats::assemble(&job.blocks, |chat, id, name| match path_of(chat, id) {
+        let path_of = |chat: &ChatId, id: MsgId| job.files.iter().position(|f| f.0 == *chat && f.1 == id).and_then(|k| job.got[k].as_ref().ok());
+        let text = Store::assemble(&job.blocks, |chat, id, name| match path_of(chat, id) {
             Some(p) => p.to_string_lossy().into_owned(),
             None => format!("[non scaricato: {name}]"),
         });
@@ -831,7 +843,7 @@ impl Chats {
         let only_files = job.blocks.iter().all(|b| b.1.iter().all(|p| matches!(p, Piece::File { .. })));
         let paths: Vec<PathBuf> = job.got.iter().filter_map(|r| r.as_ref().ok().cloned()).collect();
         let uris = (only_files && !paths.is_empty()).then(|| files::uri::uri_list(&paths));
-        Some(Reaction { copy: Some(text), uris, ..Reaction::default() })
+        Some(Effects { copy: Some(text), uris, ..Effects::default() })
     }
 
     /// Esc: the copy waiting for downloads is dropped (what still arrives is ignored).
@@ -845,35 +857,35 @@ impl Chats {
     }
 
     /// The word of message `id`'s text around byte `at`, as a range.
-    pub fn word_at(&self, id: i32, at: usize) -> (usize, usize) {
+    pub fn word_at(&self, id: MsgId, at: usize) -> (usize, usize) {
         let Some(m) = self.message(id) else { return (0, 0) };
         let class = |c: char| if c.is_alphanumeric() || c == '_' { 0 } else if c.is_whitespace() { 1 } else { 2 };
-        let at = at.min(m.text.len());
-        let (before, after) = m.text.split_at(at);
+        let at = at.min(m.body.text.len());
+        let (before, after) = m.body.text.split_at(at);
         let Some(here) = after.chars().next().or_else(|| before.chars().next_back()) else { return (0, 0) };
         let k = class(here);
         let start = before.char_indices().rev().take_while(|(_, c)| class(*c) == k).last().map_or(at, |(i, _)| i);
-        let end = after.char_indices().find(|(_, c)| class(*c) != k).map_or(m.text.len(), |(i, _)| at + i);
+        let end = after.char_indices().find(|(_, c)| class(*c) != k).map_or(m.body.text.len(), |(i, _)| at + i);
         (start, end)
     }
 
     /// The messages the view shows: the search's results (oldest first) or
     /// the open chat's history.
-    pub fn shown(&self) -> Vec<&Msg> {
+    pub fn shown(&self) -> Vec<&Message> {
         if let Some((_, found)) = &self.found {
             return found.iter().rev().collect();
         }
         self.open.and_then(|c| self.history.get(&c)).map_or_else(Vec::new, |h| h.messages.iter().collect())
     }
 
-    pub fn message(&self, id: i32) -> Option<&Msg> {
+    pub fn message(&self, id: MsgId) -> Option<&Message> {
         let chat = self.open?;
         self.history.get(&chat)?.messages.iter().find(|m| m.id == id).or_else(|| self.found.as_ref()?.1.iter().find(|m| m.id == id && m.chat == chat))
     }
 
     /// Opens a chat: its history (once), and marks it read while the
     /// window has the keyboard.
-    pub fn open_chat(&mut self, id: ChatId) -> Vec<Cmd> {
+    pub fn open_chat(&mut self, id: ChatId) -> Vec<Command> {
         let mut cmds = Vec::new();
         self.stars_open = false;
         if self.open != Some(id) {
@@ -883,16 +895,16 @@ impl Chats {
             (self.selected, self.scroll, self.reply, self.editing, self.found, self.confirm) = (None, 0, None, None, None, None);
             self.msgs.set(0.0);
             self.jump_unread = false;
-            let (unread, read_inbox, secret) = self.chat(id).map_or((0, 0, false), |c| (c.unread, c.read_inbox, c.secret));
+            let (unread, read_upto) = self.chat(id).map_or((0, 0), |c| (c.unread, c.read_upto.unwrap_or(0)));
             match self.history.entry(id) {
                 std::collections::hash_map::Entry::Vacant(e) => {
-                    e.insert(History { loading: true, unread_after: (unread > 0).then_some((read_inbox, unread)), ..History::default() });
-                    cmds.push(if unread >= FAR_UNREAD && read_inbox > 0 && !secret { Cmd::OpenAt { chat: id, after: read_inbox } } else { Cmd::Open(id) });
+                    e.insert(History { loading: true, unread_after: (unread > 0).then_some((read_upto, unread)), ..History::default() });
+                    cmds.push(Command::Open { chat: id, at: if unread > 0 { At::FirstUnread } else { At::Latest } });
                 }
                 std::collections::hash_map::Entry::Occupied(mut e) => {
                     // Back in a chat the window has: the divider goes where the unread begin.
                     let h = e.get_mut();
-                    h.unread_from = (unread > 0 && !h.gap_below).then(|| first_unread(&h.messages, read_inbox, unread)).flatten();
+                    h.unread_from = (unread > 0 && !h.gap_below).then(|| first_unread(&h.messages, read_upto, unread)).flatten();
                     h.unread_n = unread;
                     self.jump_unread = h.unread_from.is_some();
                 }
@@ -903,7 +915,7 @@ impl Chats {
 
     /// The previous (`delta` < 0) or next chat in the list shown; with none
     /// open, the highlighted one.
-    pub fn step_chat(&mut self, delta: isize) -> Vec<Cmd> {
+    pub fn step_chat(&mut self, delta: isize) -> Vec<Command> {
         let shown = self.visible();
         if shown.is_empty() {
             return Vec::new();
@@ -998,12 +1010,12 @@ impl Chats {
 
     /// A message arrived or changed: the history, the list's preview and
     /// order, the unread count.
-    fn message_in(&mut self, m: Msg, cmds: &mut Vec<Cmd>) {
+    fn message_in(&mut self, m: Message, cmds: &mut Vec<Command>) {
         let chat = m.chat;
         let open = self.open == Some(chat);
         // A message from someone who was typing ends it.
         if let Some(list) = self.typing.get_mut(&chat) {
-            list.retain(|t| t.who != m.sender_id || m.out);
+            list.retain(|t| t.who != m.from.id || m.from.mine);
         }
         // Reading up the history, the messages after a gap are not added to it.
         let reading_up = open && self.history.get(&chat).is_some_and(|h| h.gap_below);
@@ -1011,7 +1023,7 @@ impl Chats {
             match h.messages.iter().position(|x| x.id == m.id) {
                 Some(i) => h.messages[i] = m.clone(),
                 None => {
-                    let at = h.messages.partition_point(|x| x.id < m.id);
+                    let at = h.messages.partition_point(|x| x.sort < m.sort);
                     if at < h.messages.len() || !h.gap_below {
                         h.messages.insert(at, m.clone());
                     }
@@ -1021,20 +1033,20 @@ impl Chats {
         // Someone sees it at once when the chat is open, has the keyboard and is at its end.
         let seen = open && self.active && !reading_up && self.msgs.at_origin();
         let Some(i) = self.list.iter().position(|c| c.id == chat) else {
-            cmds.push(Cmd::Chats);
+            cmds.push(Command::Chats);
             return;
         };
-        let newer = self.list[i].last.as_ref().is_none_or(|l| m.id >= l.id);
+        let newer = self.list[i].last.as_ref().is_none_or(|l| m.sort >= l.sort);
         if newer {
-            let is_new = self.list[i].last.as_ref().is_none_or(|l| m.id > l.id);
-            self.list[i].last = Some(m.clone());
+            let is_new = self.list[i].last.as_ref().is_none_or(|l| m.sort > l.sort);
+            self.list[i].last = Some(preview_of(&m));
             if is_new {
                 let c = &self.list[i];
-                if !m.out && !c.muted && !(open && self.active) {
-                    let body = if c.kind == Kind::User || m.sender.is_empty() { m.preview() } else { format!("{}: {}", m.sender, m.preview()) };
-                    self.notices.push(Notice { chat, title: c.name.clone(), body });
+                if !m.from.mine && !c.muted && !(open && self.active) {
+                    let body = if c.kind == ChatKind::Private || m.from.name.is_empty() { m.preview() } else { format!("{}: {}", m.from.name, m.preview()) };
+                    self.notices.push(Notice { chat, title: c.title.clone(), body });
                 }
-                if !m.out && !seen {
+                if !m.from.mine && !seen {
                     self.list[i].unread += 1;
                 }
                 // Up to the first chat that is not pinned (or the top, if pinned).
@@ -1045,64 +1057,75 @@ impl Chats {
         }
     }
 
-    /// Applies an event of the logged-in view; returns what it asks the
-    /// back end for.
-    pub fn apply(&mut self, e: Event) -> Vec<Cmd> {
+    /// Applies an update of the logged-in view; returns what it asks the
+    /// engine for.
+    pub fn apply(&mut self, e: Update) -> Vec<Command> {
         let mut cmds = Vec::new();
         match e {
-            Event::Chats(list) => self.list = list,
-            Event::ReactionList(list) => self.reaction_list = list,
-            Event::Stars { balance, history } => self.stars = Some((balance, history)),
-            Event::Pinned { chat, msg } => {
+            Update::Chats(list) => self.list = list,
+            Update::Reactable(list) => self.reaction_list = list,
+            Update::Page { id, page } => {
+                if id == "stars" {
+                    self.stars = Some(page);
+                }
+            }
+            Update::Pinned { chat, msg } => {
                 self.pinned.insert(chat, msg);
             }
-            Event::Reactions { chat, id, reactions } => self.set_reactions(chat, id, reactions),
-            Event::Folders(folders) => {
-                let archive = self.folder == Some(self.folders.len());
-                let shown = self.folder.and_then(|k| self.folders.get(k)).map(|f| f.id);
+            Update::Reactions { chat, msg, reactions } => self.set_reactions(chat, msg, reactions),
+            Update::Folders(folders) => {
+                let shown = self.folders.get(self.folder).map(|f| f.id.clone());
                 self.folders = folders;
-                self.folder = if archive { Some(self.folders.len()) } else { shown.and_then(|id| self.folders.iter().position(|f| f.id == id)) };
+                self.folder = shown.and_then(|id| self.folders.iter().position(|f| f.id == id)).unwrap_or(0);
                 if let Some(k) = self.tab.take() {
                     self.set_folder(k);
                 }
+                if let Some(id) = self.tab_id.take() {
+                    if let Some(k) = self.folders.iter().position(|f| f.id == id) {
+                        self.set_folder(k);
+                    }
+                }
             }
-            Event::History { chat, messages, older } => {
-                let h = self.history.entry(chat).or_default();
-                h.loading = false;
-                if older {
-                    h.complete = messages.is_empty();
-                    let first = h.messages.first().map_or(i32::MAX, |m| m.id);
-                    let mut page: Vec<Msg> = messages.into_iter().filter(|m| m.id < first).collect();
-                    page.append(&mut h.messages);
-                    h.messages = page;
-                } else {
-                    h.complete = messages.len() < 50;
-                    h.messages = messages;
+            Update::History { chat, msgs, page } => match page.how {
+                PageHow::Latest => {
+                    let h = self.history.entry(chat).or_default();
+                    h.loading = false;
+                    h.complete = page.at_start;
+                    h.messages = msgs;
                     (h.gap_below, h.newer_loading) = (false, false);
                     self.find_unread(chat);
                 }
-            }
-            Event::Around { chat, messages, at_end } => {
-                let h = self.history.entry(chat).or_default();
-                h.loading = false;
-                h.complete = false;
-                h.messages = messages;
-                (h.gap_below, h.newer_loading) = (!at_end, false);
-                if !self.find_unread(chat) && !at_end {
-                    // The first unread is not in what came: the latest is what to show.
+                PageHow::Older => {
                     let h = self.history.entry(chat).or_default();
-                    (h.loading, h.gap_below) = (true, false);
-                    cmds.push(Cmd::Open(chat));
+                    h.loading = false;
+                    h.complete = page.at_start || msgs.is_empty();
+                    let first = h.messages.first().map_or(i64::MAX, |m| m.sort);
+                    let mut older: Vec<Message> = msgs.into_iter().filter(|m| m.sort < first).collect();
+                    older.append(&mut h.messages);
+                    h.messages = older;
                 }
-            }
-            Event::Newer { chat, messages, at_end } => {
-                let h = self.history.entry(chat).or_default();
-                let last = h.messages.last().map_or(0, |m| m.id);
-                h.messages.extend(messages.into_iter().filter(|m| m.id > last));
-                (h.gap_below, h.newer_loading) = (!at_end, false);
-            }
-            Event::Message(m) => self.message_in(m, &mut cmds),
-            Event::Deleted { chat, ids } => {
+                PageHow::Around => {
+                    let h = self.history.entry(chat).or_default();
+                    h.loading = false;
+                    h.complete = false;
+                    h.messages = msgs;
+                    (h.gap_below, h.newer_loading) = (!page.at_end, false);
+                    if !self.find_unread(chat) && !page.at_end {
+                        // The first unread is not in what came: the latest is what to show.
+                        let h = self.history.entry(chat).or_default();
+                        (h.loading, h.gap_below) = (true, false);
+                        cmds.push(Command::Open { chat, at: At::Latest });
+                    }
+                }
+                PageHow::Newer => {
+                    let h = self.history.entry(chat).or_default();
+                    let last = h.messages.last().map_or(i64::MIN, |m| m.sort);
+                    h.messages.extend(msgs.into_iter().filter(|m| m.sort > last));
+                    (h.gap_below, h.newer_loading) = (!page.at_end, false);
+                }
+            },
+            Update::Message(m) => self.message_in(m, &mut cmds),
+            Update::Deleted { chat, ids } => {
                 for (id, h) in self.history.iter_mut() {
                     if chat.is_none_or(|c| c == *id) {
                         h.messages.retain(|m| !ids.contains(&m.id));
@@ -1113,34 +1136,27 @@ impl Chats {
                     self.focus = Focus::Composer;
                 }
             }
-            Event::Unread { chat, count } => {
+            Update::Unread { chat, count } => {
                 if let Some(c) = self.chat_mut(chat) {
                     c.unread = count;
                 }
             }
-            Event::StickerSets(sets) => {
+            Update::StickerPacks(sets) => {
                 self.sticker_sets = Some(sets);
                 cmds.extend(self.want_stickers());
             }
-            Event::Stickers { pack, stickers } => {
-                self.sticker_items.insert(pack, stickers);
+            Update::Stickers { pack, items } => {
+                self.sticker_items.insert(pack, items);
                 cmds.extend(self.want_stickers());
             }
-            Event::StickerWebp { id, data } => {
-                if let Some(img) = crate::webp::decode(&data, 128) {
-                    self.sticker_pics.insert(id, img);
-                }
+            Update::StickerPicture { id, image } => {
+                self.sticker_pics.insert(id, image);
             }
-            Event::Webp { chat, id, data } => {
-                if let Some(img) = crate::webp::decode(&data, 192) {
-                    self.pictures.insert((chat, id), img);
-                }
+            Update::Preview { chat, msg, image } => {
+                self.pictures.insert((chat, msg), image);
             }
-            Event::Picture { chat, id, picture } => {
-                self.pictures.insert((chat, id), Image::new(picture.width, picture.height, picture.rgba));
-            }
-            Event::Note(text) => self.note = (!text.is_empty()).then_some(text),
-            Event::Typing { chat, who, doing } => {
+            Update::Note(text) => self.note = (!text.is_empty()).then_some(text),
+            Update::Typing { chat, who, doing } => {
                 let list = self.typing.entry(chat).or_default();
                 list.retain(|t| t.who != who);
                 if doing != Doing::Stopped {
@@ -1150,22 +1166,36 @@ impl Chats {
                     self.typing.remove(&chat);
                 }
             }
-            Event::Status { chat, status } => {
+            Update::Presence { chat, presence } => {
                 if let Some(c) = self.chat_mut(chat) {
-                    c.status = status;
+                    c.presence = presence;
                 }
             }
-            Event::ReadOutbox { chat, max_id } => {
-                if let Some(c) = self.chat_mut(chat) {
-                    c.read_outbox = c.read_outbox.max(max_id);
+            Update::OutboxRead { chat, upto } => {
+                if let Some(h) = self.history.get_mut(&chat) {
+                    for m in h.messages.iter_mut().filter(|m| m.from.mine && m.sort <= upto && m.delivery.is_some_and(|d| d < Delivery::Read)) {
+                        m.delivery = Some(Delivery::Read);
+                    }
                 }
             }
-            Event::Avatar { chat, picture } => {
-                self.avatars.insert(chat, Image::new(picture.width, picture.height, picture.rgba));
+            Update::Delivery { chat, ids, delivery } => {
+                if let Some(h) = self.history.get_mut(&chat) {
+                    for m in h.messages.iter_mut().filter(|m| ids.contains(&m.id) && m.delivery.is_none_or(|d| d < delivery)) {
+                        m.delivery = Some(delivery);
+                    }
+                }
             }
-            Event::Found { chat, query, messages } if self.open == Some(chat) => {
-                self.note = Some(format!("{} risultati per «{query}»; Esc torna alla chat", messages.len()));
-                self.found = Some((query, messages));
+            Update::Transfer { chat, msg, state } => {
+                if let Some(a) = self.history.get_mut(&chat).and_then(|h| h.messages.iter_mut().find(|m| m.id == msg)).and_then(|m| m.attach.as_mut()) {
+                    a.state = state;
+                }
+            }
+            Update::Avatar { id, image } => {
+                self.avatars.insert(id, image);
+            }
+            Update::Found { chat, query, msgs } if self.open == Some(chat) => {
+                self.note = Some(format!("{} risultati per «{query}»; Esc torna alla chat", msgs.len()));
+                self.found = Some((query, msgs));
                 self.selected = None;
                 self.scroll = 0;
             }
@@ -1175,35 +1205,35 @@ impl Chats {
     }
 
     /// Plays or pauses the audio of message `id`; another one starts over.
-    pub fn toggle_audio(&mut self, id: i32) -> Reaction {
-        let Some(m) = self.message(id).cloned() else { return Reaction::default() };
-        let Some(a) = &m.audio else { return Reaction::default() };
+    pub fn toggle_audio(&mut self, id: MsgId) -> Effects {
+        let Some(m) = self.message(id).cloned() else { return Effects::default() };
+        let Some(a) = m.attach.as_ref().filter(|a| matches!(a.kind, Kind::Voice | Kind::Audio)) else { return Effects::default() };
         if let Some(p) = self.playback.as_mut().filter(|p| p.chat == m.chat && p.id == id) {
             let play = match p.state {
                 PlayState::Playing => PlayCmd::Pause,
                 PlayState::Paused => PlayCmd::Resume,
-                PlayState::Loading => return Reaction::default(),
+                PlayState::Loading => return Effects::default(),
             };
             p.state = if play == PlayCmd::Pause { PlayState::Paused } else { PlayState::Playing };
-            return Reaction { play: Some(play), ..Reaction::default() };
+            return Effects { play: Some(play), ..Effects::default() };
         }
         self.playback = Some(Playback { chat: m.chat, id, state: PlayState::Loading, pos: 0.0, total: a.seconds as f64, path: None });
-        Reaction { cmds: vec![Cmd::Download { chat: m.chat, id }], play: Some(PlayCmd::Stop), ..Reaction::default() }
+        Effects { cmds: vec![Command::Fetch { chat: m.chat, msg: id, why: Why::Play, urgent: true }], play: Some(PlayCmd::Stop), ..Effects::default() }
     }
 
     /// A click on the waveform of message `id`, `frac` of the way along.
-    pub fn seek_audio(&mut self, id: i32, frac: f64) -> Reaction {
+    pub fn seek_audio(&mut self, id: MsgId, frac: f64) -> Effects {
         match self.playback.as_mut().filter(|p| p.id == id && p.state != PlayState::Loading) {
             Some(p) => {
                 p.pos = frac.clamp(0.0, 1.0) * p.total;
-                Reaction { play: Some(PlayCmd::Seek(p.pos)), ..Reaction::default() }
+                Effects { play: Some(PlayCmd::Seek(p.pos)), ..Effects::default() }
             }
             None => self.toggle_audio(id),
         }
     }
 
     /// The file of an audio message arrived: true if it is to be played.
-    pub fn take_loading(&mut self, chat: ChatId, id: i32, path: &std::path::Path) -> bool {
+    pub fn take_loading(&mut self, chat: ChatId, id: MsgId, path: &std::path::Path) -> bool {
         match self.playback.as_mut().filter(|p| p.chat == chat && p.id == id && p.state == PlayState::Loading) {
             Some(p) => {
                 p.path = Some(path.to_path_buf());
@@ -1214,7 +1244,7 @@ impl Chats {
     }
 
     /// What the player reports.
-    pub fn player_event(&mut self, e: PlayEvent) -> Reaction {
+    pub fn player_event(&mut self, e: PlayEvent) -> Effects {
         match e {
             PlayEvent::Started { total } => {
                 if let Some(p) = &mut self.playback {
@@ -1240,7 +1270,7 @@ impl Chats {
                     // A voice message is followed by the next one, as in the other clients.
                     let next = self.history.get(&p.chat).and_then(|h| {
                         let at = h.messages.iter().position(|m| m.id == p.id)?;
-                        h.messages.get(at + 1).filter(|m| !m.out && m.audio.as_ref().is_some_and(|a| a.voice)).map(|m| m.id)
+                        h.messages.get(at + 1).filter(|m| !m.from.mine && m.attach.as_ref().is_some_and(|a| a.kind == Kind::Voice)).map(|m| m.id)
                     });
                     if let Some(id) = next.filter(|_| p.total > 0.0) {
                         return self.toggle_audio(id);
@@ -1251,17 +1281,17 @@ impl Chats {
                 let path = self.playback.take().and_then(|p| p.path);
                 match path.filter(|_| why.starts_with("formato")) {
                     // Not one of ours: the file's own application.
-                    Some(path) => return Reaction { open: Some(path.to_string_lossy().into_owned()), ..Reaction::default() },
+                    Some(path) => return Effects { open: Some(path.to_string_lossy().into_owned()), ..Effects::default() },
                     None => self.note = Some(why),
                 }
             }
         }
-        Reaction::default()
+        Effects::default()
     }
 
     /// Sends files to the open chat: the composer's text is their caption,
     /// the reply pending is theirs.
-    pub fn send_files(&mut self, files: Vec<PathBuf>) -> Vec<Cmd> {
+    pub fn send_files(&mut self, files: Vec<PathBuf>) -> Vec<Command> {
         let Some(chat) = self.open.filter(|_| self.editing.is_none() && self.recording.is_none()) else { return Vec::new() };
         let files: Vec<PathBuf> = files.into_iter().filter(|p| p.is_file()).collect();
         if files.is_empty() {
@@ -1271,30 +1301,30 @@ impl Chats {
         let caption = self.composer.text().trim_end().to_string();
         self.composer = Editor::new();
         let mut cmds = self.go_to_bottom();
-        cmds.push(Cmd::SendFiles { chat, files, caption, reply_to: self.reply.take() });
+        cmds.push(Command::SendFiles { chat, files, caption, reply: self.reply.take() });
         cmds
     }
 
     /// The button beside the composer: sends the text, else records.
-    pub fn action_button(&mut self) -> Reaction {
+    pub fn action_button(&mut self) -> Effects {
         if self.recording.is_some() {
-            return Reaction { record: Some(RecCmd::Finish), ..Reaction::default() };
+            return Effects { record: Some(RecCmd::Finish), ..Effects::default() };
         }
         if !self.composer.text().trim().is_empty() {
-            return Reaction { cmds: self.submit(), ..Reaction::default() };
+            return Effects { cmds: self.submit(), ..Effects::default() };
         }
-        let Some(chat) = self.open.filter(|_| self.editing.is_none()) else { return Reaction::default() };
+        let Some(chat) = self.open.filter(|_| self.editing.is_none()) else { return Effects::default() };
         self.recording = Some(Recording { chat, reply_to: self.reply.take(), secs: 0.0, levels: Vec::new() });
-        Reaction { record: Some(RecCmd::Start), play: Some(PlayCmd::Stop), ..Reaction::default() }
+        Effects { record: Some(RecCmd::Start), play: Some(PlayCmd::Stop), ..Effects::default() }
     }
 
-    pub fn record_cancel(&mut self) -> Reaction {
+    pub fn record_cancel(&mut self) -> Effects {
         self.recording = None;
-        Reaction { record: Some(RecCmd::Cancel), ..Reaction::default() }
+        Effects { record: Some(RecCmd::Cancel), ..Effects::default() }
     }
 
     /// What the recorder reports; a finished recording goes out.
-    pub fn record_event(&mut self, e: RecordEvent) -> Vec<Cmd> {
+    pub fn record_event(&mut self, e: RecordEvent) -> Vec<Command> {
         match e {
             RecordEvent::Level { secs, level } => {
                 if let Some(r) = &mut self.recording {
@@ -1305,7 +1335,7 @@ impl Chats {
                 }
             }
             RecordEvent::Done { path, seconds, waveform } => match self.recording.take() {
-                Some(r) => return vec![Cmd::SendVoice { chat: r.chat, path, seconds, waveform, reply_to: r.reply_to }],
+                Some(r) => return vec![Command::SendVoice { chat: r.chat, path, seconds, waveform, reply: r.reply_to }],
                 None => {
                     let _ = std::fs::remove_file(path);
                 }
@@ -1321,8 +1351,8 @@ impl Chats {
 
     /// Moves the message selection by `delta` (up is negative); at the top,
     /// asks for the page before.
-    fn select(&mut self, delta: isize) -> Vec<Cmd> {
-        let ids: Vec<i32> = self.shown().iter().filter(|m| !m.service).map(|m| m.id).collect();
+    fn select(&mut self, delta: isize) -> Vec<Command> {
+        let ids: Vec<MsgId> = self.shown().iter().filter(|m| !m.service).map(|m| m.id).collect();
         if ids.is_empty() {
             return Vec::new();
         }
@@ -1339,12 +1369,12 @@ impl Chats {
     }
 
     /// Asks for the pictures of these messages of the open chat, once.
-    pub fn want_pictures(&mut self, ids: impl IntoIterator<Item = i32>) -> Vec<Cmd> {
+    pub fn want_pictures(&mut self, ids: impl IntoIterator<Item = MsgId>) -> Vec<Command> {
         let Some(chat) = self.open else { return Vec::new() };
         let mut cmds = Vec::new();
         for id in ids {
-            if self.message(id).is_some_and(|m| m.picture.is_some()) && self.wanted.insert((chat, id)) {
-                cmds.push(Cmd::Picture { chat, id });
+            if self.caps.previews_fetched && self.message(id).is_some_and(|m| m.attach.as_ref().is_some_and(|a| a.dims.is_some())) && self.wanted.insert((chat, id)) {
+                cmds.push(Command::Fetch { chat, msg: id, why: Why::Preview, urgent: false });
             }
         }
         cmds
@@ -1361,8 +1391,8 @@ impl Chats {
     }
 
     /// A person's name, as their messages in a chat show it.
-    pub fn person(&self, chat: ChatId, id: ChatId) -> Option<&str> {
-        self.history.get(&chat)?.messages.iter().find(|m| m.sender_id == Some(id) && !m.sender.is_empty()).map(|m| m.sender.as_str())
+    pub fn person(&self, chat: ChatId, id: PersonId) -> Option<&str> {
+        self.history.get(&chat)?.messages.iter().find(|m| m.from.id == Some(id) && !m.from.name.is_empty()).map(|m| m.from.name.as_str())
     }
 
     /// What is going on in `chat`: "Marco sta scrivendo…".
@@ -1374,7 +1404,7 @@ impl Chats {
             Doing::Sending => "inviando un file",
             _ => "scrivendo",
         };
-        let private = self.chat(chat).is_some_and(|c| c.kind == Kind::User);
+        let private = self.chat(chat).is_some_and(|c| c.kind == ChatKind::Private);
         let names: Vec<&str> = list.iter().filter_map(|t| t.who.and_then(|w| self.person(chat, w))).map(|n| n.split(' ').next().unwrap_or(n)).collect();
         Some(match (private, list.len(), names.as_slice()) {
             (true, _, _) => format!("sta {}…", what(first.doing)),
@@ -1387,62 +1417,65 @@ impl Chats {
 
     /// While text is typed in the open chat: the command announcing it,
     /// at most every few seconds.
-    pub fn typing_ping(&mut self) -> Option<Cmd> {
+    pub fn typing_ping(&mut self) -> Option<Command> {
         let chat = self.open?;
         if self.composer.text().trim().is_empty() || self.editing.is_some() || self.last_ping.is_some_and(|t| t.elapsed() < TYPING_EVERY) {
             return None;
         }
         self.last_ping = Some(Instant::now());
-        Some(Cmd::Typing(chat))
+        Some(Command::Typing(chat))
     }
 
     /// What the open chat and the account need that is not their messages,
     /// each asked for once: the chat's pinned message, the reactions to offer.
-    pub fn want_extras(&mut self) -> Vec<Cmd> {
+    pub fn want_extras(&mut self) -> Vec<Command> {
         let mut cmds = Vec::new();
         if let Some(o) = self.open {
             if let std::collections::hash_map::Entry::Vacant(e) = self.pinned.entry(o) {
                 e.insert(None);
-                cmds.push(Cmd::Pinned(o));
+                cmds.push(Command::Pinned(o));
             }
         }
         if !self.list.is_empty() && !std::mem::replace(&mut self.reactions_asked, true) {
-            cmds.push(Cmd::ReactionList);
+            cmds.push(Command::Reactions);
         }
         if !self.list.is_empty() && !std::mem::replace(&mut self.stars_asked, true) {
-            cmds.push(Cmd::Stars);
+            cmds.push(Command::Page("stars".into()));
         }
         cmds
     }
 
     /// Asks for the profile pictures of these chats, once each.
-    pub fn want_avatars(&mut self, ids: impl IntoIterator<Item = ChatId>) -> Vec<Cmd> {
-        ids.into_iter().filter(|id| self.avatars_wanted.insert(*id)).map(Cmd::Avatar).collect()
+    pub fn want_avatars(&mut self, ids: impl IntoIterator<Item = PersonId>) -> Vec<Command> {
+        {
+        let fresh: Vec<PersonId> = ids.into_iter().filter(|id| self.avatars_wanted.insert(*id)).collect();
+        if fresh.is_empty() { Vec::new() } else { vec![Command::Avatars(fresh)] }
+    }
     }
 
     /// What can be done to a message, in the menu's order.
-    pub fn acts(m: &Msg) -> Vec<Act> {
+    pub fn acts(m: &Message) -> Vec<Act> {
         let mut acts = Vec::new();
-        if !m.links.is_empty() {
+        if !m.body.links.is_empty() {
             acts.push(Act::OpenLink);
         }
-        if m.audio.is_some() {
+        if m.attach.as_ref().is_some_and(|a| matches!(a.kind, Kind::Voice | Kind::Audio)) {
             acts.push(Act::Play);
         }
         if !m.service {
             acts.push(Act::React);
         }
-        if m.file {
+        if m.attach.as_ref().is_some_and(Attachment::is_file) {
             acts.extend([Act::Open, Act::Save, Act::Show, Act::CopyPath]);
         }
         acts.extend([Act::Reply, Act::Forward]);
-        if m.out && !m.service {
+        if m.from.mine && !m.service {
             acts.push(Act::Edit);
         }
-        if !m.text.is_empty() {
+        if !m.body.text.is_empty() {
             acts.push(Act::Copy);
         }
-        if m.picture.is_some() && (m.sticker || m.media.as_deref() == Some("foto")) {
+        if m.attach.as_ref().is_some_and(|a| a.dims.is_some() && (a.kind == Kind::Sticker || a.label() == "foto")) {
             acts.push(Act::CopyImage);
         }
         if !m.service {
@@ -1452,7 +1485,7 @@ impl Chats {
         acts
     }
 
-    fn set_reactions(&mut self, chat: ChatId, id: i32, reactions: Vec<::tg::Reaction>) {
+    fn set_reactions(&mut self, chat: ChatId, id: MsgId, reactions: Vec<crate::chatkit::model::Reaction>) {
         for m in self.history.get_mut(&chat).into_iter().flat_map(|h| h.messages.iter_mut()).filter(|m| m.id == id) {
             m.reactions = reactions.clone();
         }
@@ -1473,31 +1506,31 @@ impl Chats {
 
     /// Reacts to message `id` with `emoji`; the same again takes it back.
     /// The message shows it at once, the back end is told.
-    pub fn react(&mut self, id: i32, emoji: &str) -> Reaction {
+    pub fn react(&mut self, id: MsgId, emoji: &str) -> Effects {
         self.picker = None;
-        let Some(m) = self.message(id).cloned() else { return Reaction::default() };
+        let Some(m) = self.message(id).cloned() else { return Effects::default() };
         let mine = m.reactions.iter().find(|r| r.mine).map(|r| r.emoji.clone());
         let remove = mine.as_deref() == Some(emoji);
         let mut next = m.reactions.clone();
         if let Some(prev) = &mine {
-            next.iter_mut().filter(|r| &r.emoji == prev).for_each(|r| (r.count, r.mine) = (r.count - 1, false));
+            next.iter_mut().filter(|r| &r.emoji == prev).for_each(|r| (r.count, r.mine) = (r.count.saturating_sub(1), false));
         }
         if !remove {
             match next.iter_mut().find(|r| r.emoji == emoji) {
                 Some(r) => (r.count, r.mine) = (r.count + 1, true),
-                None => next.push(::tg::Reaction { emoji: emoji.to_string(), count: 1, mine: true }),
+                None => next.push(crate::chatkit::model::Reaction { emoji: emoji.to_string(), count: 1, mine: true }),
             }
         }
         next.retain(|r| r.count > 0);
         self.set_reactions(m.chat, id, next);
-        Reaction::cmd(Cmd::React { chat: m.chat, id, emoji: (!remove).then(|| emoji.to_string()) })
+        Effects::cmd(Command::React { chat: m.chat, msg: id, emoji: (!remove).then(|| emoji.to_string()) })
     }
 
     /// Shows or hides the Stars page; showing it asks for the latest.
-    pub fn toggle_stars(&mut self) -> Vec<Cmd> {
+    pub fn toggle_stars(&mut self) -> Vec<Command> {
         self.stars_open = !self.stars_open;
         self.menu = None;
-        if self.stars_open { vec![Cmd::Stars] } else { Vec::new() }
+        if self.stars_open { vec![Command::Page("stars".into())] } else { Vec::new() }
     }
 
     /// Opens or closes the emoji panel.
@@ -1512,21 +1545,19 @@ impl Chats {
 
     /// The packs the sticker panel offers: the recent and favourite
     /// stickers, then the installed sets.
-    pub fn packs(&self) -> Vec<(Pack, String)> {
-        let mut packs = vec![(Pack::Recent, "Recenti".to_string()), (Pack::Faved, "Preferiti".to_string())];
-        packs.extend(self.sticker_sets.iter().flatten().cloned());
-        packs
+    pub fn packs(&self) -> Vec<(String, String)> {
+        self.sticker_sets.iter().flatten().map(|p| (p.id.clone(), p.title.clone())).collect()
     }
 
     /// The stickers of the pack the panel shows.
     pub fn sticker_view(&self) -> &[Sticker] {
         let Some(p) = &self.stickers else { return &[] };
-        let pack = self.packs().get(p.pack).map(|x| x.0);
+        let pack = self.packs().get(p.pack).map(|x| x.0.clone());
         pack.and_then(|k| self.sticker_items.get(&k)).map_or(&[], Vec::as_slice)
     }
 
     /// Opens or closes the sticker panel; opening asks for what it shows.
-    pub fn toggle_stickers(&mut self) -> Vec<Cmd> {
+    pub fn toggle_stickers(&mut self) -> Vec<Command> {
         if self.stickers.take().is_some() || self.open.is_none() {
             return Vec::new();
         }
@@ -1536,31 +1567,31 @@ impl Chats {
         self.stickers = Some(StickerPanel { pack: 0, hover: 0, scroll: 0, list_top: 0 });
         let mut cmds = Vec::new();
         if !std::mem::replace(&mut self.sticker_sets_asked, true) {
-            cmds.push(Cmd::StickerSets);
+            cmds.push(Command::StickerPacks);
         }
         cmds.extend(self.want_stickers());
         cmds
     }
 
     /// Asks for the shown pack, once, and for the pictures on screen, once each.
-    pub fn want_stickers(&mut self) -> Vec<Cmd> {
+    pub fn want_stickers(&mut self) -> Vec<Command> {
         let Some(p) = &self.stickers else { return Vec::new() };
-        let Some(pack) = self.packs().get(p.pack).map(|x| x.0) else { return Vec::new() };
+        let Some(pack) = self.packs().get(p.pack).map(|x| x.0.clone()) else { return Vec::new() };
         let mut cmds = Vec::new();
-        if self.sticker_asked.insert(pack) {
-            cmds.push(Cmd::Stickers(pack));
+        if self.sticker_asked.insert(pack.clone()) {
+            cmds.push(Command::Stickers(pack));
         }
         let from = p.scroll * STICKER_COLS;
-        let ids: Vec<i64> = self.sticker_view().iter().skip(from).take(STICKER_COLS * (STICKER_ROWS + 1)).map(|s| s.id).collect();
+        let ids: Vec<String> = self.sticker_view().iter().skip(from).take(STICKER_COLS * (STICKER_ROWS + 1)).map(|s| s.id.clone()).collect();
         for id in ids {
-            if !self.sticker_pics.contains_key(&id) && self.sticker_wanted.insert(id) {
-                cmds.push(Cmd::StickerPicture(id));
+            if !self.sticker_pics.contains_key(&id) && self.sticker_wanted.insert(id.clone()) {
+                cmds.push(Command::StickerPicture(id));
             }
         }
         cmds
     }
 
-    pub fn pick_pack(&mut self, k: usize) -> Vec<Cmd> {
+    pub fn pick_pack(&mut self, k: usize) -> Vec<Command> {
         let n = self.packs().len();
         if let Some(p) = self.stickers.as_mut().filter(|_| k < n) {
             (p.pack, p.scroll, p.hover) = (k, 0, 0);
@@ -1568,7 +1599,7 @@ impl Chats {
         self.want_stickers()
     }
 
-    pub fn scroll_stickers(&mut self, rows: isize) -> Vec<Cmd> {
+    pub fn scroll_stickers(&mut self, rows: isize) -> Vec<Command> {
         let total = self.sticker_view().len().div_ceil(STICKER_COLS);
         if let Some(p) = self.stickers.as_mut() {
             p.scroll = (p.scroll as isize + rows).clamp(0, total.saturating_sub(STICKER_ROWS) as isize) as usize;
@@ -1577,13 +1608,13 @@ impl Chats {
     }
 
     /// Sends sticker number `k` of the shown pack, answering the pending reply.
-    pub fn send_sticker(&mut self, k: usize) -> Vec<Cmd> {
-        let (Some(chat), Some(s)) = (self.open, self.sticker_view().get(k).map(|s| s.id)) else { return Vec::new() };
+    pub fn send_sticker(&mut self, k: usize) -> Vec<Command> {
+        let (Some(chat), Some(s)) = (self.open, self.sticker_view().get(k).map(|s| s.id.clone())) else { return Vec::new() };
         self.stickers = None;
         let mut cmds = self.go_to_bottom();
         // The recent ones now include it.
-        self.sticker_asked.remove(&Pack::Recent);
-        cmds.push(Cmd::SendSticker { chat, id: s, reply_to: self.reply.take() });
+        self.sticker_asked.remove("recent");
+        cmds.push(Command::SendSticker { chat, sticker: s, reply: self.reply.take() });
         cmds
     }
 
@@ -1595,7 +1626,7 @@ impl Chats {
     }
 
     /// Keys while the picker is open: arrows move, Enter picks.
-    fn picker_key(&mut self, sym: u32, enter: bool) -> Option<Reaction> {
+    fn picker_key(&mut self, sym: u32, enter: bool) -> Option<Effects> {
         let items = self.picker_items();
         let n = items.len();
         let p = self.picker.as_mut()?;
@@ -1607,15 +1638,15 @@ impl Chats {
             key::DOWN => p.hover = (p.hover + PICKER_COLS).min(n - 1),
             _ if enter => {
                 let (id, emoji) = (p.msg, items.get(p.hover).cloned());
-                return Some(emoji.map_or_else(Reaction::default, |e| self.react(id, &e)));
+                return Some(emoji.map_or_else(Effects::default, |e| self.react(id, &e)));
             }
             _ => self.picker = None,
         }
-        Some(Reaction::default())
+        Some(Effects::default())
     }
 
     /// Selects message `id` of the open chat, to be shown; false if it is not loaded.
-    pub fn jump_to(&mut self, id: i32) -> bool {
+    pub fn jump_to(&mut self, id: MsgId) -> bool {
         if self.message(id).is_none() {
             self.note = Some("il messaggio è più in alto: scorri per caricare la cronologia".into());
             return false;
@@ -1625,14 +1656,14 @@ impl Chats {
     }
 
     /// The act pinning message `m`: or unpinning it, if it is the pinned one.
-    fn pin_act(&self, m: &Msg) -> Act {
+    fn pin_act(&self, m: &Message) -> Act {
         if self.pinned.get(&m.chat).and_then(Option::as_ref).is_some_and(|p| p.id == m.id) { Act::UnpinMessage } else { Act::PinMessage }
     }
 
     /// Opens the menu of message `id` at `at`.
-    pub fn open_menu(&mut self, id: i32, at: (i32, i32)) {
+    pub fn open_menu(&mut self, id: MsgId, at: (i32, i32)) {
         let Some(m) = self.message(id) else { return };
-        let mut acts = Chats::acts(m);
+        let mut acts = Store::acts(m);
         if !m.service {
             let before = acts.iter().position(|a| *a == Act::Reply).unwrap_or(0);
             acts.insert(before, self.pin_act(m));
@@ -1646,7 +1677,9 @@ impl Chats {
         let Some(c) = self.chat(chat) else { return Vec::new() };
         // A secret chat lives on this device and with this one person: no pinning, muting or archiving.
         if c.secret {
-            return vec![Act::MarkRead, Act::CloseSecret];
+            let mut acts = vec![Act::MarkRead];
+            acts.extend(self.extras(&Target::Chat(chat)));
+            return acts;
         }
         let mut acts = vec![
             if c.unread > 0 { Act::MarkRead } else { Act::MarkUnread },
@@ -1654,9 +1687,7 @@ impl Chats {
             if c.muted { Act::Unmute } else { Act::Mute },
             if c.archived { Act::Unarchive } else { Act::Archive },
         ];
-        if c.kind == Kind::User && !c.bot {
-            acts.push(Act::StartSecret);
-        }
+        acts.extend(self.extras(&Target::Chat(chat)));
         acts
     }
 
@@ -1664,40 +1695,37 @@ impl Chats {
     pub fn open_chat_menu(&mut self, chat: ChatId, at: (i32, i32)) {
         let acts = self.chat_acts(chat);
         if !acts.is_empty() {
-            self.menu = Some(Menu { msg: 0, chat: Some(chat), at, acts, hover: None });
+            self.menu = Some(Menu { msg: MsgId::default(), chat: Some(chat), at, acts, hover: None });
         }
     }
 
     /// The chat the shortcuts act on: the open one, else the highlighted.
+    /// The entries the engine adds to the menu of `target`.
+    fn extras(&self, target: &Target) -> Vec<Act> {
+        match target {
+            Target::Chat(c) => self.extra_acts.get(c).into_iter().flatten().map(|id| Act::Extra(id)).collect(),
+            Target::Message(..) => Vec::new(),
+        }
+    }
+
     fn target_chat(&self) -> Option<ChatId> {
         self.open.or_else(|| self.visible().get(self.picked).map(|i| self.list[*i].id))
     }
 
     /// Does `act` to `chat`: the list shows it at once, the back end is told.
-    pub fn chat_act(&mut self, chat: ChatId, act: Act) -> Reaction {
+    pub fn chat_act(&mut self, chat: ChatId, act: Act) -> Effects {
         self.menu = None;
-        let Some(i) = self.list.iter().position(|c| c.id == chat) else { return Reaction::default() };
+        let Some(i) = self.list.iter().position(|c| c.id == chat) else { return Effects::default() };
         let c = &mut self.list[i];
         let cmd = match act {
-            Act::StartSecret => {
-                let name = c.name.clone();
-                self.note = Some(format!("chiedo a {name} una chat segreta…"));
-                return Reaction::cmd(Cmd::SecretStart { user: chat, name });
-            }
-            Act::CloseSecret => {
-                if self.open == Some(chat) {
-                    self.close_chat();
-                }
-                self.list.retain(|x| x.id != chat);
-                return Reaction::cmd(Cmd::SecretClose(chat));
-            }
+            Act::Extra(id) => return Effects::cmd(Command::Custom { id, target: Some(Target::Chat(chat)) }),
             Act::MarkRead => {
                 c.unread = 0;
-                Cmd::Read(chat)
+                Command::ChatAct { chat, act: ChatAct::Read(true) }
             }
             Act::MarkUnread => {
                 c.unread = c.unread.max(1);
-                Cmd::MarkUnread(chat)
+                Command::ChatAct { chat, act: ChatAct::Read(false) }
             }
             Act::Pin | Act::Unpin => {
                 c.pinned = act == Act::Pin;
@@ -1706,41 +1734,41 @@ impl Chats {
                 let moved = self.list.remove(i);
                 let to = if pinned { 0 } else { self.list.iter().position(|x| !x.pinned).unwrap_or(self.list.len()) };
                 self.list.insert(to, moved);
-                Cmd::Pin { chat, on }
+                Command::ChatAct { chat, act: ChatAct::Pin(on) }
             }
             Act::Mute | Act::Unmute => {
                 c.muted = act == Act::Mute;
-                Cmd::Mute { chat, on: c.muted }
+                Command::ChatAct { chat, act: ChatAct::Mute(c.muted) }
             }
             Act::Archive | Act::Unarchive => {
                 c.archived = act == Act::Archive;
-                Cmd::Archive { chat, on: c.archived }
+                Command::ChatAct { chat, act: ChatAct::Archive(c.archived) }
             }
-            _ => return Reaction::default(),
+            _ => return Effects::default(),
         };
-        Reaction::cmd(cmd)
+        Effects::cmd(cmd)
     }
 
     /// Does `act` to message `id`.
-    pub fn act(&mut self, id: i32, act: Act) -> Reaction {
+    pub fn act(&mut self, id: MsgId, act: Act) -> Effects {
         let menu_at = self.menu.take().map_or((0, 0), |m| m.at);
-        let Some(m) = self.message(id).cloned() else { return Reaction::default() };
+        let Some(m) = self.message(id).cloned() else { return Effects::default() };
         let cmds = match act {
             Act::Play => return self.toggle_audio(id),
             Act::React => {
                 self.picker = Some(Picker { msg: id, at: menu_at, hover: 0 });
-                return Reaction::default();
+                return Effects::default();
             }
-            Act::PinMessage | Act::UnpinMessage => return Reaction::cmd(Cmd::PinMessage { chat: m.chat, id, on: act == Act::PinMessage }),
+            Act::PinMessage | Act::UnpinMessage => return Effects::cmd(Command::PinMessage { chat: m.chat, msg: id, on: act == Act::PinMessage }),
             // A chat's, done through its menu or the shortcuts.
-            Act::MarkRead | Act::MarkUnread | Act::Pin | Act::Unpin | Act::Mute | Act::Unmute | Act::Archive | Act::Unarchive | Act::StartSecret | Act::CloseSecret => return Reaction::default(),
+            Act::MarkRead | Act::MarkUnread | Act::Pin | Act::Unpin | Act::Mute | Act::Unmute | Act::Archive | Act::Unarchive | Act::Extra(_) => return Effects::default(),
             Act::Reply => {
                 (self.reply, self.editing, self.selected, self.focus) = (Some(id), None, None, Focus::Composer);
                 Vec::new()
             }
-            Act::Edit if m.out && !m.service => {
+            Act::Edit if m.from.mine && !m.service => {
                 self.composer = Editor::new();
-                self.composer.insert_text(&m.text);
+                self.composer.insert_text(&m.body.text);
                 (self.editing, self.reply, self.selected, self.focus) = (Some(id), None, None, Focus::Composer);
                 Vec::new()
             }
@@ -1757,42 +1785,42 @@ impl Chats {
                         return r;
                     }
                 }
-                return Reaction { copy: Some(m.text.clone()), ..Reaction::default() };
+                return Effects { copy: Some(m.body.text.clone()), ..Effects::default() };
             }
             Act::Select => {
-                self.sel = Some(Sel { anchor: (id, 0), head: (id, m.text.len()) });
-                return Reaction::default();
+                self.sel = Some(Sel { anchor: (id, 0), head: (id, m.body.text.len()) });
+                return Effects::default();
             }
-            Act::CopyImage if m.sticker => {
-                let Some(img) = self.pictures.get(&(m.chat, id)) else { return Reaction::default() };
+            Act::CopyImage if m.attach.as_ref().is_some_and(|a| a.kind == Kind::Sticker) => {
+                let Some(img) = self.pictures.get(&(m.chat, id)) else { return Effects::default() };
                 let png = files::png::encode(img.width, img.height, &img.rgba, &[]);
-                return Reaction { image: Some(("image/png", png)), ..Reaction::default() };
+                return Effects { image: Some(("image/png", png)), ..Effects::default() };
             }
-            Act::CopyImage | Act::Show | Act::CopyPath if m.file => {
+            Act::CopyImage | Act::Show | Act::CopyPath if m.attach.as_ref().is_some_and(Attachment::is_file) => {
                 self.follow.insert((m.chat, id), match act {
                     Act::Show => Follow::Show,
                     Act::CopyPath => Follow::CopyPath,
                     _ => Follow::CopyImage,
                 });
                 self.note = Some("scarico il file…".into());
-                vec![Cmd::Download { chat: m.chat, id }]
+                vec![Command::Fetch { chat: m.chat, msg: id, why: Why::Open, urgent: true }]
             }
             Act::CopyImage | Act::Show | Act::CopyPath => Vec::new(),
-            Act::OpenLink => return Reaction { open: m.links.first().map(|l| l.url.clone()), ..Reaction::default() },
-            Act::Open if m.file => {
+            Act::OpenLink => return Effects { open: m.body.links.first().map(|l| l.url.clone()), ..Effects::default() },
+            Act::Open if m.attach.as_ref().is_some_and(Attachment::is_file) => {
                 self.follow.insert((m.chat, id), Follow::Open);
                 self.note = Some("scarico il file…".into());
-                vec![Cmd::Download { chat: m.chat, id }]
+                vec![Command::Fetch { chat: m.chat, msg: id, why: Why::Open, urgent: true }]
             }
             Act::Open => Vec::new(),
             Act::Save => {
-                let Some(name) = m.file_name.clone().filter(|_| m.file) else { return Reaction::default() };
-                return Reaction { save: Some((m.chat, id, name)), ..Reaction::default() };
+                let Some(name) = m.attach.as_ref().filter(|a| a.is_file()).map(|a| if a.name.is_empty() { a.label() } else { a.name.clone() }) else { return Effects::default() };
+                return Effects { save: Some((m.chat, id, name)), ..Effects::default() };
             }
             Act::Delete => {
                 if self.confirm == Some(id) {
                     self.confirm = None;
-                    vec![Cmd::Delete { chat: m.chat, ids: vec![id] }]
+                    vec![Command::Delete { chat: m.chat, msgs: vec![id], scope: Scope::Everyone }]
                 } else {
                     self.confirm = Some(id);
                     self.note = Some("Canc di nuovo per eliminare il messaggio".into());
@@ -1800,10 +1828,10 @@ impl Chats {
                 }
             }
         };
-        Reaction { cmds, ..Reaction::default() }
+        Effects { cmds, ..Effects::default() }
     }
 
-    fn menu_key(&mut self, sym: u32, enter: bool) -> Option<Reaction> {
+    fn menu_key(&mut self, sym: u32, enter: bool) -> Option<Effects> {
         let menu = self.menu.as_mut()?;
         let n = menu.acts.len();
         match sym {
@@ -1814,7 +1842,7 @@ impl Chats {
                 let (id, act) = (menu.msg, menu.hover.map(|h| menu.acts[h]));
                 return Some(match act {
                     Some(a) => self.menu_act(id, a),
-                    None => Reaction::default(),
+                    None => Effects::default(),
                 });
             }
             _ => {
@@ -1822,25 +1850,25 @@ impl Chats {
                 return None;
             }
         }
-        Some(Reaction::default())
+        Some(Effects::default())
     }
 
     /// An act chosen in the menu: Delete asks to be chosen twice, with the
     /// menu kept open.
-    pub fn menu_act(&mut self, id: i32, act: Act) -> Reaction {
+    pub fn menu_act(&mut self, id: MsgId, act: Act) -> Effects {
         if let Some(chat) = self.menu.as_ref().and_then(|m| m.chat) {
             return self.chat_act(chat, act);
         }
         let armed = self.confirm == Some(id);
         if act == Act::Delete && !armed {
             self.confirm = Some(id);
-            return Reaction::default();
+            return Effects::default();
         }
         self.act(id, act)
     }
 
     /// The page before the oldest loaded, unless all is or one is coming.
-    pub fn older(&mut self) -> Vec<Cmd> {
+    pub fn older(&mut self) -> Vec<Command> {
         let Some(chat) = self.open else { return Vec::new() };
         if self.found.is_some() {
             return Vec::new();
@@ -1851,11 +1879,11 @@ impl Chats {
         }
         let Some(first) = h.messages.first() else { return Vec::new() };
         h.loading = true;
-        vec![Cmd::Older { chat, before: first.id }]
+        vec![Command::Older { chat, before: first.id, have: h.messages.len() }]
     }
 
     /// Enter in the composer: sends, or saves the edit.
-    fn submit(&mut self) -> Vec<Cmd> {
+    fn submit(&mut self) -> Vec<Command> {
         let Some(chat) = self.open else { return Vec::new() };
         let text = self.composer.text().trim_end().to_string();
         if text.trim().is_empty() {
@@ -1864,14 +1892,14 @@ impl Chats {
         self.composer = Editor::new();
         let mut cmds = self.go_to_bottom();
         cmds.push(match self.editing.take() {
-            Some(id) => Cmd::Edit { chat, id, text },
-            None => Cmd::Send { chat, text, reply_to: self.reply.take() },
+            Some(msg) => Command::Edit { chat, msg, text },
+            None => Command::Send { chat, text, reply: self.reply.take() },
         });
         cmds
     }
 
     /// A key; `sym` with the modifiers `m`, typing `text`.
-    pub fn key(&mut self, sym: u32, base: Option<u32>, text: Option<char>, m: u32) -> Reaction {
+    pub fn key(&mut self, sym: u32, base: Option<u32>, text: Option<char>, m: u32) -> Effects {
         let (ctrl, shift, alt) = (m & mods::CTRL != 0, m & mods::SHIFT != 0, m & mods::ALT != 0);
         let enter = matches!(sym, key::RETURN | key::KP_ENTER);
         self.note = None;
@@ -1884,46 +1912,46 @@ impl Chats {
             }
         }
         if sym == key::ESCAPE && self.menu.is_none() && self.cancel_copy() {
-            return Reaction::default();
+            return Effects::default();
         }
         if sym == key::ESCAPE && self.menu.is_none() && self.sel.take().is_some() {
-            return Reaction::default();
+            return Effects::default();
         }
         if self.stars_open && sym == key::ESCAPE {
             self.stars_open = false;
-            return Reaction::default();
+            return Effects::default();
         }
         if ctrl && base == Some(0x2e) {
             self.stickers = None;
             self.toggle_emojis();
-            return Reaction::default();
+            return Effects::default();
         }
         if ctrl && base == Some(0x2c) {
-            return Reaction { cmds: self.toggle_stickers(), ..Reaction::default() };
+            return Effects { cmds: self.toggle_stickers(), ..Effects::default() };
         }
         if sym == key::ESCAPE && (self.emojis.is_some() || self.stickers.is_some()) {
             (self.emojis, self.stickers) = (None, None);
-            return Reaction::default();
+            return Effects::default();
         }
         if let Some(r) = self.menu_key(sym, enter) {
             return r;
         }
         if self.recording.is_some() {
             return match sym {
-                _ if enter => Reaction { record: Some(RecCmd::Finish), ..Reaction::default() },
+                _ if enter => Effects { record: Some(RecCmd::Finish), ..Effects::default() },
                 key::ESCAPE => self.record_cancel(),
-                _ => Reaction::default(),
+                _ => Effects::default(),
             };
         }
         if ctrl && base == Some(0x72) && self.open.is_some() {
             return self.action_button();
         }
         if ctrl && !shift && matches!(base, Some(0x70 | 0x6d | 0x65 | 0x75)) {
-            let Some(chat) = self.target_chat() else { return Reaction::default() };
-            let Some(c) = self.chat(chat) else { return Reaction::default() };
+            let Some(chat) = self.target_chat() else { return Effects::default() };
+            let Some(c) = self.chat(chat) else { return Effects::default() };
             // A secret chat has only this one.
             if c.secret && !matches!(base, Some(0x75)) {
-                return Reaction::default();
+                return Effects::default();
             }
             let act = match base {
                 Some(0x70) if c.pinned => Act::Unpin,
@@ -1944,19 +1972,19 @@ impl Chats {
             } else {
                 self.focus_filter();
             }
-            return Reaction::default();
+            return Effects::default();
         }
         if ctrl && !shift && base == Some(0x6b) {
             self.focus_filter();
-            return Reaction::default();
+            return Effects::default();
         }
         if (ctrl && matches!(sym, key::TAB | key::LEFT_TAB)) || (alt && matches!(sym, key::LEFT | key::RIGHT)) {
             self.step_folder(if sym == key::LEFT_TAB || shift || sym == key::LEFT { -1 } else { 1 });
-            return Reaction::default();
+            return Effects::default();
         }
         if (alt && matches!(sym, key::UP | key::DOWN)) || (ctrl && matches!(sym, key::PAGE_UP | key::PAGE_DOWN)) {
             let delta = if matches!(sym, key::UP | key::PAGE_UP) { -1 } else { 1 };
-            return Reaction { cmds: self.step_chat(delta), ..Reaction::default() };
+            return Effects { cmds: self.step_chat(delta), ..Effects::default() };
         }
         if self.open.is_none() && self.focus == Focus::Composer {
             return self.list_key(sym, text, ctrl || alt, enter);
@@ -1969,51 +1997,51 @@ impl Chats {
         }
     }
 
-    fn edit(editor: &mut Editor, sym: u32, text: Option<char>, m: u32) -> Reaction {
+    fn edit(editor: &mut Editor, sym: u32, text: Option<char>, m: u32) -> Effects {
         match editor.key(sym, text, m) {
-            Effect::Unhandled => Reaction { unhandled: true, ..Reaction::default() },
-            Effect::Done => Reaction::default(),
-            Effect::Copy(t) => Reaction { copy: Some(t), ..Reaction::default() },
-            Effect::Paste => Reaction { paste: true, ..Reaction::default() },
+            Effect::Unhandled => Effects { unhandled: true, ..Effects::default() },
+            Effect::Done => Effects::default(),
+            Effect::Copy(t) => Effects { copy: Some(t), ..Effects::default() },
+            Effect::Paste => Effects { paste: true, ..Effects::default() },
         }
     }
 
-    fn filter_key(&mut self, sym: u32, text: Option<char>, m: u32, enter: bool) -> Reaction {
+    fn filter_key(&mut self, sym: u32, text: Option<char>, m: u32, enter: bool) -> Effects {
         let shown = self.visible();
         match sym {
             key::ESCAPE => {
                 self.focus = Focus::Composer;
                 (self.forward, self.filter, self.picked) = (None, Editor::new(), 0);
-                return Reaction::default();
+                return Effects::default();
             }
             key::UP | key::DOWN => {
                 self.picked = if sym == key::UP { self.picked.saturating_sub(1) } else { (self.picked + 1).min(shown.len().saturating_sub(1)) };
-                return Reaction::default();
+                return Effects::default();
             }
             _ if enter => {
-                let Some(&i) = shown.get(self.picked) else { return Reaction::default() };
+                let Some(&i) = shown.get(self.picked) else { return Effects::default() };
                 let to = self.list[i].id;
                 (self.focus, self.filter) = (Focus::Composer, Editor::new());
                 if let Some((from, ids)) = self.forward.take() {
-                    self.note = Some(format!("inoltrato a {}", self.list[i].name));
-                    let mut cmds = vec![Cmd::Forward { from, ids, to }];
+                    self.note = Some(format!("inoltrato a {}", self.list[i].title));
+                    let mut cmds = vec![Command::Forward { from, msgs: ids, to }];
                     cmds.extend(self.open_chat(to));
-                    return Reaction { cmds, ..Reaction::default() };
+                    return Effects { cmds, ..Effects::default() };
                 }
-                return Reaction { cmds: self.open_chat(to), ..Reaction::default() };
+                return Effects { cmds: self.open_chat(to), ..Effects::default() };
             }
             _ => {}
         }
-        let r = Chats::edit(&mut self.filter, sym, text, m);
+        let r = Store::edit(&mut self.filter, sym, text, m);
         self.picked = 0;
         self.list_top = 0;
         r
     }
 
-    fn search_key(&mut self, sym: u32, text: Option<char>, m: u32, enter: bool) -> Reaction {
+    fn search_key(&mut self, sym: u32, text: Option<char>, m: u32, enter: bool) -> Effects {
         if sym == key::ESCAPE {
             self.focus = Focus::Composer;
-            return Reaction::default();
+            return Effects::default();
         }
         if enter {
             let query = self.find.text().trim().to_string();
@@ -2021,24 +2049,24 @@ impl Chats {
             return match (self.open, query.is_empty()) {
                 (Some(chat), false) => {
                     self.note = Some(format!("cerco «{query}»…"));
-                    Reaction::cmd(Cmd::Search { chat, query })
+                    Effects::cmd(Command::Search { chat, query })
                 }
-                _ => Reaction::default(),
+                _ => Effects::default(),
             };
         }
-        Chats::edit(&mut self.find, sym, text, m)
+        Store::edit(&mut self.find, sym, text, m)
     }
 
-    fn message_key(&mut self, sym: u32, base: Option<u32>, ctrl: bool) -> Reaction {
+    fn message_key(&mut self, sym: u32, base: Option<u32>, ctrl: bool) -> Effects {
         let Some(id) = self.selected else {
             self.focus = Focus::Composer;
-            return Reaction::default();
+            return Effects::default();
         };
         let Some(m) = self.message(id) else {
             self.focus = Focus::Composer;
-            return Reaction::default();
+            return Effects::default();
         };
-        let (out, service, links, file, audio) = (m.out, m.service, !m.links.is_empty(), m.file, m.audio.is_some());
+        let (out, service, links, file, audio) = (m.from.mine, m.service, !m.body.links.is_empty(), m.attach.as_ref().is_some_and(Attachment::is_file), m.attach.as_ref().is_some_and(|a| matches!(a.kind, Kind::Voice | Kind::Audio)));
         let letter = base.map(|b| if (0x41..=0x5a).contains(&b) { b | 0x20 } else { b });
         let cmds = match (sym, letter) {
             (key::UP, _) => self.select(-1),
@@ -2059,14 +2087,14 @@ impl Chats {
             (_, Some(0x6f)) if !ctrl && links => return self.act(id, Act::OpenLink),
             (_, Some(0x6f)) if !ctrl && file => return self.act(id, Act::Open),
             (_, Some(0x73)) if !ctrl && file => return self.act(id, Act::Save),
-            _ => return Reaction { unhandled: true, ..Reaction::default() },
+            _ => return Effects { unhandled: true, ..Effects::default() },
         };
-        Reaction { cmds, ..Reaction::default() }
+        Effects { cmds, ..Effects::default() }
     }
 
     /// With no chat open: arrows move the highlight, Enter opens, a letter
     /// starts the filter, Esc leaves the folder.
-    fn list_key(&mut self, sym: u32, text: Option<char>, modified: bool, enter: bool) -> Reaction {
+    fn list_key(&mut self, sym: u32, text: Option<char>, modified: bool, enter: bool) -> Effects {
         let n = self.visible().len();
         match sym {
             key::UP => self.picked = self.picked.saturating_sub(1),
@@ -2075,58 +2103,58 @@ impl Chats {
             key::PAGE_DOWN => self.picked = (self.picked + 10).min(n.saturating_sub(1)),
             key::HOME => self.picked = 0,
             key::END => self.picked = n.saturating_sub(1),
-            key::ESCAPE if self.folder.is_some() => self.set_folder(0),
-            _ if enter => return Reaction { cmds: self.step_chat(0), ..Reaction::default() },
+            key::ESCAPE if self.folder != 0 => self.set_folder(0),
+            _ if enter => return Effects { cmds: self.step_chat(0), ..Effects::default() },
             _ => match text.filter(|c| !modified && !c.is_control() && !c.is_whitespace()) {
                 Some(c) => {
                     (self.focus, self.picked) = (Focus::Filter, 0);
                     self.filter.insert_text(&c.to_string());
                 }
-                None => return Reaction { unhandled: true, ..Reaction::default() },
+                None => return Effects { unhandled: true, ..Effects::default() },
             },
         }
-        Reaction::default()
+        Effects::default()
     }
 
-    fn composer_key(&mut self, sym: u32, text: Option<char>, m: u32, enter: bool, shift: bool) -> Reaction {
+    fn composer_key(&mut self, sym: u32, text: Option<char>, m: u32, enter: bool, shift: bool) -> Effects {
         let empty = self.composer.text().is_empty();
         match sym {
-            _ if enter && !shift => return Reaction { cmds: self.submit(), ..Reaction::default() },
+            _ if enter && !shift => return Effects { cmds: self.submit(), ..Effects::default() },
             key::ESCAPE if self.found.is_some() => {
                 self.found = None;
                 self.scroll = 0;
-                return Reaction::default();
+                return Effects::default();
             }
             key::ESCAPE if self.reply.is_some() || self.editing.is_some() => {
                 if self.editing.take().is_some() {
                     self.composer = Editor::new();
                 }
                 self.reply = None;
-                return Reaction::default();
+                return Effects::default();
             }
             key::UP if empty => {
                 self.focus = Focus::Messages;
-                return Reaction { cmds: self.select(-1), ..Reaction::default() };
+                return Effects { cmds: self.select(-1), ..Effects::default() };
             }
             key::PAGE_UP | key::PAGE_DOWN if empty => {
                 self.scroll_by(if sym == key::PAGE_UP { 10 } else { -10 });
-                return Reaction { cmds: if sym == key::PAGE_UP { self.older() } else { Vec::new() }, ..Reaction::default() };
+                return Effects { cmds: if sym == key::PAGE_UP { self.older() } else { Vec::new() }, ..Effects::default() };
             }
             key::BACKSPACE if empty && self.reply.is_some() => {
                 self.reply = None;
-                return Reaction::default();
+                return Effects::default();
             }
             key::ESCAPE => {
                 self.close_chat();
-                return Reaction::default();
+                return Effects::default();
             }
             _ => {}
         }
         if enter {
             // Shift+Enter: a new line.
-            return Chats::edit(&mut self.composer, key::RETURN, None, 0);
+            return Store::edit(&mut self.composer, key::RETURN, None, 0);
         }
-        Chats::edit(&mut self.composer, sym, text, m)
+        Store::edit(&mut self.composer, sym, text, m)
     }
 
     /// Scrolls the messages `rows` up (negative: down), gliding.
@@ -2135,56 +2163,89 @@ impl Chats {
         self.msgs.notch(rows as f32, self.row_px as f32);
     }
 }
-
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use crate::chatkit::engine::{At, ChatAct, Command, PageHow, Update};
 
-    pub fn msg(chat: ChatId, id: i32, out: bool, text: &str) -> Msg {
-        Msg { chat, id, out, sender: if out { "Tu".into() } else { "Anna".into() }, sender_id: None, date: 1_764_590_400 + id as i64 * 60, edited: false, text: text.into(), spans: Vec::new(), links: Vec::new(), media: None, file: false, file_name: None, picture: None, sticker: false, video: None, reply_to: None, forwarded: None, audio: None, reactions: Vec::new(), service: false }
+    use crate::chatkit::engine::Paging;
+
+    pub fn mid(n: i32) -> MsgId {
+        MsgId::new(n.to_string())
+    }
+
+    pub fn msg(chat: ChatId, id: i32, out: bool, text: &str) -> Message {
+        let mut x = Message::new(chat, mid(id), id as i64, 1_764_590_400 + id as i64 * 60, text);
+        x.from = Sender { id: None, name: if out { "Tu".into() } else { "Anna".into() }, mine: out };
+        x
     }
 
     pub fn chat(id: i64, name: &str, unread: i32) -> Chat {
-        let id = ChatId::user(id).unwrap();
-        Chat { id, name: name.into(), kind: ::tg::Kind::User, unread, pinned: false, muted: false, archived: false, contact: true, bot: false, status: ::tg::Status::Unknown, read_outbox: 0, read_inbox: 0, secret: false, last: Some(msg(id, 1, false, "ciao")) }
+        let mut c = Chat::new(id.to_string(), name);
+        c.unread = unread as u32;
+        c.last = Some(Preview { text: "ciao".into(), time: 1_764_590_460, sort: 1, mine: false, sender: "Anna".into(), service: false });
+        c
     }
 
-    fn type_text(c: &mut Chats, s: &str) {
+    fn page(how: PageHow, at_end: bool, n: usize) -> Paging {
+        Paging { how, at_end, at_start: n < 50 }
+    }
+
+    fn hist(chat: ChatId, msgs: Vec<Message>) -> Update {
+        let n = msgs.len();
+        Update::History { chat, msgs, page: page(PageHow::Latest, true, n) }
+    }
+
+    fn older(chat: ChatId, msgs: Vec<Message>) -> Update {
+        let n = msgs.len();
+        Update::History { chat, msgs, page: page(PageHow::Older, true, n) }
+    }
+
+    fn around(chat: ChatId, msgs: Vec<Message>, at_end: bool) -> Update {
+        Update::History { chat, msgs, page: page(PageHow::Around, at_end, 0) }
+    }
+
+    fn newer(chat: ChatId, msgs: Vec<Message>, at_end: bool) -> Update {
+        Update::History { chat, msgs, page: page(PageHow::Newer, at_end, 0) }
+    }
+
+    fn type_text(c: &mut Store, s: &str) {
         for ch in s.chars() {
             c.key(ch as u32, Some(ch as u32), Some(ch), 0);
         }
     }
 
-    fn voice(chat: ChatId, id: i32, out: bool) -> Msg {
-        let mut m = msg(chat, id, out, "");
-        m.audio = Some(::tg::Audio { voice: true, seconds: 5, title: String::new(), waveform: vec![3; 10] });
-        m.file = true;
-        m
+    fn voice(chat: ChatId, id: i32, out: bool) -> Message {
+        let mut x = msg(chat, id, out, "");
+        let mut a = Attachment::new(Kind::Voice);
+        (a.seconds, a.waveform) = (5, vec![3; 10]);
+        x.attach = Some(a);
+        x
     }
 
     #[test]
     fn audio_plays_after_its_download_and_goes_on_to_the_next() {
-        let mut c = Chats::new();
-        c.apply(Event::Chats(vec![chat(1, "Anna", 0)]));
+        let mut c = Store::new();
+        c.apply(Update::Chats(vec![chat(1, "Anna", 0)]));
         let a = c.list[0].id;
         c.open_chat(a);
-        c.apply(Event::History { chat: a, messages: vec![voice(a, 5, false), voice(a, 6, false), voice(a, 7, true)], older: false });
-        let r = c.toggle_audio(5);
-        assert!(matches!(&r.cmds[..], [Cmd::Download { id: 5, .. }]));
+        c.apply(hist(a, vec![voice(a, 5, false), voice(a, 6, false), voice(a, 7, true)]));
+        let r = c.toggle_audio(mid(5));
+        assert!(matches!(&r.cmds[..], [Command::Fetch { msg, .. }] if *msg == mid(5)));
         assert_eq!(c.playback.as_ref().map(|p| p.state), Some(PlayState::Loading));
         // Asking again while it downloads does nothing; another file's arrival is not ours.
-        assert!(c.toggle_audio(5).cmds.is_empty());
-        assert!(!c.take_loading(a, 6, std::path::Path::new("/x/6.ogg")));
-        assert!(c.take_loading(a, 5, std::path::Path::new("/x/5.ogg")));
+        assert!(c.toggle_audio(mid(5)).cmds.is_empty());
+        assert!(!c.take_loading(a, mid(6), std::path::Path::new("/x/6.ogg")));
+        assert!(c.take_loading(a, mid(5), std::path::Path::new("/x/5.ogg")));
         c.player_event(PlayEvent::Started { total: 4.5 });
         assert_eq!(c.playback.as_ref().map(|p| (p.state, p.total)), Some((PlayState::Playing, 4.5)));
-        assert_eq!(c.toggle_audio(5).play, Some(PlayCmd::Pause));
-        assert_eq!(c.toggle_audio(5).play, Some(PlayCmd::Resume));
-        assert_eq!(c.seek_audio(5, 0.5).play, Some(PlayCmd::Seek(2.25)));
+        assert_eq!(c.toggle_audio(mid(5)).play, Some(PlayCmd::Pause));
+        assert_eq!(c.toggle_audio(mid(5)).play, Some(PlayCmd::Resume));
+        assert_eq!(c.seek_audio(mid(5), 0.5).play, Some(PlayCmd::Seek(2.25)));
         // The end starts the next incoming voice message, not one of ours.
         let r = c.player_event(PlayEvent::Ended);
-        assert!(matches!(&r.cmds[..], [Cmd::Download { id: 6, .. }]));
-        c.take_loading(a, 6, std::path::Path::new("/x/6.ogg"));
+        assert!(matches!(&r.cmds[..], [Command::Fetch { msg, .. }] if *msg == mid(6)));
+        c.take_loading(a, mid(6), std::path::Path::new("/x/6.ogg"));
         c.player_event(PlayEvent::Started { total: 5.0 });
         assert!(c.player_event(PlayEvent::Ended).cmds.is_empty());
         assert!(c.playback.is_none());
@@ -2192,53 +2253,48 @@ pub mod tests {
 
     #[test]
     fn an_unsupported_file_goes_to_its_application() {
-        let mut c = Chats::new();
-        c.apply(Event::Chats(vec![chat(1, "Anna", 0)]));
+        let mut c = Store::new();
+        c.apply(Update::Chats(vec![chat(1, "Anna", 0)]));
         let a = c.list[0].id;
         c.open_chat(a);
-        c.apply(Event::History { chat: a, messages: vec![voice(a, 5, false)], older: false });
-        c.toggle_audio(5);
-        c.take_loading(a, 5, std::path::Path::new("/x/5.flac"));
+        c.apply(hist(a, vec![voice(a, 5, false)]));
+        c.toggle_audio(mid(5));
+        c.take_loading(a, mid(5), std::path::Path::new("/x/5.flac"));
         let r = c.player_event(PlayEvent::Failed("formato non supportato".into()));
         assert_eq!(r.open.as_deref(), Some("/x/5.flac"));
         assert!(c.playback.is_none());
     }
 
     #[test]
-    fn a_secret_chat_is_asked_for_from_a_private_chat_and_closed_from_its_own_menu() {
-        let mut c = Chats::new();
+    fn a_secret_chat_keeps_only_what_makes_sense_and_the_engine_adds_its_own() {
+        let mut c = Store::new();
         let mut secret = chat(2, "Bruno 🔒", 0);
         secret.secret = true;
-        let mut bot = chat(3, "Bot", 0);
-        bot.bot = true;
-        let mut group = chat(4, "Famiglia", 0);
-        group.kind = ::tg::Kind::Group;
-        c.apply(Event::Chats(vec![chat(1, "Anna", 0), secret, bot, group]));
-        let (anna, bruno, bot, group) = (c.list[0].id, c.list[1].id, c.list[2].id, c.list[3].id);
-        assert!(c.chat_acts(anna).contains(&Act::StartSecret));
-        assert!(!c.chat_acts(bot).contains(&Act::StartSecret) && !c.chat_acts(group).contains(&Act::StartSecret));
+        c.apply(Update::Chats(vec![chat(1, "Anna", 0), secret]));
+        let (anna, bruno) = (c.list[0].id, c.list[1].id);
+        c.extra_acts.insert(anna, vec!["secret-start"]);
+        c.extra_acts.insert(bruno, vec!["secret-close"]);
+        assert!(c.chat_acts(anna).contains(&Act::Extra("secret-start")));
         // A secret chat keeps what makes sense for it: no pinning, muting or archiving.
-        assert_eq!(c.chat_acts(bruno), vec![Act::MarkRead, Act::CloseSecret]);
-        let r = c.chat_act(anna, Act::StartSecret);
-        assert!(matches!(&r.cmds[..], [Cmd::SecretStart { user, name }] if *user == anna && name == "Anna"));
+        assert_eq!(c.chat_acts(bruno), vec![Act::MarkRead, Act::Extra("secret-close")]);
+        let r = c.chat_act(anna, Act::Extra("secret-start"));
+        assert!(matches!(&r.cmds[..], [Command::Custom { id: "secret-start", target: Some(Target::Chat(x)) }] if *x == anna));
         c.open_chat(bruno);
-        let ctrl = |c: &mut Chats, k: u32| c.key(k, Some(k), None, mods::CTRL);
+        let ctrl = |c: &mut Store, k: u32| c.key(k, Some(k), None, mods::CTRL);
         assert!(ctrl(&mut c, 0x70).cmds.is_empty() && ctrl(&mut c, 0x65).cmds.is_empty());
-        let r = c.chat_act(bruno, Act::CloseSecret);
-        assert!(matches!(&r.cmds[..], [Cmd::SecretClose(x)] if *x == bruno));
-        assert!(c.chat(bruno).is_none() && c.open.is_none());
     }
 
     #[test]
     fn the_stars_page_asks_once_for_the_balance_and_again_when_opened() {
-        let mut c = Chats::new();
+        let mut c = Store::new();
         assert!(c.want_extras().is_empty());
-        c.apply(Event::Chats(vec![chat(1, "Anna", 0)]));
-        assert!(c.want_extras().iter().any(|x| matches!(x, Cmd::Stars)));
-        assert!(!c.want_extras().iter().any(|x| matches!(x, Cmd::Stars)));
-        c.apply(Event::Stars { balance: 1250, history: vec![::tg::StarTx { date: 1_764_590_400, amount: -50, what: "regalo".into(), refund: false, pending: false }] });
-        assert_eq!(c.stars.as_ref().map(|s| (s.0, s.1.len())), Some((1250, 1)));
-        assert!(matches!(&c.toggle_stars()[..], [Cmd::Stars]) && c.stars_open);
+        c.apply(Update::Chats(vec![chat(1, "Anna", 0)]));
+        let stars = |x: &Command| matches!(x, Command::Page(p) if p == "stars");
+        assert!(c.want_extras().iter().any(stars));
+        assert!(!c.want_extras().iter().any(stars));
+        c.apply(Update::Page { id: "stars".into(), page: Page { title: "Stelle".into(), figure: "1 250".into(), rows: vec![PageRow { time: 1_764_590_400, what: "regalo".into(), amount: "-50".into(), positive: false }] } });
+        assert_eq!(c.stars.as_ref().map(|s| (s.figure.as_str(), s.rows.len())), Some(("1 250", 1)));
+        assert!(matches!(&c.toggle_stars()[..], [Command::Page(_)]) && c.stars_open);
         // Esc and opening a chat both close it.
         c.key(key::ESCAPE, Some(key::ESCAPE), None, 0);
         assert!(!c.stars_open);
@@ -2249,8 +2305,8 @@ pub mod tests {
 
     #[test]
     fn the_emoji_panel_opens_with_a_shortcut_and_inserts_into_the_composer() {
-        let mut c = Chats::new();
-        c.apply(Event::Chats(vec![chat(1, "Anna", 0)]));
+        let mut c = Store::new();
+        c.apply(Update::Chats(vec![chat(1, "Anna", 0)]));
         // No chat open: nothing to write to.
         c.key(0x2e, Some(0x2e), None, mods::CTRL);
         assert!(c.emojis.is_none());
@@ -2270,209 +2326,219 @@ pub mod tests {
 
     #[test]
     fn reacting_shows_at_once_and_the_same_emoji_takes_it_back() {
-        let mut c = Chats::new();
-        c.apply(Event::Chats(vec![chat(1, "Anna", 0)]));
+        let mut c = Store::new();
+        c.apply(Update::Chats(vec![chat(1, "Anna", 0)]));
         let a = c.list[0].id;
         c.open_chat(a);
         let mut m = msg(a, 5, false, "bella");
-        m.reactions = vec![::tg::Reaction { emoji: "👍".into(), count: 2, mine: false }];
-        c.apply(Event::History { chat: a, messages: vec![m], older: false });
-        let r = c.react(5, "👍");
-        assert!(matches!(&r.cmds[..], [Cmd::React { id: 5, emoji: Some(e), .. }] if e == "👍"));
-        assert_eq!(c.message(5).unwrap().reactions, vec![::tg::Reaction { emoji: "👍".into(), count: 3, mine: true }]);
+        m.reactions = vec![Reaction { emoji: "👍".into(), count: 2, mine: false }];
+        c.apply(hist(a, vec![m]));
+        let r = c.react(mid(5), "👍");
+        assert!(matches!(&r.cmds[..], [Command::React { msg, emoji: Some(e), .. }] if *msg == mid(5) && e == "👍"));
+        assert_eq!(c.message(mid(5)).unwrap().reactions, vec![Reaction { emoji: "👍".into(), count: 3, mine: true }]);
         // Another emoji replaces ours; the first loses ours and, at zero, goes.
-        c.react(5, "🔥");
-        let (up, fire) = (c.message(5).unwrap().reactions[0].clone(), c.message(5).unwrap().reactions[1].clone());
+        c.react(mid(5), "🔥");
+        let (up, fire) = (c.message(mid(5)).unwrap().reactions[0].clone(), c.message(mid(5)).unwrap().reactions[1].clone());
         assert_eq!((up.count, up.mine, fire.emoji.as_str(), fire.mine), (2, false, "🔥", true));
         // The same again takes it back.
-        let r = c.react(5, "🔥");
-        assert!(matches!(&r.cmds[..], [Cmd::React { emoji: None, .. }]));
-        assert_eq!(c.message(5).unwrap().reactions.len(), 1);
+        let r = c.react(mid(5), "🔥");
+        assert!(matches!(&r.cmds[..], [Command::React { emoji: None, .. }]));
+        assert_eq!(c.message(mid(5)).unwrap().reactions.len(), 1);
         // The server's word replaces ours.
-        c.apply(Event::Reactions { chat: a, id: 5, reactions: Vec::new() });
-        assert!(c.message(5).unwrap().reactions.is_empty());
+        c.apply(Update::Reactions { chat: a, msg: mid(5), reactions: Vec::new() });
+        assert!(c.message(mid(5)).unwrap().reactions.is_empty());
     }
 
     #[test]
     fn the_picker_takes_arrows_and_enter() {
-        let mut c = Chats::new();
-        c.apply(Event::Chats(vec![chat(1, "Anna", 0)]));
+        let mut c = Store::new();
+        c.apply(Update::Chats(vec![chat(1, "Anna", 0)]));
         let a = c.list[0].id;
         c.open_chat(a);
-        c.apply(Event::History { chat: a, messages: vec![msg(a, 5, false, "ciao")], older: false });
-        c.open_menu(5, (10, 10));
-        assert!(Chats::acts(c.message(5).unwrap()).contains(&Act::React));
-        c.menu_act(5, Act::React);
+        c.apply(hist(a, vec![msg(a, 5, false, "ciao")]));
+        c.open_menu(mid(5), (10, 10));
+        assert!(Store::acts(c.message(mid(5)).unwrap()).contains(&Act::React));
+        c.menu_act(mid(5), Act::React);
         assert!(c.picker.is_some() && c.menu.is_none());
         c.key(0xff53, None, None, 0);
         c.key(0xff54, None, None, 0);
         assert_eq!(c.picker.as_ref().unwrap().hover, 7);
         let r = c.key(0xff0d, None, None, 0);
-        assert!(matches!(&r.cmds[..], [Cmd::React { emoji: Some(_), .. }]));
+        assert!(matches!(&r.cmds[..], [Command::React { emoji: Some(_), .. }]));
         assert!(c.picker.is_none());
-        c.menu_act(5, Act::React);
+        c.menu_act(mid(5), Act::React);
         c.key(0xff1b, None, None, 0);
         assert!(c.picker.is_none());
     }
 
     #[test]
     fn a_message_is_pinned_and_unpinned_and_the_bar_jumps_to_it() {
-        let mut c = Chats::new();
-        c.apply(Event::Chats(vec![chat(1, "Anna", 0)]));
+        let mut c = Store::new();
+        c.apply(Update::Chats(vec![chat(1, "Anna", 0)]));
         let a = c.list[0].id;
         c.open_chat(a);
         let cmds = c.want_extras();
-        assert!(matches!(&cmds[..], [Cmd::Pinned(_), Cmd::ReactionList, Cmd::Stars]));
+        assert!(matches!(&cmds[..], [Command::Pinned(_), Command::Reactions, Command::Page(_)]));
         assert!(c.want_extras().is_empty());
-        c.apply(Event::History { chat: a, messages: vec![msg(a, 5, false, "avviso"), msg(a, 6, false, "altro")], older: false });
-        assert!(Chats::acts(c.message(5).unwrap()).contains(&Act::React));
-        c.open_menu(5, (0, 0));
+        c.apply(hist(a, vec![msg(a, 5, false, "avviso"), msg(a, 6, false, "altro")]));
+        assert!(Store::acts(c.message(mid(5)).unwrap()).contains(&Act::React));
+        c.open_menu(mid(5), (0, 0));
         assert!(c.menu.as_ref().unwrap().acts.contains(&Act::PinMessage));
-        assert!(matches!(&c.act(5, Act::PinMessage).cmds[..], [Cmd::PinMessage { id: 5, on: true, .. }]));
-        c.apply(Event::Pinned { chat: a, msg: Some(msg(a, 5, false, "avviso")) });
-        c.open_menu(5, (0, 0));
+        assert!(matches!(&c.act(mid(5), Act::PinMessage).cmds[..], [Command::PinMessage { msg, on: true, .. }] if *msg == mid(5)));
+        c.apply(Update::Pinned { chat: a, msg: Some(msg(a, 5, false, "avviso")) });
+        c.open_menu(mid(5), (0, 0));
         assert!(c.menu.as_ref().unwrap().acts.contains(&Act::UnpinMessage));
-        assert!(matches!(&c.act(5, Act::UnpinMessage).cmds[..], [Cmd::PinMessage { on: false, .. }]));
+        assert!(matches!(&c.act(mid(5), Act::UnpinMessage).cmds[..], [Command::PinMessage { on: false, .. }]));
         // The bar selects the message when it is loaded, says so when it is not.
-        assert!(c.jump_to(5) && c.selected == Some(5));
-        assert!(!c.jump_to(99) && c.note.is_some());
+        assert!(c.jump_to(mid(5)) && c.selected == Some(mid(5)));
+        assert!(!c.jump_to(mid(99)) && c.note.is_some());
     }
 
     #[test]
     fn chats_are_pinned_muted_archived_and_marked_from_the_menu_or_the_keys() {
-        let mut c = Chats::new();
-        c.apply(Event::Chats(vec![chat(1, "Anna", 2), chat(2, "Bruno", 0), chat(3, "Carla", 0)]));
+        let mut c = Store::new();
+        c.apply(Update::Chats(vec![chat(1, "Anna", 2), chat(2, "Bruno", 0), chat(3, "Carla", 0)]));
         let (a, b) = (c.list[0].id, c.list[1].id);
-        assert_eq!(c.chat_acts(a), vec![Act::MarkRead, Act::Pin, Act::Mute, Act::Archive, Act::StartSecret]);
+        assert_eq!(c.chat_acts(a), vec![Act::MarkRead, Act::Pin, Act::Mute, Act::Archive]);
         assert_eq!(c.chat_acts(b)[0], Act::MarkUnread);
         // The right button's menu: its acts go to its chat; a pinned chat leads the list.
         c.open_chat_menu(b, (0, 0));
-        let r = c.menu_act(0, Act::Pin);
-        assert!(matches!(&r.cmds[..], [Cmd::Pin { on: true, chat }] if *chat == b));
+        let r = c.menu_act(mid(0), Act::Pin);
+        assert!(matches!(&r.cmds[..], [Command::ChatAct { act: ChatAct::Pin(true), chat }] if *chat == b));
         assert_eq!((c.list[0].id, c.list[0].pinned), (b, true));
         assert!(c.menu.is_none());
         // Shortcuts act on the highlighted chat while none is open, then on the open one.
-        let ctrl = |c: &mut Chats, k: u32| c.key(k, Some(k), None, mods::CTRL);
-        assert!(matches!(&ctrl(&mut c, 0x6d).cmds[..], [Cmd::Mute { on: true, .. }]));
+        let ctrl = |c: &mut Store, k: u32| c.key(k, Some(k), None, mods::CTRL);
+        assert!(matches!(&ctrl(&mut c, 0x6d).cmds[..], [Command::ChatAct { act: ChatAct::Mute(true), .. }]));
         assert!(c.list[0].muted && c.chat_acts(b).contains(&Act::Unmute));
         c.open_chat(a);
-        assert!(matches!(&ctrl(&mut c, 0x65).cmds[..], [Cmd::Archive { on: true, chat }] if *chat == a));
+        assert!(matches!(&ctrl(&mut c, 0x65).cmds[..], [Command::ChatAct { act: ChatAct::Archive(true), chat }] if *chat == a));
         assert!(!c.visible().iter().any(|i| c.list[*i].id == a));
-        assert!(matches!(&ctrl(&mut c, 0x75).cmds[..], [Cmd::Read(x)] if *x == a));
+        assert!(matches!(&ctrl(&mut c, 0x75).cmds[..], [Command::ChatAct { act: ChatAct::Read(true), chat: x }] if *x == a));
         assert_eq!(c.chat(a).unwrap().unread, 0);
-        assert!(matches!(&ctrl(&mut c, 0x75).cmds[..], [Cmd::MarkUnread(x)] if *x == a));
+        assert!(matches!(&ctrl(&mut c, 0x75).cmds[..], [Command::ChatAct { act: ChatAct::Read(false), chat: x }] if *x == a));
         // Unpinning sends it back below the pinned ones.
-        assert!(matches!(&c.chat_act(b, Act::Unpin).cmds[..], [Cmd::Pin { on: false, .. }]));
+        assert!(matches!(&c.chat_act(b, Act::Unpin).cmds[..], [Command::ChatAct { act: ChatAct::Pin(false), .. }]));
         assert!(!c.list[0].pinned);
     }
 
     #[test]
     fn typing_shows_for_a_while_and_ends_with_a_message() {
-        let mut c = Chats::new();
+        let mut c = Store::new();
         let mut g = chat(1, "Famiglia", 0);
-        g.kind = ::tg::Kind::Group;
-        c.apply(Event::Chats(vec![g, chat(2, "Anna", 0)]));
+        g.kind = ChatKind::Group;
+        c.apply(Update::Chats(vec![g, chat(2, "Anna", 0)]));
         let (g, a) = (c.list[0].id, c.list[1].id);
-        let marco = ChatId::user(11).unwrap();
+        let marco = PersonId::new("11");
         let mut said = msg(g, 1, false, "ciao");
-        (said.sender, said.sender_id) = ("Marco Bianchi".into(), Some(marco));
-        c.apply(Event::History { chat: g, messages: vec![said], older: false });
-        c.apply(Event::Typing { chat: g, who: Some(marco), doing: Doing::Typing });
+        (said.from.name, said.from.id) = ("Marco Bianchi".into(), Some(marco));
+        c.apply(hist(g, vec![said]));
+        c.apply(Update::Typing { chat: g, who: Some(marco), doing: Doing::Typing });
         assert_eq!(c.typing_line(g).as_deref(), Some("Marco sta scrivendo…"));
-        c.apply(Event::Typing { chat: g, who: Some(marco), doing: Doing::Recording });
+        c.apply(Update::Typing { chat: g, who: Some(marco), doing: Doing::Recording });
         assert_eq!(c.typing_line(g).as_deref(), Some("Marco sta registrando un vocale…"));
-        c.apply(Event::Typing { chat: g, who: ChatId::user(12), doing: Doing::Typing });
+        c.apply(Update::Typing { chat: g, who: Some(PersonId::new("12")), doing: Doing::Typing });
         assert_eq!(c.typing_line(g).as_deref(), Some("2 persone stanno scrivendo…"));
         // A private chat has no name to give.
-        c.apply(Event::Typing { chat: a, who: Some(a), doing: Doing::Typing });
+        c.apply(Update::Typing { chat: a, who: Some(PersonId::new(a.as_str())), doing: Doing::Typing });
         assert_eq!(c.typing_line(a).as_deref(), Some("sta scrivendo…"));
         assert!(!c.expire_typing(Instant::now()));
         assert!(c.expire_typing(Instant::now() + Duration::from_secs(7)));
         assert!(c.typing.is_empty());
         // Stopping, and a message, both end it.
-        c.apply(Event::Typing { chat: a, who: Some(a), doing: Doing::Typing });
-        c.apply(Event::Typing { chat: a, who: Some(a), doing: Doing::Stopped });
+        c.apply(Update::Typing { chat: a, who: Some(PersonId::new(a.as_str())), doing: Doing::Typing });
+        c.apply(Update::Typing { chat: a, who: Some(PersonId::new(a.as_str())), doing: Doing::Stopped });
         assert!(c.typing_line(a).is_none());
-        c.apply(Event::Typing { chat: g, who: Some(marco), doing: Doing::Typing });
+        c.apply(Update::Typing { chat: g, who: Some(marco), doing: Doing::Typing });
         let mut next = msg(g, 2, false, "eccomi");
-        next.sender_id = Some(marco);
-        c.apply(Event::Message(next));
+        next.from.id = Some(marco);
+        c.apply(Update::Message(next));
         assert!(c.typing_line(g).is_none());
     }
 
     #[test]
     fn our_typing_is_announced_every_few_seconds() {
-        let mut c = Chats::new();
-        c.apply(Event::Chats(vec![chat(1, "Anna", 0)]));
+        let mut c = Store::new();
+        c.apply(Update::Chats(vec![chat(1, "Anna", 0)]));
         let a = c.list[0].id;
         assert!(c.typing_ping().is_none());
         c.open_chat(a);
         assert!(c.typing_ping().is_none());
         type_text(&mut c, "ci");
-        assert!(matches!(c.typing_ping(), Some(Cmd::Typing(x)) if x == a));
+        assert!(matches!(c.typing_ping(), Some(Command::Typing(x)) if x == a));
         assert!(c.typing_ping().is_none());
     }
 
     #[test]
-    fn status_and_read_marks_follow_events() {
-        let mut c = Chats::new();
-        c.apply(Event::Chats(vec![chat(1, "Anna", 0)]));
+    fn presence_and_read_marks_follow_updates() {
+        let mut c = Store::new();
+        c.apply(Update::Chats(vec![chat(1, "Anna", 0)]));
         let a = c.list[0].id;
-        c.apply(Event::Status { chat: a, status: ::tg::Status::Online });
-        c.apply(Event::ReadOutbox { chat: a, max_id: 8 });
-        c.apply(Event::ReadOutbox { chat: a, max_id: 5 });
-        assert_eq!((c.list[0].status, c.list[0].read_outbox), (::tg::Status::Online, 8));
+        c.apply(Update::Presence { chat: a, presence: Presence::Online });
+        assert_eq!(c.list[0].presence, Presence::Online);
+        c.open_chat(a);
+        let sent = |id: i32| {
+            let mut x = msg(a, id, true, "x");
+            x.delivery = Some(Delivery::Sent);
+            x
+        };
+        let msgs = vec![sent(3), sent(7), sent(9)];
+        c.apply(hist(a, msgs));
+        c.apply(Update::OutboxRead { chat: a, upto: 7 });
+        c.apply(Update::OutboxRead { chat: a, upto: 5 });
+        let d: Vec<_> = c.history[&a].messages.iter().map(|m| m.delivery).collect();
+        assert_eq!(d, [Some(Delivery::Read), Some(Delivery::Read), Some(Delivery::Sent)]);
     }
 
     #[test]
     fn a_file_is_saved_under_its_name() {
-        let mut c = Chats::new();
-        c.apply(Event::Chats(vec![chat(1, "Anna", 0)]));
+        let mut c = Store::new();
+        c.apply(Update::Chats(vec![chat(1, "Anna", 0)]));
         let a = c.list[0].id;
         c.open_chat(a);
         let mut doc = msg(a, 9, false, "");
-        (doc.file, doc.file_name) = (true, Some("relazione.pdf".into()));
-        c.apply(Event::History { chat: a, messages: vec![doc, msg(a, 10, false, "solo testo")], older: false });
-        assert!(Chats::acts(c.message(9).unwrap()).contains(&Act::Save));
-        assert!(!Chats::acts(c.message(10).unwrap()).contains(&Act::Save));
-        let r = c.act(9, Act::Save);
-        assert_eq!(r.save, Some((a, 9, "relazione.pdf".into())));
-        assert!(c.act(10, Act::Save).save.is_none());
+        doc.attach = Some({ let mut f = Attachment::new(Kind::File); (f.name, f.label) = ("relazione.pdf".into(), "relazione.pdf".into()); f });
+        c.apply(hist(a, vec![doc, msg(a, 10, false, "solo testo")]));
+        assert!(Store::acts(c.message(mid(9)).unwrap()).contains(&Act::Save));
+        assert!(!Store::acts(c.message(mid(10)).unwrap()).contains(&Act::Save));
+        let r = c.act(mid(9), Act::Save);
+        assert_eq!(r.save, Some((a, mid(9), "relazione.pdf".into())));
+        assert!(c.act(mid(10), Act::Save).save.is_none());
     }
 
     #[test]
     fn files_go_to_the_open_chat_with_the_text_as_caption() {
-        let mut c = Chats::new();
-        c.apply(Event::Chats(vec![chat(1, "Anna", 0)]));
+        let mut c = Store::new();
+        c.apply(Update::Chats(vec![chat(1, "Anna", 0)]));
         // No chat open: nowhere to send.
         assert!(c.send_files(vec!["/etc/hostname".into()]).is_empty());
         let a = c.list[0].id;
         c.open_chat(a);
         type_text(&mut c, "ecco");
-        c.reply = Some(3);
+        c.reply = Some(mid(3));
         let cmds = c.send_files(vec!["/etc/hostname".into(), "/nonexistent/x".into()]);
         match &cmds[..] {
-            [Cmd::SendFiles { files, caption, reply_to: Some(3), .. }] => assert_eq!((files.len(), caption.as_str()), (1, "ecco")),
+            [Command::SendFiles { files, caption, reply: Some(r), .. }] if *r == mid(3) => assert_eq!((files.len(), caption.as_str()), (1, "ecco")),
             other => panic!("{}", other.len()),
         }
         assert!(c.composer.text().is_empty() && c.reply.is_none());
         // Directories and missing files are not files.
         assert!(c.send_files(vec!["/etc".into()]).is_empty());
         assert!(c.note.is_some());
-        c.apply(Event::Note("invio di x…".into()));
+        c.apply(Update::Note("invio di x…".into()));
         assert_eq!(c.note.as_deref(), Some("invio di x…"));
-        c.apply(Event::Note(String::new()));
+        c.apply(Update::Note(String::new()));
         assert!(c.note.is_none());
     }
 
     #[test]
     fn the_button_sends_text_else_records_a_voice_message() {
-        let mut c = Chats::new();
-        c.apply(Event::Chats(vec![chat(1, "Anna", 0)]));
+        let mut c = Store::new();
+        c.apply(Update::Chats(vec![chat(1, "Anna", 0)]));
         let a = c.list[0].id;
         c.open_chat(a);
         type_text(&mut c, "ciao");
-        assert!(matches!(&c.action_button().cmds[..], [Cmd::Send { text, .. }] if text == "ciao"));
+        assert!(matches!(&c.action_button().cmds[..], [Command::Send { text, .. }] if text == "ciao"));
         // Empty: it records, and the keys now end it.
         let r = c.action_button();
         assert_eq!((r.record, c.recording.is_some()), (Some(RecCmd::Start), true));
@@ -2480,7 +2546,7 @@ pub mod tests {
         assert!(c.composer.text().is_empty());
         assert_eq!(c.key(key::RETURN, Some(key::RETURN), None, 0).record, Some(RecCmd::Finish));
         let done = RecordEvent::Done { path: "/x/v.ogg".into(), seconds: 3, waveform: vec![1, 2] };
-        assert!(matches!(&c.record_event(done)[..], [Cmd::SendVoice { seconds: 3, .. }]));
+        assert!(matches!(&c.record_event(done)[..], [Command::SendVoice { seconds: 3, .. }]));
         assert!(c.recording.is_none());
         // Esc drops it.
         c.action_button();
@@ -2490,83 +2556,83 @@ pub mod tests {
 
     #[test]
     fn opening_loads_once_and_reads_nothing_yet() {
-        let mut c = Chats::new();
+        let mut c = Store::new();
         c.active = true;
-        assert!(c.apply(Event::Chats(vec![chat(1, "Anna", 2), chat(2, "Bruno", 0)])).is_empty());
+        assert!(c.apply(Update::Chats(vec![chat(1, "Anna", 2), chat(2, "Bruno", 0)])).is_empty());
         assert_eq!(c.open, None);
         let a = c.list[0].id;
         let cmds = c.key(key::RETURN, Some(key::RETURN), None, 0);
-        assert!(matches!(cmds.cmds[..], [Cmd::Open(x)] if x == a));
+        assert!(matches!(cmds.cmds[..], [Command::Open { chat: x, .. }] if x == a));
         assert_eq!(c.list[0].unread, 2);
         let cmds = c.step_chat(1);
-        assert!(matches!(cmds[..], [Cmd::Open(_)]));
+        assert!(matches!(cmds[..], [Command::Open { .. }]));
         assert!(c.step_chat(-1).is_empty());
     }
 
     /// Ids 1..=n from others, 16 pixels a row; the unread ones counted from the end.
-    fn conversation(unread: i32, read_inbox: i32) -> (Chats, ChatId) {
-        let mut c = Chats::new();
+    fn conversation(unread: i32, read_inbox: i32) -> (Store, ChatId) {
+        let mut c = Store::new();
         let mut anna = chat(1, "Anna", unread);
-        anna.read_inbox = read_inbox;
-        c.apply(Event::Chats(vec![anna]));
+        anna.read_upto = Some(read_inbox as i64);
+        c.apply(Update::Chats(vec![anna]));
         c.active = true;
         c.row_px = 16;
         let a = c.list[0].id;
         (c, a)
     }
 
-    fn lay_out(c: &mut Chats, view_h: i32) -> Vec<super::super::draw::Row> {
-        let rows = super::super::draw::rows(c, 60, (8, 16));
+    fn lay_out(c: &mut Store, view_h: i32) -> Vec<super::super::view::Row> {
+        let rows = super::super::view::rows(c, 60, (8, 16));
         c.fit_scroll(rows.len(), view_h, 1, 400);
         c.jump_to_unread(&rows, view_h, 16);
         rows
     }
 
     /// The incoming messages in view: their newest id.
-    fn newest_in_view(c: &Chats, rows: &[super::super::draw::Row], view_h: i32) -> Option<i32> {
-        use super::super::draw;
+    fn newest_in_view(c: &Store, rows: &[super::super::view::Row], view_h: i32) -> Option<i32> {
+        use super::super::view as draw;
         let pos = draw::scroll_offset(c, rows.len(), view_h, 16);
         let (from, to) = draw::visible_rows(rows.len(), pos, view_h, 16);
-        rows[from..to].iter().filter_map(|r| r.msg).filter(|id| c.message(*id).is_some_and(|m| !m.out)).max()
+        rows[from..to].iter().filter_map(|r| r.msg).filter(|id| c.message(*id).is_some_and(|m| !m.from.mine)).filter_map(|id| id.as_str().parse::<i32>().ok()).max()
     }
 
     #[test]
     fn a_chat_with_unread_opens_at_the_first_one() {
-        use super::super::draw;
+        use super::super::view as draw;
         let (mut c, a) = conversation(40, 260);
         let cmds = c.open_chat(a);
-        assert!(matches!(cmds[..], [Cmd::Open(_)]));
-        c.apply(Event::History { chat: a, messages: (251..=300).map(|id| msg(a, id, false, "x")).collect(), older: false });
+        assert!(matches!(cmds[..], [Command::Open { at: At::FirstUnread, .. }]));
+        c.apply(hist(a, (251..=300).map(|id| msg(a, id, false, "x")).collect()));
         let view_h = 160;
         let rows = lay_out(&mut c, view_h);
         // The divider is the top row; message 261 follows it after one blank row.
-        let k = draw::divider_row(&rows, 261).unwrap();
+        let k = draw::divider_row(&rows, mid(261)).unwrap();
         let pos = draw::scroll_offset(&c, rows.len(), view_h, 16);
         assert_eq!(draw::row_top(rows.len(), k, pos, (0, view_h), 16), 0);
         assert_eq!(rows[k].pieces[0].0, "40 messaggi non letti");
-        assert_eq!(rows[k + 2].msg, Some(261));
+        assert_eq!(rows[k + 2].msg, Some(mid(261)));
         assert!(c.away_from_bottom() && !c.jump_unread);
         // Nothing is read by opening: only what is in view, and only the newest of it, in time.
         assert_eq!(c.list[0].unread, 40);
         let seen = newest_in_view(&c, &rows, view_h).unwrap();
         assert!((261..280).contains(&seen), "{seen}");
         let now = Instant::now();
-        let cmds = c.read_visible(Some(seen), now);
-        assert!(matches!(cmds[..], [Cmd::ReadUpTo { max_id, .. }] if max_id == seen));
-        assert_eq!((c.list[0].read_inbox, c.list[0].unread), (seen, 300 - seen));
+        let cmds = c.read_visible(Some(mid(seen)), now);
+        assert!(matches!(cmds[..], [Command::ReadTo { msg, .. }] if msg == mid(seen)));
+        assert_eq!((c.list[0].read_upto, c.list[0].unread as i32), (Some(seen as i64), 300 - seen));
         // Scrolling on within the same moment only waits; its turn comes.
-        assert!(c.read_visible(Some(seen + 5), now).is_empty() && c.read_waiting());
+        assert!(c.read_visible(Some(mid(seen + 5)), now).is_empty() && c.read_waiting());
         assert!(c.flush_read(now + Duration::from_millis(100)).is_empty());
         let cmds = c.flush_read(now + Duration::from_millis(500));
-        assert!(matches!(cmds[..], [Cmd::ReadUpTo { max_id, .. }] if max_id == seen + 5));
+        assert!(matches!(cmds[..], [Command::ReadTo { msg, .. }] if msg == mid(seen + 5)));
         // Not what is below the view, and not without the keyboard.
-        assert!(c.read_visible(Some(seen), now + Duration::from_secs(5)).is_empty());
+        assert!(c.read_visible(Some(mid(seen)), now + Duration::from_secs(5)).is_empty());
         c.active = false;
-        assert!(c.read_visible(Some(seen + 9), now + Duration::from_secs(9)).is_empty());
+        assert!(c.read_visible(Some(mid(seen + 9)), now + Duration::from_secs(9)).is_empty());
         // The divider stays while reading, and goes with the chat.
-        c.apply(Event::Message(msg(a, 301, false, "nuovo")));
-        assert_eq!(c.history[&a].unread_from, Some(261));
-        assert_eq!(c.list[0].unread, 300 - seen - 5 + 1);
+        c.apply(Update::Message(msg(a, 301, false, "nuovo")));
+        assert_eq!(c.history[&a].unread_from, Some(mid(261)));
+        assert_eq!(c.list[0].unread as i32, 300 - seen - 5 + 1);
         c.key(key::ESCAPE, Some(key::ESCAPE), None, 0);
         assert_eq!(c.history[&a].unread_from, None);
     }
@@ -2575,44 +2641,44 @@ pub mod tests {
     fn a_chat_with_nothing_unread_opens_at_the_bottom() {
         let (mut c, a) = conversation(0, 300);
         c.open_chat(a);
-        c.apply(Event::History { chat: a, messages: (251..=300).map(|id| msg(a, id, false, "x")).collect(), older: false });
+        c.apply(hist(a, (251..=300).map(|id| msg(a, id, false, "x")).collect()));
         let rows = lay_out(&mut c, 160);
         assert!(c.msgs.at_origin() && !c.away_from_bottom() && !c.jump_unread);
         assert_eq!(c.history[&a].unread_from, None);
         // What is in view is already read: no mark for it.
         let seen = newest_in_view(&c, &rows, 160);
         assert_eq!(seen, Some(300));
-        assert!(c.read_visible(seen, Instant::now()).is_empty());
+        assert!(c.read_visible(seen.map(mid), Instant::now()).is_empty());
     }
 
     #[test]
     fn far_unread_messages_are_looked_for_where_they_are() {
-        use super::super::draw;
+        use super::super::view as draw;
         let (mut c, a) = conversation(200, 100);
         let cmds = c.open_chat(a);
-        assert!(matches!(cmds[..], [Cmd::OpenAt { after: 100, .. }]));
-        c.apply(Event::Around { chat: a, messages: (76..=150).map(|id| msg(a, id, false, "x")).collect(), at_end: false });
-        assert_eq!(c.history[&a].unread_from, Some(101));
+        assert!(matches!(cmds[..], [Command::Open { at: At::FirstUnread, .. }]));
+        c.apply(around(a, (76..=150).map(|id| msg(a, id, false, "x")).collect(), false));
+        assert_eq!(c.history[&a].unread_from, Some(mid(101)));
         assert!(c.history[&a].gap_below);
         let rows = lay_out(&mut c, 160);
-        let k = draw::divider_row(&rows, 101).unwrap();
+        let k = draw::divider_row(&rows, mid(101)).unwrap();
         let pos = draw::scroll_offset(&c, rows.len(), 160, 16);
         assert_eq!(draw::row_top(rows.len(), k, pos, (0, 160), 16), 0);
         // Reading down, the window grows at its end: once, and the view stays on what it shows.
         let cmds = c.newer();
-        assert!(matches!(cmds[..], [Cmd::Newer { after: 150, .. }]));
+        assert!(matches!(cmds[..], [Command::Newer { after, .. }] if after == mid(150)));
         assert!(c.newer().is_empty());
         // What arrives live after the gap is not put in the middle of the history.
-        c.apply(Event::Message(msg(a, 301, false, "nuovo")));
-        assert_eq!(c.history[&a].messages.last().map(|m| m.id), Some(150));
+        c.apply(Update::Message(msg(a, 301, false, "nuovo")));
+        assert_eq!(c.history[&a].messages.last().map(|m| m.id), Some(mid(150)));
         assert_eq!(c.list[0].unread, 201);
-        c.apply(Event::Newer { chat: a, messages: (151..=200).map(|id| msg(a, id, false, "x")).collect(), at_end: false });
+        c.apply(newer(a, (151..=200).map(|id| msg(a, id, false, "x")).collect(), false));
         let (before, rows_before) = (c.msgs.pos(), rows.len());
         let rows = lay_out(&mut c, 160);
         assert_eq!(c.msgs.pos(), before + ((rows.len() - rows_before) * 16) as f32, "anchored");
         assert!(c.history[&a].gap_below && c.away_from_bottom());
         // Back to the bottom loads the latest page.
-        assert!(matches!(c.jump_bottom()[..], [Cmd::Open(_)]));
+        assert!(matches!(c.jump_bottom()[..], [Command::Open { at: At::Latest, .. }]));
         assert!(!c.history[&a].gap_below);
     }
 
@@ -2620,14 +2686,14 @@ pub mod tests {
     fn sending_brings_the_view_to_the_bottom() {
         let (mut c, a) = conversation(0, 60);
         c.open_chat(a);
-        c.apply(Event::History { chat: a, messages: (1..=60).map(|id| msg(a, id, false, "x")).collect(), older: false });
+        c.apply(hist(a, (1..=60).map(|id| msg(a, id, false, "x")).collect()));
         lay_out(&mut c, 160);
         c.msgs.set(300.0);
         c.mirror_scroll();
         assert!(c.away_from_bottom());
         type_text(&mut c, "ciao");
         let r = c.key(key::RETURN, Some(key::RETURN), None, 0);
-        assert!(matches!(&r.cmds[..], [Cmd::Send { .. }]));
+        assert!(matches!(&r.cmds[..], [Command::Send { .. }]));
         assert_eq!((c.msgs.pos(), c.scroll), (0.0, 0));
         // Even a couple of pixels up counts, and from a window in the middle the latest page is loaded first.
         c.msgs.set(5.0);
@@ -2638,84 +2704,84 @@ pub mod tests {
         c.history.get_mut(&a).unwrap().gap_below = true;
         type_text(&mut c, "e poi");
         let r = c.key(key::RETURN, Some(key::RETURN), None, 0);
-        assert!(matches!(&r.cmds[..], [Cmd::Open(_), Cmd::Send { .. }]));
+        assert!(matches!(&r.cmds[..], [Command::Open { .. }, Command::Send { .. }]));
     }
 
     #[test]
     fn unread_counts_while_the_view_is_away_from_the_bottom() {
         let (mut c, a) = conversation(0, 60);
         c.open_chat(a);
-        c.apply(Event::History { chat: a, messages: (1..=60).map(|id| msg(a, id, false, "x")).collect(), older: false });
+        c.apply(hist(a, (1..=60).map(|id| msg(a, id, false, "x")).collect()));
         lay_out(&mut c, 160);
-        c.apply(Event::Message(msg(a, 61, false, "visto subito")));
+        c.apply(Update::Message(msg(a, 61, false, "visto subito")));
         assert_eq!(c.list[0].unread, 0);
         lay_out(&mut c, 160);
         c.msgs.set(400.0);
         c.mirror_scroll();
-        c.apply(Event::Message(msg(a, 62, false, "non ancora visto")));
+        c.apply(Update::Message(msg(a, 62, false, "non ancora visto")));
         assert_eq!(c.list[0].unread, 1);
     }
 
     #[test]
     fn new_messages_reorder_and_count() {
-        let mut c = Chats::new();
-        c.apply(Event::Chats(vec![chat(1, "Anna", 0), chat(2, "Bruno", 0)]));
+        let mut c = Store::new();
+        c.apply(Update::Chats(vec![chat(1, "Anna", 0), chat(2, "Bruno", 0)]));
         c.open_chat(c.list[0].id);
         let b = c.list[1].id;
-        let cmds = c.apply(Event::Message(msg(b, 5, false, "nuovo")));
+        let cmds = c.apply(Update::Message(msg(b, 5, false, "nuovo")));
         assert!(cmds.is_empty());
         assert_eq!(c.list[0].id, b);
         assert_eq!(c.list[0].unread, 1);
         // An edit of an older message changes nothing in the list.
-        c.apply(Event::Message(msg(b, 3, false, "vecchio")));
-        assert_eq!(c.list[0].last.as_ref().unwrap().id, 5);
+        c.apply(Update::Message(msg(b, 3, false, "vecchio")));
+        assert_eq!(c.list[0].last.as_ref().unwrap().sort, 5);
     }
 
     #[test]
     fn send_reply_edit() {
-        let mut c = Chats::new();
-        c.apply(Event::Chats(vec![chat(1, "Anna", 0)]));
+        let mut c = Store::new();
+        c.apply(Update::Chats(vec![chat(1, "Anna", 0)]));
         c.open_chat(c.list[0].id);
         let a = c.list[0].id;
-        c.apply(Event::History { chat: a, messages: vec![msg(a, 1, false, "ciao"), msg(a, 2, true, "ehi")], older: false });
+        c.apply(hist(a, vec![msg(a, 1, false, "ciao"), msg(a, 2, true, "ehi")]));
         // Up selects the last message, r replies to it.
         c.key(key::UP, Some(key::UP), None, 0);
-        assert_eq!(c.selected, Some(2));
+        assert_eq!(c.selected, Some(mid(2)));
         c.key(key::UP, Some(key::UP), None, 0);
         c.key(0x72, Some(0x72), Some('r'), 0);
         type_text(&mut c, "va bene");
         let r = c.key(key::RETURN, Some(key::RETURN), None, 0);
-        assert!(matches!(&r.cmds[..], [Cmd::Send { reply_to: Some(1), text, .. }] if text == "va bene"));
+        assert!(matches!(&r.cmds[..], [Command::Send { reply: Some(r), text, .. }] if *r == mid(1) && text == "va bene"));
         // e on one's own message edits it.
         c.key(key::UP, Some(key::UP), None, 0);
         c.key(0x65, Some(0x65), Some('e'), 0);
         assert_eq!(c.composer.text(), "ehi");
         type_text(&mut c, "!");
         let r = c.key(key::RETURN, Some(key::RETURN), None, 0);
-        assert!(matches!(&r.cmds[..], [Cmd::Edit { id: 2, text, .. }] if text == "ehi!"));
+        assert!(matches!(&r.cmds[..], [Command::Edit { msg, text, .. }] if *msg == mid(2) && text == "ehi!"));
     }
 
     #[test]
     fn filter_and_forward() {
-        let mut c = Chats::new();
-        c.apply(Event::Chats(vec![chat(1, "Anna", 0), chat(2, "Bruno", 0)]));
+        let mut c = Store::new();
+        c.apply(Update::Chats(vec![chat(1, "Anna", 0), chat(2, "Bruno", 0)]));
         c.open_chat(c.list[0].id);
         let (a, b) = (c.list[0].id, c.list[1].id);
-        c.apply(Event::History { chat: a, messages: vec![msg(a, 7, false, "da inoltrare")], older: false });
+        c.apply(hist(a, vec![msg(a, 7, false, "da inoltrare")]));
         c.key(key::UP, Some(key::UP), None, 0);
         c.key(0x66, Some(0x66), Some('f'), 0);
         assert_eq!(c.focus, Focus::Filter);
         type_text(&mut c, "bru");
         assert_eq!(c.visible(), vec![1]);
         let r = c.key(key::RETURN, Some(key::RETURN), None, 0);
-        assert!(matches!(&r.cmds[..], [Cmd::Forward { from, ids, to }, Cmd::Open(_)] if *from == a && ids == &[7] && *to == b));
+        assert!(matches!(&r.cmds[..], [Command::Forward { from, msgs, to }, Command::Open { .. }] if *from == a && msgs == &[mid(7)] && *to == b));
         assert_eq!(c.open, Some(b));
     }
 
     #[test]
     fn list_search_with_a_chat_open() {
-        let mut c = Chats::new();
-        c.apply(Event::Chats(vec![chat(1, "Anna", 0), chat(2, "Bruno", 0), chat(3, "Brando", 0)]));
+        let mut c = Store::new();
+        c.apply(Update::Chats(vec![chat(1, "Anna", 0), chat(2, "Bruno", 0), chat(3, "Brando", 0)]));
         c.open_chat(c.list[0].id);
         let (a, b) = (c.list[0].id, c.list[2].id);
         // With a chat open, typing goes to the composer; Ctrl+K to the search.
@@ -2735,7 +2801,7 @@ pub mod tests {
         type_text(&mut c, "br");
         c.key(key::DOWN, Some(key::DOWN), None, 0);
         let r = c.key(key::RETURN, Some(key::RETURN), None, 0);
-        assert!(matches!(&r.cmds[..], [Cmd::Open(_)]));
+        assert!(matches!(&r.cmds[..], [Command::Open { .. }]));
         assert_eq!((c.open, c.focus, c.filter.text()), (Some(b), Focus::Composer, ""));
         // The in-chat search keeps its own query.
         c.key(0x66, Some(0x66), None, mods::CTRL | mods::SHIFT);
@@ -2745,48 +2811,50 @@ pub mod tests {
 
     #[test]
     fn sticker_panel_asks_lazily_and_sends() {
-        let mut c = Chats::new();
-        c.apply(Event::Chats(vec![chat(1, "Anna", 0)]));
+        let mut c = Store::new();
+        c.apply(Update::Chats(vec![chat(1, "Anna", 0)]));
         assert!(c.toggle_stickers().is_empty());
         c.open_chat(c.list[0].id);
         let a = c.list[0].id;
         let cmds = c.toggle_stickers();
-        assert!(matches!(&cmds[..], [Cmd::StickerSets, Cmd::Stickers(Pack::Recent)]));
+        assert!(matches!(&cmds[..], [Command::StickerPacks]));
+        let pack = |id: &str, title: &str| StickerPack { id: id.into(), title: title.into() };
+        let cmds = c.apply(Update::StickerPacks(vec![pack("recent", "Recenti"), pack("faved", "Preferiti"), pack("set:5:6", "Gatti")]));
+        assert!(matches!(&cmds[..], [Command::Stickers(p)] if p == "recent"));
         // Nothing is asked twice while the panel stays.
         assert!(c.want_stickers().is_empty());
-        let stickers: Vec<Sticker> = (1..=9).map(|id| Sticker { id, emoji: "😀".into() }).collect();
-        let cmds = c.apply(Event::Stickers { pack: Pack::Recent, stickers });
+        let items: Vec<Sticker> = (1..=9).map(|id| Sticker { id: id.to_string(), emoji: "😀".into() }).collect();
+        let cmds = c.apply(Update::Stickers { pack: "recent".into(), items });
         assert_eq!(cmds.len(), 9);
-        c.apply(Event::StickerSets(vec![(Pack::Set { id: 5, access_hash: 6 }, "Gatti".into())]));
         assert_eq!(c.packs().len(), 3);
-        assert!(matches!(&c.pick_pack(2)[..], [Cmd::Stickers(Pack::Set { id: 5, .. })]));
+        assert!(matches!(&c.pick_pack(2)[..], [Command::Stickers(p)] if p == "set:5:6"));
         c.pick_pack(0);
-        c.reply = Some(3);
+        c.reply = Some(mid(3));
         let sent = c.send_sticker(4);
-        assert!(matches!(&sent[..], [Cmd::SendSticker { chat, id: 5, reply_to: Some(3) }] if *chat == a));
+        assert!(matches!(&sent[..], [Command::SendSticker { chat, sticker, reply: Some(r) }] if *chat == a && sticker == "5" && *r == mid(3)));
         assert!(c.stickers.is_none() && c.reply.is_none());
         // Reopening asks for the recent ones again, but not for the list.
-        assert!(matches!(&c.toggle_stickers()[..], [Cmd::Stickers(Pack::Recent)]));
+        assert!(matches!(&c.toggle_stickers()[..], [Command::Stickers(p)] if p == "recent"));
         c.key(key::ESCAPE, Some(key::ESCAPE), None, 0);
         assert!(c.stickers.is_none());
     }
 
     #[test]
     fn selecting_text_across_messages_and_copying_it() {
-        let mut c = Chats::new();
-        c.apply(Event::Chats(vec![chat(1, "Anna", 0)]));
+        let mut c = Store::new();
+        c.apply(Update::Chats(vec![chat(1, "Anna", 0)]));
         c.open_chat(c.list[0].id);
         let a = c.list[0].id;
-        c.apply(Event::History { chat: a, messages: vec![msg(a, 1, false, "uno due tre"), msg(a, 2, true, "quattro"), msg(a, 3, false, "cinque sei")], older: false });
+        c.apply(hist(a, vec![msg(a, 1, false, "uno due tre"), msg(a, 2, true, "quattro"), msg(a, 3, false, "cinque sei")]));
         // Inside one message: the plain text.
-        c.sel = Some(Sel { anchor: (1, 4), head: (1, 7) });
+        c.sel = Some(Sel { anchor: (mid(1), 4), head: (mid(1), 7) });
         assert_eq!(c.sel_text().as_deref(), Some("due"));
-        assert_eq!(c.word_at(1, 5), (4, 7));
-        assert_eq!(c.word_at(1, 3), (3, 4));
+        assert_eq!(c.word_at(mid(1), 5), (4, 7));
+        assert_eq!(c.word_at(mid(1), 3), (3, 4));
         // Across several, from the end backwards too: sender and time lines.
-        c.sel = Some(Sel { anchor: (3, 6), head: (1, 8) });
+        c.sel = Some(Sel { anchor: (mid(3), 6), head: (mid(1), 8) });
         let text = c.sel_text().unwrap();
-        let (t1, t2, t3) = (crate::chatui::hm(msg(a, 1, false, "").date), crate::chatui::hm(msg(a, 2, false, "").date), crate::chatui::hm(msg(a, 3, false, "").date));
+        let (t1, t2, t3) = (crate::chatui::hm(msg(a, 1, false, "").time), crate::chatui::hm(msg(a, 2, false, "").time), crate::chatui::hm(msg(a, 3, false, "").time));
         assert_eq!(text, format!("Anna, {t1}\ntre\n\nTu, {t2}\nquattro\n\nAnna, {t3}\ncinque"));
         // Ctrl+C copies it; Esc drops it.
         let r = c.key(0x63, Some(0x63), Some('c'), mods::CTRL);
@@ -2794,9 +2862,9 @@ pub mod tests {
         c.key(key::ESCAPE, Some(key::ESCAPE), None, 0);
         assert!(c.sel.is_none() && c.open.is_some());
         // "Seleziona" takes the whole message.
-        c.act(2, Act::Select);
+        c.act(mid(2), Act::Select);
         assert_eq!(c.sel_text().as_deref(), Some("quattro"));
-        assert_eq!(c.sel_spans().get(&2), Some(&(0, 7)));
+        assert_eq!(c.sel_spans().get(&mid(2)), Some(&(0, 7)));
     }
 
     #[test]
@@ -2808,76 +2876,78 @@ pub mod tests {
             std::fs::write(&p, b"x").unwrap();
             p
         };
-        let mut c = Chats::new();
-        c.apply(Event::Chats(vec![chat(1, "Anna", 0)]));
+        let mut c = Store::new();
+        c.apply(Update::Chats(vec![chat(1, "Anna", 0)]));
         c.open_chat(c.list[0].id);
         let a = c.list[0].id;
         let attach = |id: i32, name: &str, media: &str| {
             let mut m = msg(a, id, false, "");
-            (m.file, m.file_name, m.media) = (true, Some(name.into()), Some(media.into()));
+            let mut f = Attachment::new(Kind::File);
+            (f.name, f.label) = (name.into(), media.into());
+            m.attach = Some(f);
             m
         };
         let messages = vec![msg(a, 1, false, "guarda qua"), attach(2, "foto-2.jpg", "foto"), attach(3, "relazione finale.pdf", "relazione finale.pdf"), attach(4, "vocale-4.ogg", "messaggio vocale"), msg(a, 5, true, "grazie")];
-        c.apply(Event::History { chat: a, messages, older: false });
-        let t = |id: i32| crate::chatui::hm(msg(a, id, false, "").date);
-        c.sel = Some(Sel { anchor: (1, 0), head: (5, 6) });
+        c.apply(hist(a, messages));
+        let t = |id: i32| crate::chatui::hm(msg(a, id, false, "").time);
+        c.sel = Some(Sel { anchor: (mid(1), 0), head: (mid(5), 6) });
         let r = c.copy_selection().unwrap();
-        assert!(r.copy.is_none() && matches!(&r.cmds[..], [Cmd::Download { id: 2, .. }]));
+        assert!(r.copy.is_none() && matches!(&r.cmds[..], [Command::Fetch { msg, .. }] if *msg == mid(2)));
         assert_eq!(c.note.as_deref(), Some("scarico 3 file…"));
         let (p2, p3) = (on_disk("foto-2.jpg"), on_disk("relazione finale.pdf"));
-        assert!(matches!(&c.copy_progress(Some((a, 2)), Ok(p2.clone())).unwrap().cmds[..], [Cmd::Download { id: 3, .. }]));
+        assert!(matches!(&c.copy_progress(Some((a, mid(2))), Ok(p2.clone())).unwrap().cmds[..], [Command::Fetch { msg, .. }] if *msg == mid(3)));
         // A download of something else does not count; a failed one leaves a note line.
-        assert!(c.copy_progress(Some((a, 9)), Ok(p3.clone())).is_none());
-        assert!(matches!(&c.copy_progress(Some((a, 3)), Ok(p3.clone())).unwrap().cmds[..], [Cmd::Download { id: 4, .. }]));
+        assert!(c.copy_progress(Some((a, mid(9))), Ok(p3.clone())).is_none());
+        assert!(matches!(&c.copy_progress(Some((a, mid(3))), Ok(p3.clone())).unwrap().cmds[..], [Command::Fetch { msg, .. }] if *msg == mid(4)));
         let done = c.copy_progress(None, Err("rete".into())).unwrap();
         let text = done.copy.unwrap();
         assert_eq!(text, format!("Anna, {}\nguarda qua\n\nAnna, {}\n{}\n\nAnna, {}\n{}\n\nAnna, {}\n[non scaricato: vocale-4.ogg]\n\nTu, {}\ngrazie", t(1), t(2), p2.display(), t(3), p3.display(), t(4), t(5)));
         assert!(done.uris.is_none() && c.copying.is_none() && c.note.is_none());
         // Attachments alone: paths on lines, and a uri-list for a file manager.
-        c.sel = Some(Sel { anchor: (2, 0), head: (3, 0) });
+        c.sel = Some(Sel { anchor: (mid(2), 0), head: (mid(3), 0) });
         c.copy_selection().unwrap();
-        c.copy_progress(Some((a, 2)), Ok(p2.clone()));
-        let done = c.copy_progress(Some((a, 3)), Ok(p3.clone())).unwrap();
+        c.copy_progress(Some((a, mid(2))), Ok(p2.clone()));
+        let done = c.copy_progress(Some((a, mid(3))), Ok(p3.clone())).unwrap();
         assert_eq!(done.copy.unwrap(), format!("Anna, {}\n{}\n\nAnna, {}\n{}", t(2), p2.display(), t(3), p3.display()));
         let uris = done.uris.unwrap();
         assert!(uris.contains("file://") && uris.contains("una%20cartella") && uris.contains("relazione%20finale.pdf"), "{uris}");
         // One attachment: its path alone. Esc drops a copy that waits, and its late file is ignored.
-        c.act(2, Act::Select);
+        c.act(mid(2), Act::Select);
         c.copy_selection().unwrap();
         c.key(key::ESCAPE, Some(key::ESCAPE), None, 0);
-        assert!(c.copying.is_none() && c.dropped.contains(&(a, 2)));
-        assert!(c.copy_progress(Some((a, 2)), Ok(p2.clone())).is_none());
-        c.sel = Some(Sel { anchor: (2, 0), head: (2, 0) });
+        assert!(c.copying.is_none() && c.dropped.contains(&(a, mid(2))));
+        assert!(c.copy_progress(Some((a, mid(2))), Ok(p2.clone())).is_none());
+        c.sel = Some(Sel { anchor: (mid(2), 0), head: (mid(2), 0) });
         c.copy_selection().unwrap();
-        assert_eq!(c.copy_progress(Some((a, 2)), Ok(p2.clone())).unwrap().copy.unwrap(), p2.display().to_string());
+        assert_eq!(c.copy_progress(Some((a, mid(2))), Ok(p2.clone())).unwrap().copy.unwrap(), p2.display().to_string());
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 
     #[test]
     fn file_actions_download_and_follow() {
-        let mut c = Chats::new();
-        c.apply(Event::Chats(vec![chat(1, "Anna", 0)]));
+        let mut c = Store::new();
+        c.apply(Update::Chats(vec![chat(1, "Anna", 0)]));
         c.open_chat(c.list[0].id);
         let a = c.list[0].id;
         let mut m = msg(a, 9, false, "");
-        (m.file, m.file_name, m.media) = (true, Some("relazione.pdf".into()), Some("relazione.pdf".into()));
-        c.apply(Event::History { chat: a, messages: vec![m], older: false });
-        let acts = Chats::acts(c.message(9).unwrap());
+        m.attach = Some({ let mut f = Attachment::new(Kind::File); (f.name, f.label) = ("relazione.pdf".into(), "relazione.pdf".into()); f });
+        c.apply(hist(a, vec![m]));
+        let acts = Store::acts(c.message(mid(9)).unwrap());
         assert!(acts.contains(&Act::Show) && acts.contains(&Act::CopyPath) && !acts.contains(&Act::CopyImage) && !acts.contains(&Act::Copy));
-        let r = c.act(9, Act::Show);
-        assert!(matches!(&r.cmds[..], [Cmd::Download { id: 9, .. }]) && c.note.is_some());
-        assert_eq!(c.follow.get(&(a, 9)), Some(&Follow::Show));
+        let r = c.act(mid(9), Act::Show);
+        assert!(matches!(&r.cmds[..], [Command::Fetch { msg, .. }] if *msg == mid(9)) && c.note.is_some());
+        assert_eq!(c.follow.get(&(a, mid(9))), Some(&Follow::Show));
     }
 
     #[test]
     fn the_view_keeps_still_unless_it_is_at_the_bottom() {
-        let mut c = Chats::new();
-        c.apply(Event::Chats(vec![chat(1, "Anna", 0)]));
+        let mut c = Store::new();
+        c.apply(Update::Chats(vec![chat(1, "Anna", 0)]));
         c.open_chat(c.list[0].id);
         let a = c.list[0].id;
-        let say = |c: &mut Chats, ids: std::ops::RangeInclusive<i32>| {
+        let say = |c: &mut Store, ids: std::ops::RangeInclusive<i32>| {
             for id in ids {
-                c.apply(Event::Message(msg(a, id, false, "x")));
+                c.apply(Update::Message(msg(a, id, false, "x")));
             }
         };
         say(&mut c, 1..=30);
@@ -2894,14 +2964,14 @@ pub mod tests {
         c.fit_scroll(64, 100, 1, 400);
         assert_eq!(c.msgs.pos(), 232.0, "scrolled up it stays on what it showed");
         // Older messages come in at the top: nothing moves.
-        c.apply(Event::History { chat: a, messages: (-9..=0).map(|id| msg(a, id, false, "old")).collect(), older: true });
+        c.apply(older(a, (-9..=0).map(|id| msg(a, id, false, "old")).collect()));
         c.fit_scroll(100, 100, 1, 400);
         assert_eq!(c.msgs.pos(), 232.0);
     }
 
     #[test]
     fn page_keys_glide_and_whole_row_assignments_jump() {
-        let mut c = Chats::new();
+        let mut c = Store::new();
         c.row_px = 16;
         c.msgs.set_max(1000.0);
         c.scroll_by(10);
@@ -2917,43 +2987,44 @@ pub mod tests {
 
     #[test]
     fn menu_and_notices() {
-        let mut c = Chats::new();
-        c.apply(Event::Chats(vec![chat(1, "Anna", 0), chat(2, "Bruno", 0)]));
+        let mut c = Store::new();
+        c.apply(Update::Chats(vec![chat(1, "Anna", 0), chat(2, "Bruno", 0)]));
         c.open_chat(c.list[0].id);
         let (a, b) = (c.list[0].id, c.list[1].id);
         let mut m = msg(a, 7, true, "vedi https://example.org");
-        m.links = vec![::tg::Anchor { start: 5, end: 24, url: "https://example.org".into() }];
-        c.apply(Event::History { chat: a, messages: vec![m], older: false });
-        c.open_menu(7, (10, 10));
+        m.body.links = vec![Anchor { start: 5, end: 24, url: "https://example.org".into() }];
+        c.apply(hist(a, vec![m]));
+        c.open_menu(mid(7), (10, 10));
         assert_eq!(c.menu.as_ref().unwrap().acts, [Act::OpenLink, Act::React, Act::PinMessage, Act::Reply, Act::Forward, Act::Edit, Act::Copy, Act::Select, Act::Delete]);
         // Delete asks twice, the menu staying open.
-        assert!(c.menu_act(7, Act::Delete).cmds.is_empty());
+        assert!(c.menu_act(mid(7), Act::Delete).cmds.is_empty());
         assert!(c.menu.is_some());
-        assert!(matches!(c.menu_act(7, Act::Delete).cmds[..], [Cmd::Delete { .. }]));
+        assert!(matches!(c.menu_act(mid(7), Act::Delete).cmds[..], [Command::Delete { .. }]));
         assert!(c.menu.is_none());
-        c.open_menu(7, (10, 10));
+        c.open_menu(mid(7), (10, 10));
         let r = c.key(key::RETURN, Some(key::RETURN), None, 0);
         assert!(c.menu.is_some() && r.open.is_none());
         c.key(key::DOWN, Some(key::DOWN), None, 0);
         assert_eq!(c.key(key::RETURN, Some(key::RETURN), None, 0).open.as_deref(), Some("https://example.org"));
         // Only what arrives elsewhere, or with no keyboard, notifies.
         c.active = true;
-        c.apply(Event::Message(msg(a, 8, false, "qui")));
-        c.apply(Event::Message(msg(b, 9, false, "altrove")));
+        c.apply(Update::Message(msg(a, 8, false, "qui")));
+        c.apply(Update::Message(msg(b, 9, false, "altrove")));
         assert_eq!(c.notices.len(), 1);
         assert_eq!((c.notices[0].title.as_str(), c.notices[0].body.as_str()), ("Bruno", "altrove"));
     }
 
     #[test]
     fn folders_and_escape() {
-        let mut c = Chats::new();
+        let mut c = Store::new();
         let mut list = vec![chat(1, "Anna", 0), chat(2, "Gruppo", 1), chat(3, "Vecchia", 0), chat(4, "Bruno", 0)];
-        list[1].kind = Kind::Group;
+        list[1].kind = ChatKind::Group;
         list[2].archived = true;
-        c.apply(Event::Chats(list));
+        c.apply(Update::Chats(list));
         let bruno = c.list[3].id;
-        let groups = Folder { id: 7, title: "Gruppi".into(), groups: true, pinned: vec![bruno], ..Folder::default() };
-        c.apply(Event::Folders(vec![groups]));
+        let groups = FolderRule { id: "7".into(), title: "Gruppi".into(), groups: true, pinned: vec![bruno], ..FolderRule::default() };
+        let archive = FolderRule { id: "archive".into(), title: "Archivio".into(), only_archived: true, hide_when_empty: true, ..FolderRule::default() };
+        c.apply(Update::Folders(vec![FolderRule::all("Tutte"), groups, archive]));
         assert_eq!(c.visible(), [0, 1, 3]);
         assert_eq!(c.tabs(), [("Tutte".to_string(), 1), ("Gruppi".to_string(), 1), ("Archivio".to_string(), 0)]);
         c.key(key::TAB, Some(key::TAB), None, mods::CTRL);
@@ -2963,9 +3034,9 @@ pub mod tests {
         c.key(key::RETURN, Some(key::RETURN), None, 0);
         assert_eq!(c.open, Some(c.list[1].id));
         c.key(key::ESCAPE, Some(key::ESCAPE), None, 0);
-        assert_eq!((c.open, c.picked, c.folder), (None, 1, Some(0)));
+        assert_eq!((c.open, c.picked, c.folder), (None, 1, 1));
         c.key(key::ESCAPE, Some(key::ESCAPE), None, 0);
-        assert_eq!(c.folder, None);
+        assert_eq!(c.folder, 0);
         c.key(key::LEFT_TAB, Some(key::TAB), None, mods::CTRL | mods::SHIFT);
         assert_eq!(c.visible(), [2]);
         c.key(key::ESCAPE, Some(key::ESCAPE), None, 0);
@@ -2976,16 +3047,16 @@ pub mod tests {
 
     #[test]
     fn older_pages_go_before() {
-        let mut c = Chats::new();
-        c.apply(Event::Chats(vec![chat(1, "Anna", 0)]));
+        let mut c = Store::new();
+        c.apply(Update::Chats(vec![chat(1, "Anna", 0)]));
         c.open_chat(c.list[0].id);
         let a = c.list[0].id;
-        let page: Vec<Msg> = (51..=100).map(|i| msg(a, i, false, "x")).collect();
-        c.apply(Event::History { chat: a, messages: page, older: false });
-        assert!(matches!(c.older()[..], [Cmd::Older { before: 51, .. }]));
+        let page: Vec<Message> = (51..=100).map(|i| msg(a, i, false, "x")).collect();
+        c.apply(hist(a, page));
+        assert!(matches!(c.older()[..], [Command::Older { before, .. }] if before == mid(51)));
         assert!(c.older().is_empty());
-        c.apply(Event::History { chat: a, messages: (1..=50).map(|i| msg(a, i, false, "x")).collect(), older: true });
-        let ids: Vec<i32> = c.shown().iter().map(|m| m.id).collect();
+        c.apply(older(a, (1..=50).map(|i| msg(a, i, false, "x")).collect()));
+        let ids: Vec<i64> = c.shown().iter().map(|m| m.sort).collect();
         assert_eq!(ids, (1..=100).collect::<Vec<_>>());
     }
 }

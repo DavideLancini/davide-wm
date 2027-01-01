@@ -11,6 +11,9 @@ use crate::chatkit::engine::*;
 use crate::chatkit::model::*;
 use crate::chatkit::skin::{ChatSkin, TELEGRAM};
 
+/// Unread messages from this many on are looked for where they are, not in the latest page.
+const FAR_UNREAD: i32 = 45;
+
 /// What the adapter needs to remember of a chat.
 #[derive(Clone, Copy, Default)]
 struct Known {
@@ -122,7 +125,7 @@ fn attachment(m: &::tg::Msg) -> Option<Attachment> {
         let mut a = Attachment::new(if gif { Kind::Gif } else { Kind::Video });
         a.seconds = secs;
         a
-    } else if m.picture.is_some() && m.file_name.is_none() {
+    } else if m.picture.is_some() && (m.file_name.is_none() || label == "foto") {
         Attachment::new(Kind::Image)
     } else if m.file {
         Attachment::new(Kind::File)
@@ -173,7 +176,7 @@ fn chat(c: &::tg::Chat) -> Chat {
         subtitle: String::new(),
         members: 0,
         read_upto: (c.read_inbox > 0).then_some(c.read_inbox as i64),
-        last: c.last.as_ref().map(|m| Preview { text: m.preview(), time: m.date, mine: m.out, sender: m.sender.clone(), service: m.service }),
+        last: c.last.as_ref().map(|m| Preview { text: m.preview(), time: m.date, sort: m.id as i64, mine: m.out, sender: m.sender.clone(), service: m.service }),
         can_write: !known.channel,
     }
 }
@@ -198,6 +201,19 @@ fn folder(f: &::tg::Folder) -> FolderRule {
     }
 }
 
+/// A number with a space between its thousands: "12 345".
+fn thousands(n: i64) -> String {
+    let digits = n.unsigned_abs().to_string();
+    let mut s = String::new();
+    for (i, d) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            s.push(' ');
+        }
+        s.push(d);
+    }
+    if n < 0 { format!("-{s}") } else { s }
+}
+
 fn caps() -> Caps {
     Caps {
         edit: true,
@@ -216,7 +232,7 @@ fn caps() -> Caps {
         avatars: AvatarKind::Lazy,
         previews_fetched: true,
         folders: true,
-        pages: vec![PageDef { id: "stars", title: "Stelle", icon: '\u{f005}' }],
+        pages: vec![PageDef { id: "stars", title: "Stelle di Telegram", short: "Stelle", icon: '\u{f005}' }],
         ..Caps::default()
     }
 }
@@ -311,6 +327,7 @@ impl TgEngine {
             }
             Event::StickerSets(sets) => {
                 let mut packs = Vec::new();
+                let sets = [(Pack::Recent, "Recenti".to_string()), (Pack::Faved, "Preferiti".to_string())].into_iter().chain(sets);
                 for (p, title) in sets {
                     let id = pack_key(p);
                     self.packs.insert(id.clone(), p);
@@ -332,17 +349,6 @@ impl TgEngine {
                 out.push(Update::Pinned { chat: chat_id(chat), msg: msg.as_ref().map(|m| message(m, k)) });
             }
             Event::Stars { balance, history } => {
-                let thousands = |n: i64| {
-                    let digits = n.unsigned_abs().to_string();
-                    let mut s = String::new();
-                    for (i, d) in digits.chars().enumerate() {
-                        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-                            s.push(' ');
-                        }
-                        s.push(d);
-                    }
-                    if n < 0 { format!("-{s}") } else { s }
-                };
                 let rows = history
                     .iter()
                     .map(|t| PageRow {
@@ -377,7 +383,7 @@ impl TgEngine {
             Command::Open { chat, at } => {
                 let Some(id) = p(&chat) else { return Vec::new() };
                 let k = self.known.get(&id).copied().unwrap_or_default();
-                vec![if at == At::FirstUnread && k.unread >= super::chats::FAR_UNREAD && k.read_inbox > 0 && !k.secret { Cmd::OpenAt { chat: id, after: k.read_inbox } } else { Cmd::Open(id) }]
+                vec![if at == At::FirstUnread && k.unread >= FAR_UNREAD && k.read_inbox > 0 && !k.secret { Cmd::OpenAt { chat: id, after: k.read_inbox } } else { Cmd::Open(id) }]
             }
             Command::Older { chat, before, .. } => one(p(&chat).map(|chat| Cmd::Older { chat, before: num(&before) })),
             Command::Newer { chat, after } => one(p(&chat).map(|chat| Cmd::Newer { chat, after: num(&after) })),
@@ -483,6 +489,10 @@ impl Engine for TgEngine {
         }
     }
 
+    fn cache_dir(&self) -> std::path::PathBuf {
+        ::tg::cache()
+    }
+
     fn login_submit(&mut self, _step: &LoginStep, text: &str) -> Result<(), String> {
         let raw = text;
         let text = text.trim();
@@ -538,17 +548,25 @@ impl Engine for TgEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tg::chats::tests::{chat as tg_chat, msg as tg_msg};
+    use crate::tg::tests::{chat as tg_chat, msg as tg_msg};
 
     fn peer_of(n: i64) -> Peer {
         Peer::from_bot_api_dialog_id(n).unwrap()
     }
 
     #[test]
+    fn numbers_get_a_space_between_thousands() {
+        assert_eq!(thousands(0), "0");
+        assert_eq!(thousands(999), "999");
+        assert_eq!(thousands(1250), "1 250");
+        assert_eq!(thousands(-1_234_567), "-1 234 567");
+    }
+
+    #[test]
     fn ids_round_trip_through_strings() {
         let c = peer_of(-100123456);
         assert_eq!(peer(&chat_id(c)), Some(c));
-        assert_eq!(chat_id(peer_of(42)).as_str(), "42");
+        assert_eq!(chat_id(peer_of(42)), ChatId::new("42"));
     }
 
     #[test]
@@ -561,9 +579,9 @@ mod tests {
         m.picture = Some((400, 300));
         let k = Known { read_outbox: 17, ..Known::default() };
         let out = message(&m, k);
-        assert_eq!((out.id.as_str(), out.sort, out.body.text.as_str(), out.edited), ("17", 17, "ciao", true));
+        assert_eq!((out.id, out.sort, out.body.text.as_str(), out.edited), (MsgId::new("17"), 17, "ciao", true));
         assert_eq!(out.delivery, Some(Delivery::Read));
-        assert_eq!(out.reply.as_ref().and_then(|r| r.id.clone()), Some(MsgId::from("9")));
+        assert_eq!(out.reply.as_ref().and_then(|r| r.id), Some(MsgId::from("9")));
         let a = out.attach.unwrap();
         assert_eq!((a.kind.clone(), a.label(), a.dims), (Kind::Image, "foto".to_string(), Some((400, 300))));
         assert_eq!(message(&m, Known::default()).delivery, Some(Delivery::Sent));
@@ -619,7 +637,7 @@ mod tests {
         let mut out = Vec::new();
         e.event(Event::Chats(vec![c]), &mut out);
         let id = chat_id(peer_of(7));
-        assert_eq!(e.commands(Command::Open { chat: id.clone(), at: At::FirstUnread }), vec![Cmd::OpenAt { chat: peer_of(7), after: 100 }]);
+        assert_eq!(e.commands(Command::Open { chat: id, at: At::FirstUnread }), vec![Cmd::OpenAt { chat: peer_of(7), after: 100 }]);
         assert_eq!(e.commands(Command::Open { chat: id, at: At::Latest }), vec![Cmd::Open(peer_of(7))]);
         let near = tg_chat(8, "Bruno", 3);
         e.event(Event::Chats(vec![near]), &mut out);
@@ -630,14 +648,14 @@ mod tests {
     fn commands_map_to_the_back_ends_and_read_marks_move_outbox_ticks() {
         let mut e = TgEngine::new();
         let c = chat_id(peer_of(5));
-        assert_eq!(e.commands(Command::Send { chat: c.clone(), text: "hi".into(), reply: Some("9".into()) }), vec![Cmd::Send { chat: peer_of(5), text: "hi".into(), reply_to: Some(9) }]);
-        assert_eq!(e.commands(Command::Fetch { chat: c.clone(), msg: "3".into(), why: Why::Preview, urgent: false }), vec![Cmd::Picture { chat: peer_of(5), id: 3 }]);
-        assert_eq!(e.commands(Command::Fetch { chat: c.clone(), msg: "3".into(), why: Why::Open, urgent: true }), vec![Cmd::Download { chat: peer_of(5), id: 3 }]);
-        assert_eq!(e.commands(Command::ChatAct { chat: c.clone(), act: ChatAct::Read(false) }), vec![Cmd::MarkUnread(peer_of(5))]);
-        assert_eq!(e.commands(Command::ReadTo { chat: c.clone(), msg: "12".into() }), vec![Cmd::ReadUpTo { chat: peer_of(5), max_id: 12 }]);
+        assert_eq!(e.commands(Command::Send { chat: c, text: "hi".into(), reply: Some("9".into()) }), vec![Cmd::Send { chat: peer_of(5), text: "hi".into(), reply_to: Some(9) }]);
+        assert_eq!(e.commands(Command::Fetch { chat: c, msg: "3".into(), why: Why::Preview, urgent: false }), vec![Cmd::Picture { chat: peer_of(5), id: 3 }]);
+        assert_eq!(e.commands(Command::Fetch { chat: c, msg: "3".into(), why: Why::Open, urgent: true }), vec![Cmd::Download { chat: peer_of(5), id: 3 }]);
+        assert_eq!(e.commands(Command::ChatAct { chat: c, act: ChatAct::Read(false) }), vec![Cmd::MarkUnread(peer_of(5))]);
+        assert_eq!(e.commands(Command::ReadTo { chat: c, msg: "12".into() }), vec![Cmd::ReadUpTo { chat: peer_of(5), max_id: 12 }]);
         let mut out = Vec::new();
         e.event(Event::ReadOutbox { chat: peer_of(5), max_id: 20 }, &mut out);
-        assert_eq!(out, vec![Update::OutboxRead { chat: c.clone(), upto: 20 }]);
+        assert_eq!(out, vec![Update::OutboxRead { chat: c, upto: 20 }]);
         e.event(Event::Message(tg_msg(peer_of(5), 15, true, "x")), &mut out);
         let Some(Update::Message(m)) = out.last() else { panic!() };
         assert_eq!(m.delivery, Some(Delivery::Read));
