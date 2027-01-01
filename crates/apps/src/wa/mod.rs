@@ -42,6 +42,7 @@ const TYPING_EVERY: Duration = Duration::from_secs(4);
 const SHOWN: Duration = Duration::from_secs(2);
 const FAILURE_SHOWN: Duration = Duration::from_secs(30);
 /// A message still on its way after this long is shown as slow.
+static PENDING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 const SLOW_SEND: Duration = Duration::from_secs(3);
 /// A send waiting in the queue is slow only after this long.
 const QUEUE_TROUBLE: Duration = Duration::from_secs(120);
@@ -467,6 +468,18 @@ pub struct Wa {
     drop: Option<u32>,
     /// A copy waiting for the files of the messages it takes.
     copying: Option<CopyJob>,
+    /// Unread messages the back end said the open chat had, until the page
+    /// that holds the first of them is loaded.
+    unread_open: Option<usize>,
+    /// The first unread message of the open chat: the divider goes before it.
+    divider: Option<String>,
+    /// The view is to be put at the divider (or the bottom) once laid out.
+    place: bool,
+    /// The newest incoming message receipts were asked for, and in which chat.
+    read_sent: Option<(String, String)>,
+    /// Texts sent and not yet echoed by the back end: chat, text, id of the
+    /// bubble shown for them meanwhile.
+    pending: Vec<(String, String, String)>,
     /// What waits in the back end's queues: what, how many, roughly how long.
     queues: HashMap<String, (usize, Duration)>,
     /// Why a file did not come, by message id.
@@ -494,7 +507,7 @@ pub struct Wa {
 
 impl Default for Wa {
     fn default() -> Wa {
-        Wa { windows: Vec::new(), backend: None, step: Step::Starting, notice: None, failure: None, drafts: Vec::new(), held: None, ban: None, sending: Vec::new(), chats: Vec::new(), open: None, msgs: Vec::new(), list_scroll: Scroller::new(), folder: 0, filter: Editor::new(), picked: 0, focus: Focus::Filter, scroll: Scroller::new(), extent: (0.0, String::new()), follow_key: String::new(), exhausted: false, phone_line: None, phone_asked: None, asked: None, composer: Editor::new(), active: false, typing: None, menu: None, media: HashMap::new(), acks: HashMap::new(), reactions: HashMap::new(), typing_in: HashMap::new(), online: HashMap::new(), replying: None, editing: None, forwarding: None, files: HashMap::new(), follow: HashMap::new(), fetching: HashSet::new(), fetch_failed: HashSet::new(), playing: None, player: None, recorder: None, recording: None, dropping: false, drop: None, copying: None, queues: HashMap::new(), reasons: HashMap::new(), dir: ::wa::dir(), emojis: None, stickers: None, sticker_pics: HashMap::new(), avatars: HashMap::new(), avatars_asked: HashSet::new(), sel: None, selecting: false, chooser: None, note: None, notices: Vec::new(), notified: Vec::new() }
+        Wa { windows: Vec::new(), backend: None, step: Step::Starting, notice: None, failure: None, drafts: Vec::new(), held: None, ban: None, sending: Vec::new(), chats: Vec::new(), open: None, msgs: Vec::new(), list_scroll: Scroller::new(), folder: 0, filter: Editor::new(), picked: 0, focus: Focus::Filter, scroll: Scroller::new(), extent: (0.0, String::new()), follow_key: String::new(), exhausted: false, phone_line: None, phone_asked: None, asked: None, composer: Editor::new(), active: false, typing: None, menu: None, media: HashMap::new(), acks: HashMap::new(), reactions: HashMap::new(), typing_in: HashMap::new(), online: HashMap::new(), replying: None, editing: None, forwarding: None, files: HashMap::new(), follow: HashMap::new(), fetching: HashSet::new(), fetch_failed: HashSet::new(), playing: None, player: None, recorder: None, recording: None, dropping: false, drop: None, copying: None, unread_open: None, divider: None, place: false, read_sent: None, pending: Vec::new(), queues: HashMap::new(), reasons: HashMap::new(), dir: ::wa::dir(), emojis: None, stickers: None, sticker_pics: HashMap::new(), avatars: HashMap::new(), avatars_asked: HashSet::new(), sel: None, selecting: false, chooser: None, note: None, notices: Vec::new(), notified: Vec::new() }
     }
 }
 
@@ -700,7 +713,44 @@ impl Wa {
     }
 
     pub fn ctx(&self) -> draw::Ctx<'_> {
-        draw::Ctx { media: &self.media, acks: &self.acks, reactions: &self.reactions, top: self.top_line() }
+        let unread = self.divider.as_deref().and_then(|id| {
+            let at = self.msgs.iter().position(|m| m.id == id)?;
+            Some((id, self.msgs[at..].iter().filter(|m| !m.mine && !::wa::store::is_service(m)).count()))
+        });
+        draw::Ctx { media: &self.media, acks: &self.acks, reactions: &self.reactions, top: self.top_line(), unread }
+    }
+
+    /// Where the first unread of the last `count` incoming messages is, if
+    /// that many are loaded.
+    fn boundary(&self, count: usize) -> Option<usize> {
+        let incoming: Vec<usize> = (0..self.msgs.len()).filter(|&k| !self.msgs[k].mine && !::wa::store::is_service(&self.msgs[k])).collect();
+        incoming.len().checked_sub(count).filter(|_| count > 0).map(|k| incoming[k])
+    }
+
+    /// A text the person sends: shown at once as a bubble of ours until the
+    /// back end echoes it, and the view goes to it.
+    fn send_text(&mut self, chat: String, text: String, reply: Option<String>) -> Cmd {
+        let id = format!("pending-{}", self.pending.len() as u64 + PENDING.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
+        let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+        if self.open.as_deref() == Some(chat.as_str()) {
+            self.msgs.push(Message { id: id.clone(), chat: chat.clone(), from: String::new(), name: String::new(), text: text.clone(), time, mine: true, media: String::new(), reply: String::new() });
+        }
+        self.pending.push((chat.clone(), text.clone(), id));
+        self.scroll.go_to(0.0);
+        Cmd::Send { chat, text, reply }
+    }
+
+    /// The bubble shown for a text that was echoed or failed goes.
+    fn settle_pending(&mut self, chat: &str, text: &str) {
+        if let Some(k) = self.pending.iter().position(|p| p.0 == chat && p.1 == text) {
+            let (_, _, id) = self.pending.remove(k);
+            self.msgs.retain(|m| m.id != id);
+        }
+    }
+
+    /// The view is away from the newest message.
+    pub(crate) fn away(&self, ch: i32) -> bool {
+        self.open.is_some() && self.scroll.pos() > 2.0 * ch as f32
     }
 
     /// The line at the top of a chat whose stored messages are all shown.
@@ -844,6 +894,7 @@ impl Wa {
         self.extent = (0.0, String::new());
         self.asked = None;
         (self.replying, self.editing, self.sel) = (None, None, None);
+        (self.unread_open, self.divider, self.place, self.read_sent) = (None, None, true, None);
         (self.exhausted, self.phone_line, self.phone_asked) = (false, None, None);
         self.composer = Editor::new();
         if let Some(k) = self.drafts.iter().position(|(c, _)| c == id) {
@@ -980,11 +1031,9 @@ impl Program for Wa {
 
     fn active(c: &mut Client<Wa>, _i: usize, active: bool) {
         c.app.active = active;
-        // Looking at the chat again: what came meanwhile is read.
+        // Looking at the chat again: what is in view is read.
         if active {
-            if let Some(chat) = c.app.open.clone() {
-                c.wa_send(Cmd::Read(chat));
-            }
+            c.wa_mark_visible(_i);
         }
     }
 
@@ -1179,6 +1228,7 @@ impl Client<Wa> {
     fn wa_follow(&mut self, i: usize) {
         self.wa_avatars(i);
         self.wa_scroll_limits(i);
+        self.wa_mark_visible(i);
         let l = self.wa_layout(i);
         let eh = l.entry_h;
         let ids: Vec<String> = self.app.visible().iter().map(|c| c.id.clone()).collect();
@@ -1211,15 +1261,56 @@ impl Client<Wa> {
         let (cw, ch) = self.cell();
         let t = &self.app;
         let Some(chat) = t.chats.iter().find(|c| Some(&c.id) == t.open.as_ref()) else { return };
-        let n = draw::rows(&t.msgs, &t.ctx(), chat.group, (l.view.2 / cw).max(1) as usize, (cw, ch)).len();
+        let all = draw::rows(&t.msgs, &t.ctx(), chat.group, (l.view.2 / cw).max(1) as usize, (cw, ch));
+        let n = all.len();
+        let divider = all.iter().position(|r| r.divider);
         let total = (n as i32 * ch) as f32;
         let last = t.msgs.last().map(|m| m.id.clone()).unwrap_or_default();
         let t = &mut self.app;
         let (old_total, old_last) = std::mem::replace(&mut t.extent, (total, last.clone()));
         t.scroll.set_max(draw::rows_extent(n, l.view.3, ch));
-        if last != old_last && total > old_total && old_total > 0.0 {
-            t.scroll.shift(total - old_total);
+        if t.place && t.unread_open.is_none() && !t.msgs.is_empty() {
+            t.place = false;
+            match divider {
+                // The first unread message at the top of the view, the divider
+                // in the line above it.
+                Some(k) => t.scroll.set(((n - k) as i32 * ch - l.view.3).max(0) as f32),
+                None => t.scroll.set(0.0),
+            }
+        } else if last != old_last && total > old_total && old_total > 0.0 {
+            if t.msgs.last().is_some_and(|m| m.mine) {
+                // What the person just sent is in view.
+                t.scroll.go_to(0.0);
+            } else {
+                t.scroll.shift(total - old_total);
+            }
         }
+    }
+
+    /// The newest incoming message in view is read: one receipt request for
+    /// the chat, and only when the window is in front and it is newer than
+    /// the last asked for.
+    fn wa_mark_visible(&mut self, i: usize) {
+        if i >= self.app.windows.len() {
+            return;
+        }
+        let l = self.wa_layout(i);
+        let (cw, ch) = self.cell();
+        let t = &self.app;
+        let Some(chat) = t.chats.iter().find(|c| Some(&c.id) == t.open.as_ref()) else { return };
+        if !t.active || chat.unread == 0 || t.unread_open.is_some() || t.place || t.msgs.is_empty() {
+            return;
+        }
+        let all = draw::rows(&t.msgs, &t.ctx(), chat.group, (l.view.2 / cw).max(1) as usize, (cw, ch));
+        let seen = draw::visible_rows(all.len(), l.view, ch, t.scroll.pos().round() as i32);
+        let newest = seen.iter().filter_map(|(k, _)| all.get(*k).map(|r| r.msg)).filter(|&m| !t.msgs[m].mine && !::wa::store::is_service(&t.msgs[m])).max();
+        let Some(m) = newest else { return };
+        let key = (chat.id.clone(), t.msgs[m].id.clone());
+        if t.read_sent.as_ref() == Some(&key) {
+            return;
+        }
+        self.app.read_sent = Some(key.clone());
+        self.wa_send(Cmd::ReadTo { chat: key.0, id: key.1 });
     }
 
     pub(crate) fn wa_configure(&mut self, s: &mut State, i: usize, serial: u32) {
@@ -1389,8 +1480,12 @@ impl Client<Wa> {
     pub(crate) fn wa_ready(&mut self, s: &mut State) {
         let Some(b) = &self.app.backend else { return };
         let events = b.take();
+        self.wa_events(s, events);
+    }
+
+    /// What the back end said.
+    pub(crate) fn wa_events(&mut self, s: &mut State, events: Vec<Event>) {
         self.app.expire(Instant::now());
-        let mut reads = Vec::new();
         let mut more = Vec::new();
         let mut follows = Vec::new();
         for e in events {
@@ -1494,6 +1589,7 @@ impl Client<Wa> {
                     }
                 }
                 Event::SendFailed { chat, text, reason } => {
+                    t.settle_pending(&chat, &text);
                     if !t.sending.is_empty() {
                         t.sending.remove(0);
                     }
@@ -1539,6 +1635,13 @@ impl Client<Wa> {
                         t.step = Step::Ready;
                     }
                 }
+                Event::Unread { chat, count } => {
+                    if t.open.as_deref() == Some(chat.as_str()) {
+                        t.unread_open = (count > 0).then_some(count);
+                        t.divider = None;
+                        t.place = true;
+                    }
+                }
                 Event::History { chat, msgs } => {
                     if t.open.as_deref() == Some(chat.as_str()) {
                         // Older ones came in above: the view stays where it was.
@@ -1547,11 +1650,26 @@ impl Client<Wa> {
                         }
                         t.learn(&msgs);
                         t.msgs = msgs;
+                        for (c, text, id) in t.pending.iter().filter(|p| p.0 == chat) {
+                            let time = t.msgs.last().map_or(0, |m| m.time);
+                            t.msgs.push(Message { id: id.clone(), chat: c.clone(), from: String::new(), name: String::new(), text: text.clone(), time, mine: true, media: String::new(), reply: String::new() });
+                        }
                         // A page that came back short was the last of what we hold.
                         let want = t.asked.map_or(::wa::PAGE, |h| h + ::wa::LOCAL_PAGE);
-                        t.exhausted = t.msgs.len() < want;
-                        if t.active {
-                            reads.push(chat);
+                        t.exhausted = t.msgs.len() - t.pending.iter().filter(|p| p.0 == chat).count() < want;
+                        // Opened with unread messages: the page must hold the first of them.
+                        if let Some(count) = t.unread_open {
+                            match t.boundary(count) {
+                                Some(k) => (t.divider, t.unread_open, t.place) = (Some(t.msgs[k].id.clone()), None, true),
+                                None if !t.exhausted => {
+                                    t.asked = Some(t.msgs.len());
+                                    more.push(Cmd::Older { chat, have: t.msgs.len() });
+                                }
+                                None => {
+                                    let first = t.msgs.iter().find(|m| !m.mine && !::wa::store::is_service(m)).map(|m| m.id.clone());
+                                    (t.divider, t.unread_open, t.place) = (first, None, true);
+                                }
+                            }
                         }
                     }
                 }
@@ -1565,17 +1683,13 @@ impl Client<Wa> {
                     }
                     t.learn(std::slice::from_ref(&m));
                     if t.open.as_deref() == Some(m.chat.as_str()) {
-                        let chat = m.chat.clone();
-                        t.msgs.push(m);
-                        if t.active {
-                            reads.push(chat);
+                        if m.mine {
+                            t.settle_pending(&m.chat, &m.text);
                         }
+                        t.msgs.push(m);
                     }
                 }
             }
-        }
-        for chat in reads {
-            self.wa_send(Cmd::Read(chat));
         }
         for cmd in more {
             self.wa_send(cmd);
@@ -1751,7 +1865,10 @@ impl Client<Wa> {
                     if let (Some(chat), false) = (t.open.clone(), text.is_empty()) {
                         match t.editing.take() {
                             Some(id) => cmds.push(Cmd::Msg { chat, id, act: MsgAct::Edit(text) }),
-                            None => cmds.push(Cmd::Send { chat, text, reply: t.replying.take() }),
+                            None => {
+                                let reply = t.replying.take();
+                                cmds.push(t.send_text(chat, text, reply));
+                            }
                         }
                         t.composer = Editor::new();
                         t.scroll.go_to(0.0);
@@ -1798,6 +1915,7 @@ impl Client<Wa> {
     /// messages are asked for (once for each amount shown).
     fn wa_older(&mut self, i: usize) {
         self.wa_scroll_limits(i);
+        self.wa_mark_visible(i);
         let (_, ch) = self.cell();
         let t = &mut self.app;
         let Some(chat) = t.open.clone() else { return };
@@ -1904,6 +2022,10 @@ impl Client<Wa> {
                 }
             }
         }
+        if pressed && self.app.open.is_some() && self.app.away(self.cell().1) && crate::chatui::contains(draw::down_button(self.wa_layout(i).view, self.cell().1), x, y) {
+            self.app.scroll.go_to(0.0);
+            return self.wa_damage(s, i);
+        }
         if pressed && self.app.open.is_some() && matches!(self.app.step, Step::Ready | Step::Offline) {
             let composer = self.wa_layout(i).composer;
             let (smile, sticker) = panels::buttons(composer);
@@ -1993,7 +2115,8 @@ impl Client<Wa> {
                         Some(id) => self.wa_send(Cmd::Msg { chat, id, act: MsgAct::Edit(text) }),
                         None => {
                             let reply = self.app.replying.take();
-                            self.wa_send(Cmd::Send { chat, text, reply });
+                            let cmd = self.app.send_text(chat, text, reply);
+                            self.wa_send(cmd);
                         }
                     }
                     self.app.composer = Editor::new();
@@ -2795,6 +2918,121 @@ mod tests {
         // A send waiting its turn is not slow until it has waited two minutes.
         assert_eq!(w.indicator(now + Duration::from_secs(30)), None);
         assert_eq!(w.indicator(now + Duration::from_secs(130)).map(|i| i.0), Some(Level::Limit));
+    }
+
+    fn stored(n: usize, unread_from: usize) -> Vec<Message> {
+        (0..n).map(|k| msg(&format!("m{k}"), "c@s.whatsapp.net", "x@s.whatsapp.net", "Anna", 1_764_590_400 + k as i64 * 60, &format!("riga {k}"), false)).take(n).map(|m| Message { chat: "c@s.whatsapp.net".into(), ..m }).skip(unread_from.min(n)).collect()
+    }
+
+    fn opened(unread: u32) -> (Client<Wa>, State) {
+        let chat_id = "c@s.whatsapp.net";
+        let (mut a, s, _) = live(vec![Chat { unread, ..chat(chat_id, "Anna", 1_764_590_400, "x", 0) }]);
+        a.app.active = true;
+        let _ = a.app.open_chat(chat_id);
+        (a, s)
+    }
+
+    fn top_msg(a: &Client<Wa>) -> usize {
+        let l = a.wa_layout(0);
+        let (cw, ch) = a.cell();
+        let t = &a.app;
+        let all = draw::rows(&t.msgs, &t.ctx(), false, (l.view.2 / cw).max(1) as usize, (cw, ch));
+        let seen = draw::visible_rows(all.len(), l.view, ch, t.scroll.pos().round() as i32);
+        all[seen[0].0].msg
+    }
+
+    #[test]
+    fn a_chat_opens_at_its_first_unread_message() {
+        let (mut a, mut s) = opened(40);
+        let id = "c@s.whatsapp.net".to_string();
+        a.wa_events(&mut s, vec![Event::Unread { chat: id.clone(), count: 40 }, Event::History { chat: id.clone(), msgs: stored(300, 220) }]);
+        // 300 stored, the page held 80 incoming: the 40 unread are inside it.
+        a.wa_follow(0);
+        assert_eq!(a.app.divider.as_deref(), Some("m260"));
+        assert_eq!(a.app.msgs[top_msg(&a)].id, "m260", "message #261 is at the top");
+        assert!(a.app.away(a.cell().1));
+        // The divider says how many.
+        let rows = draw::rows(&a.app.msgs, &a.app.ctx(), false, 80, a.cell());
+        assert_eq!(rows.iter().find(|r| r.divider).map(|r| r.text.as_str()), Some("40 messaggi non letti"));
+        // A message arriving meanwhile leaves the view and the divider where they are.
+        let before = (a.app.scroll.pos(), a.app.divider.clone());
+        a.wa_events(&mut s, vec![Event::Message(msg("new", &id, "x@s.whatsapp.net", "Anna", 1_800_000_000, "ancora", false))]);
+        a.wa_follow(0);
+        assert_eq!(a.app.divider, before.1);
+        assert_eq!(a.app.msgs[top_msg(&a)].id, "m260");
+    }
+
+    #[test]
+    fn the_page_is_widened_until_it_holds_the_boundary() {
+        let (mut a, mut s) = opened(120);
+        let id = "c@s.whatsapp.net".to_string();
+        a.wa_events(&mut s, vec![Event::Unread { chat: id.clone(), count: 120 }, Event::History { chat: id.clone(), msgs: stored(300, 220) }]);
+        assert!(a.app.unread_open.is_some() && a.app.divider.is_none(), "80 loaded are not enough for 120");
+        a.wa_events(&mut s, vec![Event::History { chat: id.clone(), msgs: stored(300, 20) }]);
+        assert_eq!(a.app.divider.as_deref(), Some("m180"));
+        assert!(a.app.unread_open.is_none());
+    }
+
+    #[test]
+    fn a_chat_with_nothing_unread_opens_at_the_bottom() {
+        let (mut a, mut s) = opened(0);
+        let id = "c@s.whatsapp.net".to_string();
+        a.wa_events(&mut s, vec![Event::Unread { chat: id.clone(), count: 0 }, Event::History { chat: id, msgs: stored(300, 220) }]);
+        a.wa_follow(0);
+        assert_eq!(a.app.scroll.pos(), 0.0);
+        assert!(a.app.divider.is_none() && !a.app.away(a.cell().1));
+    }
+
+    #[test]
+    fn only_what_is_in_view_is_read() {
+        let (mut a, mut s) = opened(40);
+        let id = "c@s.whatsapp.net".to_string();
+        a.wa_events(&mut s, vec![Event::Unread { chat: id.clone(), count: 40 }, Event::History { chat: id.clone(), msgs: stored(300, 220) }]);
+        a.wa_follow(0);
+        let seen = a.app.read_sent.clone().expect("the visible ones were read");
+        assert_eq!(seen.0, id);
+        let k: usize = seen.1[1..].parse().unwrap();
+        // Only up to the bottom of the first screenful: far from the newest, m299.
+        assert!((260..299).contains(&k), "read up to {seen:?}");
+        // Not asked again for the same view; scrolling to the end reads the newest.
+        a.app.read_sent = Some((id.clone(), "m0".into()));
+        a.app.scroll.set(0.0);
+        a.wa_follow(0);
+        assert_eq!(a.app.read_sent, Some((id.clone(), "m299".into())));
+        // A window that is not in front reads nothing.
+        a.app.read_sent = None;
+        a.app.active = false;
+        a.wa_follow(0);
+        assert_eq!(a.app.read_sent, None);
+    }
+
+    #[test]
+    fn what_is_sent_shows_at_once_and_the_view_goes_to_it() {
+        let (mut a, mut s) = opened(0);
+        let id = "c@s.whatsapp.net".to_string();
+        a.wa_events(&mut s, vec![Event::Unread { chat: id.clone(), count: 0 }, Event::History { chat: id.clone(), msgs: stored(300, 0) }]);
+        a.wa_follow(0);
+        // Reading history far up.
+        a.app.scroll.set(5000.0);
+        assert!(a.app.away(a.cell().1));
+        let cmd = a.app.send_text(id.clone(), "ciao".into(), None);
+        assert!(matches!(cmd, Cmd::Send { .. }));
+        assert_eq!(a.app.scroll.target(), 0.0);
+        assert!(a.app.msgs.last().is_some_and(|m| m.mine && m.id.starts_with("pending-")));
+        a.wa_follow(0);
+        assert_eq!(a.app.scroll.target(), 0.0, "the new row did not push the target away");
+        // The echo replaces the bubble, and still the view is at the end.
+        a.wa_events(&mut s, vec![Event::Message(msg("real", &id, "", "", 1_800_000_000, "ciao", true))]);
+        a.wa_follow(0);
+        assert_eq!(a.app.msgs.iter().filter(|m| m.mine).count(), 1);
+        assert_eq!(a.app.msgs.last().map(|m| m.id.as_str()), Some("real"));
+        assert_eq!(a.app.scroll.target(), 0.0);
+        // Incoming messages follow only at the bottom: scrolled up, the view stays.
+        a.app.scroll.set(300.0);
+        let pos = a.app.scroll.pos();
+        a.wa_events(&mut s, vec![Event::Message(msg("in", &id, "x@s.whatsapp.net", "Anna", 1_800_000_100, "risposta", false))]);
+        a.wa_follow(0);
+        assert!(a.app.scroll.pos() > pos);
     }
 
     #[test]

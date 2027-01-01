@@ -103,6 +103,8 @@ pub struct Row {
     pub read: bool,
     /// The line at the top that asks the phone for older messages.
     pub load: bool,
+    /// The line before the first unread message.
+    pub divider: bool,
 }
 
 /// What the rows need besides the messages.
@@ -114,6 +116,9 @@ pub struct Ctx<'a> {
     pub reactions: &'a std::collections::HashMap<String, Vec<(String, String)>>,
     /// The line at the top of the chat, when what is stored is all shown.
     pub top: Option<String>,
+    /// The first unread message and how many incoming messages are unread
+    /// from it: the divider goes before it.
+    pub unread: Option<(&'a str, usize)>,
 }
 
 /// The size a picture is shown at: its own shape, within a box that fits the view.
@@ -141,7 +146,7 @@ pub fn rows(msgs: &[Msg], ctx: &Ctx, group: bool, cols: usize, cell @ (cw, ch): 
     let mut day = None;
     if let Some(t) = ctx.top.as_deref() {
         let width = cells(t) + 2;
-        out.push(Row { mine: false, msg: 0, left: cols.saturating_sub(width) / 2, width, text: t.to_string(), start: None, name: None, sender: None, first: true, last: true, time: None, day: true, pic: None, voice: None, read: false, load: true });
+        out.push(Row { mine: false, msg: 0, left: cols.saturating_sub(width) / 2, width, text: t.to_string(), start: None, name: None, sender: None, first: true, last: true, time: None, day: true, pic: None, voice: None, read: false, load: true, divider: false });
     }
     for (mi, m) in msgs.iter().enumerate() {
         let (y, mo, d, _, _) = local(m.time);
@@ -149,12 +154,17 @@ pub fn rows(msgs: &[Msg], ctx: &Ctx, group: bool, cols: usize, cell @ (cw, ch): 
             day = Some((y, mo, d));
             let text = format!("{d} {} {y}", MONTHS[(mo as usize).clamp(1, 12) - 1]);
             let width = cells(&text) + 2;
-            out.push(Row { mine: false, msg: mi, left: cols.saturating_sub(width) / 2, width, text, start: None, name: None, sender: None, first: true, last: true, time: None, day: true, pic: None, voice: None, read: false, load: false });
+            out.push(Row { mine: false, msg: mi, left: cols.saturating_sub(width) / 2, width, text, start: None, name: None, sender: None, first: true, last: true, time: None, day: true, pic: None, voice: None, read: false, load: false, divider: false });
+        }
+        if let Some((_, n)) = ctx.unread.filter(|(id, _)| *id == m.id) {
+            let text = if n == 1 { "1 messaggio non letto".to_string() } else { format!("{n} messaggi non letti") };
+            let width = cells(&text) + 2;
+            out.push(Row { mine: false, msg: mi, left: cols.saturating_sub(width) / 2, width, text, start: None, name: None, sender: None, first: true, last: true, time: None, day: true, pic: None, voice: None, read: false, load: false, divider: true });
         }
         // What the app says (a group was made, someone left): a line of its own.
         if ::wa::store::is_service(m) {
             let width = cells(&m.text).min(cols.saturating_sub(4)) + 2;
-            out.push(Row { mine: false, msg: mi, left: cols.saturating_sub(width) / 2, width, text: m.text.clone(), start: None, name: None, sender: None, first: true, last: true, time: None, day: true, pic: None, voice: None, read: false, load: false });
+            out.push(Row { mine: false, msg: mi, left: cols.saturating_sub(width) / 2, width, text: m.text.clone(), start: None, name: None, sender: None, first: true, last: true, time: None, day: true, pic: None, voice: None, read: false, load: false, divider: false });
             continue;
         }
         let name = (group && !m.mine).then(|| {
@@ -233,7 +243,7 @@ pub fn rows(msgs: &[Msg], ctx: &Ctx, group: bool, cols: usize, cell @ (cw, ch): 
         let width = inner + 2;
         let left = if m.mine { cols.saturating_sub(width) } else { gutter };
         let sender = (group && !m.mine).then(|| (if m.name.is_empty() { super::name_of(&m.from) } else { m.name.clone() }, m.from.clone()));
-        let plain = |text: String, start: Option<usize>, first: bool, last: bool| Row { mine: m.mine, msg: mi, text, start, name: None, sender: None, first, last, left, width, time: None, day: false, pic: None, voice: None, read: false, load: false };
+        let plain = |text: String, start: Option<usize>, first: bool, last: bool| Row { mine: m.mine, msg: mi, text, start, name: None, sender: None, first, last, left, width, time: None, day: false, pic: None, voice: None, read: false, load: false, divider: false };
         let named_row = name.is_some();
         if let Some(nm) = name {
             let mut r = plain(String::new(), None, true, false);
@@ -291,6 +301,12 @@ pub fn visible_rows(n: usize, view: Rect, ch: i32, off: i32) -> Vec<(usize, i32)
 }
 
 /// The height of `n` rows less the view's: how far the content can be moved.
+/// The round button at the view's bottom right that goes to the newest message.
+pub fn down_button(view: Rect, ch: i32) -> Rect {
+    let d = ch * 2;
+    (view.0 + view.2 - d - 8, view.1 + view.3 - d - 8, d, d)
+}
+
 pub fn rows_extent(n: usize, view_h: i32, ch: i32) -> f32 {
     (n as i32 * ch - view_h).max(0) as f32
 }
@@ -540,7 +556,7 @@ fn draw_body(c: &mut Canvas, g: &mut Glyphs, wa: &Wa, size: (i32, i32), focused:
         let bw = r.width as i32 * cw;
         if r.day {
             c.fill_round(x, y + 1, bw, ch - 2, RADIUS, corner::ALL, theme::PILL);
-            g.draw_text(c, (x + cw, y), &r.text, r.width.saturating_sub(2), if r.load { SKIN.accent } else { theme::DIM }, r.load);
+            g.draw_text(c, (x + cw, y), &r.text, r.width.saturating_sub(2), if r.load || r.divider { SKIN.accent } else { theme::DIM }, r.load || r.divider);
             continue;
         }
         let corners = if r.first { corner::TOP } else { 0 } | if r.last { corner::BOTTOM } else { 0 };
@@ -626,6 +642,17 @@ fn draw_body(c: &mut Canvas, g: &mut Glyphs, wa: &Wa, size: (i32, i32), focused:
     }
     };
     c.with_clip(l.view, |c| inside(c, g));
+    if wa.away(ch) {
+        let (bx, by, bd, _) = down_button(l.view, ch);
+        c.disc(bx, by, bd, None, theme::PILL);
+        glyph(c, g, '\u{f078}', (bx, by, bd), bd / 3, SKIN.accent);
+        if chat.unread > 0 {
+            let n = chat.unread.to_string();
+            let w = (cells(&n) as i32 + 1) * cw;
+            c.fill_round(bx + bd - w, by - ch / 2, w, ch, RADIUS, corner::ALL, SKIN.accent);
+            g.draw_text(c, (bx + bd - w + cw / 2, by - ch / 2), &n, cells(&n), [1.0, 1.0, 1.0, 1.0], true);
+        }
+    }
 
     if wa.dropping {
         c.fill(vx, vy, vw, vh, [0.0, 0.0, 0.0, 0.7]);

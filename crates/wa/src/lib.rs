@@ -366,6 +366,8 @@ struct Shared {
     outbox: outbox::Outbox,
     /// One send at a time per chat, in the order they were asked.
     chat_locks: Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// The newest message to mark as read, by chat (the last asked wins).
+    read_to: Mutex<std::collections::HashMap<String, String>>,
 }
 
 /// Whether the connection is up (the pictures wait while it is not).
@@ -663,6 +665,10 @@ pub enum Cmd {
     /// The person looked at the chat's new messages (the window is in front):
     /// the read receipts go out, at a human pace.
     Read(String),
+    /// The messages of the chat up to `id` (the newest the person has seen
+    /// in the window) are read: receipts for them, and the unread count falls
+    /// to what lies after it.
+    ReadTo { chat: String, id: String },
     /// "typing…" in this chat.
     Typing(String),
     /// A file to send: with a caption, or as a voice note (its length and
@@ -696,6 +702,7 @@ impl Cmd {
             Cmd::Older { chat, have } => format!("Older {chat} ({have} shown)"),
             Cmd::Phone(c) => format!("Phone {c}"),
             Cmd::Read(c) => format!("Read {c}"),
+            Cmd::ReadTo { chat, id } => format!("ReadTo {chat} {id}"),
             Cmd::Typing(c) => format!("Typing {c}"),
             Cmd::Fetch { chat, id, urgent } => format!("Fetch {chat} {id} (urgent {urgent})"),
             Cmd::Cancel { chat, ids } => format!("Cancel {chat} ({} files)", ids.len()),
@@ -894,6 +901,9 @@ pub enum Event {
     Stopped,
     /// The chat list, as it is now.
     Chats(Vec<Chat>),
+    /// How many messages of the chat were unread when it was opened (the
+    /// last that many incoming ones); sent before the first `History`.
+    Unread { chat: String, count: usize },
     /// A chat's latest messages, oldest first.
     History { chat: String, msgs: Vec<Msg> },
     /// A message that just arrived (or that this account sent elsewhere).
@@ -1844,7 +1854,7 @@ async fn run(dir: PathBuf, mut cmds: UnboundedReceiver<Cmd>, out: Out) {
         flush(&mut s);
         out.send(Event::Chats(s.chats()));
     }
-    let shared = Arc::new(Shared { asking: Mutex::new(None), dir: dir.clone(), downloads: tokio::sync::Semaphore::new(2), followed: Mutex::new(None), avatar_queue: Mutex::new(Default::default()), avatar_wake: tokio::sync::Notify::new(), avatars: Mutex::new(avatars::Cache::open(&dir)), refreshed: Mutex::new(std::fs::read_to_string(dir.join("refreshed")).unwrap_or_default().lines().map(str::to_string).collect()), outbox: outbox::Outbox::open(&dir), chat_locks: Mutex::new(Default::default()) });
+    let shared = Arc::new(Shared { asking: Mutex::new(None), dir: dir.clone(), downloads: tokio::sync::Semaphore::new(2), followed: Mutex::new(None), avatar_queue: Mutex::new(Default::default()), avatar_wake: tokio::sync::Notify::new(), avatars: Mutex::new(avatars::Cache::open(&dir)), refreshed: Mutex::new(std::fs::read_to_string(dir.join("refreshed")).unwrap_or_default().lines().map(str::to_string).collect()), outbox: outbox::Outbox::open(&dir), chat_locks: Mutex::new(Default::default()), read_to: Mutex::new(Default::default()) });
     tokio::spawn(resend_outbox(client.clone(), store.clone(), gov.clone(), shared.clone(), out.clone()));
     tokio::spawn(avatar_worker(client.clone(), gov.clone(), shared.clone(), out.clone()));
     let main = bot.run();
@@ -2057,19 +2067,18 @@ async fn handle(cmd: Cmd, client: Arc<Client>, store: Arc<Mutex<Store>>, gov: Ar
             }
         }
         Cmd::Open(chat) => {
+            let unread;
             let msgs = {
-                let mut s = store.lock().unwrap();
+                let s = store.lock().unwrap();
                 let msgs = shown(&s, &chat, PAGE);
                 if s.chat(&chat).is_none() {
                     note_warn!("open {chat}: not in the store");
                 }
-                if s.chat(&chat).is_some_and(|c| c.unread > 0) {
-                    s.chat_mut(&chat).unread = 0;
-                    flush(&mut s);
-                    out.send(Event::Chats(s.chats()));
-                }
+                // The count stays until the window says the messages were seen.
+                unread = s.chat(&chat).map_or(0, |c| c.unread as usize);
                 msgs
             };
+            out.send(Event::Unread { chat: chat.clone(), count: unread });
             out.send(Event::History { chat: chat.clone(), msgs });
             let list = store.lock().unwrap().reactions(&chat);
             out.send(Event::Reactions { chat: chat.clone(), list });
@@ -2171,6 +2180,35 @@ async fn handle(cmd: Cmd, client: Arc<Client>, store: Arc<Mutex<Store>>, gov: Ar
             let group = chat.ends_with("@g.us");
             let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
             let _ = call("mark_as_read", &chat, client.mark_as_read(&jid, if group { sender.as_ref() } else { None }, &refs)).await;
+        }
+        Cmd::ReadTo { chat, id } => {
+            shared.read_to.lock().unwrap().insert(chat.clone(), id);
+            if wait_turn(&gov, Kind::Receipt, &format!("read:{chat}"), Prio::Visible, false, &out).await != Got::Go {
+                return;
+            }
+            let Some(upto) = shared.read_to.lock().unwrap().remove(&chat) else { return };
+            let (ids, sender, after) = {
+                let mut s = store.lock().unwrap();
+                let all = s.messages(&chat, usize::MAX);
+                let at = all.iter().position(|m| m.id == upto).map_or(all.len(), |p| p + 1);
+                let m: Vec<&Msg> = all[..at].iter().rev().filter(|m| !m.mine).take(5).collect();
+                let after = all[at..].iter().filter(|m| !m.mine).count() as u32;
+                let ids: Vec<String> = m.iter().map(|m| m.id.clone()).collect();
+                let sender = m.first().map(|m| m.from.clone());
+                if s.chat(&chat).is_some_and(|c| c.unread > after) {
+                    s.chat_mut(&chat).unread = after;
+                    flush(&mut s);
+                    out.send(Event::Chats(s.chats()));
+                }
+                (ids, sender, after)
+            };
+            note!("read {chat}: {} receipts up to a message, {after} still unread", ids.len());
+            if ids.is_empty() {
+                return;
+            }
+            let (Ok(jid), sender) = (chat.parse::<Jid>(), sender.and_then(|s| s.parse::<Jid>().ok())) else { return };
+            let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+            let _ = call("mark_as_read", &chat, client.mark_as_read(&jid, if chat.ends_with("@g.us") { sender.as_ref() } else { None }, &refs)).await;
         }
         Cmd::Typing(chat) => {
             if let Err(reason) = stale(&gov, Kind::Typing) {
