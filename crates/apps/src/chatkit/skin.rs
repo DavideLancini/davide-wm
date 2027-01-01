@@ -20,6 +20,8 @@ pub struct ChatColours {
     pub link_out: Color,
     /// Selected text.
     pub mark: Color,
+    /// The ticks of a message that was read.
+    pub tick_read: Color,
     /// A reaction chip under an incoming and under an outgoing message.
     pub chip_in: Color,
     pub chip_out: Color,
@@ -47,7 +49,7 @@ pub const TELEGRAM: ChatSkin = ChatSkin {
     notify_name: "Telegram Beta",
     bus: ("net.lancini.DavideTg", "/net/lancini/DavideTg"),
     pairing: ("", ""),
-    colours: ChatColours { accent: theme::ACCENT, selected: theme::SELECTED, bubble_out: theme::BUBBLE_OUT, bubble_selected: theme::BUBBLE_SELECTED, dim_out: theme::DIM_OUT, link_out: theme::LINK_OUT, mark: rgb(0x5b8fd6), chip_in: theme::CHIP_IN, chip_out: theme::CHIP_OUT },
+    colours: ChatColours { accent: theme::ACCENT, selected: theme::SELECTED, bubble_out: theme::BUBBLE_OUT, bubble_selected: theme::BUBBLE_SELECTED, dim_out: theme::DIM_OUT, link_out: theme::LINK_OUT, mark: rgb(0x5b8fd6), tick_read: theme::ACCENT, chip_in: theme::CHIP_IN, chip_out: theme::CHIP_OUT },
 };
 
 pub const WHATSAPP: ChatSkin = ChatSkin {
@@ -57,5 +59,5 @@ pub const WHATSAPP: ChatSkin = ChatSkin {
     notify_name: "WhatsApp Beta",
     bus: ("net.lancini.DavideWa", "/net/lancini/DavideWa"),
     pairing: ("Collega WhatsApp", "Telefono → Impostazioni → Dispositivi collegati → Collega un dispositivo"),
-    colours: ChatColours { accent: rgb(0x25d366), selected: rgb(0x1f4a3c), bubble_out: rgb(0x005c4b), bubble_selected: rgb(0x0a7a63), dim_out: rgb(0x9fd3c3), link_out: rgb(0xdcf8c6), mark: rgb(0x2f9e7d), chip_in: theme::CHIP_IN, chip_out: rgb(0x1f7a66) },
+    colours: ChatColours { accent: rgb(0x25d366), selected: rgb(0x1f4a3c), bubble_out: rgb(0x005c4b), bubble_selected: rgb(0x0a7a63), dim_out: rgb(0x9fd3c3), link_out: rgb(0xdcf8c6), mark: rgb(0x2f9e7d), tick_read: theme::ACCENT, chip_in: theme::CHIP_IN, chip_out: rgb(0x1f7a66) },
 };

@@ -22,7 +22,7 @@ pub mod service {
 pub(crate) mod tests {
     use super::*;
     use crate::chatkit::draw::panels;
-    use crate::chatkit::engine::{LoginStep, Session};
+    use crate::chatkit::engine::{LoginStep, Session, Update};
     use crate::chatkit::model::*;
     use crate::chatkit::store::{self, Focus};
     use crate::canvas::Canvas;
@@ -345,6 +345,56 @@ pub(crate) mod tests {
                 assert!(far * 50 < px.len(), "{name}: {far} pixels differ a lot on the GPU");
             }
         }
+    }
+
+    fn t0_text() -> i64 {
+        1_764_590_400 + 91_000
+    }
+
+    /// The file card, as it would be (`DAVIDE_APPS_SNAPSHOTS`): every state of the button.
+    #[test]
+    fn file_card_snapshot() {
+        let Some(out) = std::env::var_os("DAVIDE_APPS_SNAPSHOTS").map(std::path::PathBuf::from) else { return };
+        let (ours, _theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut a = Client::with_stream(ours, Tg::default()).unwrap();
+        (a.compositor, a.wm_base, a.shm) = (100, 101, 102);
+        let mut s = State::default();
+        a.request(Open { window: true });
+        let surface = a.app.windows[0].surface;
+        a.app.set_pending(a.app.windows[0].toplevel(), (1100, 760));
+        a.chat_configure(&mut s, 0, 1);
+        a.app.test_step(Session::Ready { name: "Davide Lancini".into() }, None);
+        a.app.test_group();
+        let g = a.app.chats.open.unwrap();
+        a.app.chats.history.get_mut(&g).unwrap().messages.clear();
+        a.app.chats.history.get_mut(&g).unwrap().unread_from = None;
+        a.app.chats.jump_unread = false;
+        a.app.chats.apply(Update::Message({ let mut m = Message::new(g, MsgId::new("100"), 99, t0_text(), "Ecco i documenti di cui parlavamo"); m.from = Sender { id: None, name: "Marco Bianchi".into(), mine: false }; m }));
+        let t0 = t0_text() + 60;
+        let card = |id: i32, out: bool, name: &str, mime: &str, size: u64, state: Transfer| {
+            let mut m = Message::new(g, MsgId::new(id.to_string()), 100 + id as i64, t0 + id as i64 * 60, "");
+            m.from = Sender { id: None, name: if out { "Tu".into() } else { "Marco Bianchi".into() }, mine: out };
+            let mut f = Attachment::new(Kind::File);
+            (f.name, f.mime, f.size, f.state) = (name.into(), mime.into(), size, state);
+            m.attach = Some(f);
+            m
+        };
+        for m in [
+            card(101, false, "relazione-finale.pdf", "application/pdf", 1_300_000, Transfer::NotLoaded),
+            card(102, true, "bilancio 2026.xlsx", "application/vnd.ms-excel", 48_000, Transfer::Ready("/x".into())),
+            card(103, false, "registrazione-riunione-del-primo-dicembre-duemilaventicinque.mp4", "video/mp4", 84 << 20, Transfer::Downloading(Some(0.4))),
+            card(104, false, "archivio.zip", "application/zip", 0, Transfer::Failed("rete".into())),
+        ] {
+            a.app.chats.apply(Update::Message(m));
+        }
+        a.app.chats.file_cards = true;
+        let c = &mut a.app.chats;
+        (c.stars_open, c.dropping, c.note, c.focus, c.filter, c.stickers, c.sel, c.menu) = (false, false, None, Focus::Composer, Editor::new(), None, None, None);
+        a.chat_configure(&mut s, 0, 1);
+        let mut px = vec![0u32; 1100 * 760];
+        a.draw_chat(&mut Canvas::new(&mut px, 1100, 760), surface, true);
+        let rgba: Vec<u8> = px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();
+        std::fs::write(out.join("tg-card.png"), files::png::encode(1100, 760, &rgba, &[])).unwrap();
     }
 
     /// The cost of one frame of a glide: the whole window drawn, CPU target

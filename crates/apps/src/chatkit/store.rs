@@ -460,6 +460,8 @@ pub struct Store {
     pub caps: Caps,
     /// What the list last followed.
     follow_key: String,
+    /// A file is drawn as a card of its own, not as a line of its name.
+    pub file_cards: bool,
     /// Pictures asked for by themselves and not here yet.
     auto: HashSet<(ChatId, MsgId)>,
     /// The service's colours and names.
@@ -574,6 +576,7 @@ impl Store {
             stars_open: false,
             caps: Caps::default(),
             follow_key: String::new(),
+            file_cards: false,
             auto: HashSet::new(),
             skin: &TELEGRAM,
             extra_acts: HashMap::new(),

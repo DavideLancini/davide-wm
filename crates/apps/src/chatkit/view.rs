@@ -21,6 +21,8 @@ pub use crate::chatui::*;
 /// Largest a picture is shown, in pixels.
 const PICTURE_W: i32 = 400;
 const PICTURE_H: i32 = 300;
+/// Cells a file's card spans.
+const CARD_COLS: usize = sc(30) as usize;
 /// Cells an audio message's player spans.
 const AUDIO_COLS: usize = sc(30) as usize;
 
@@ -239,6 +241,8 @@ pub struct Row {
     pub top: bool,
     /// The row of an attachment's label: a click opens the file.
     pub file: bool,
+    /// One of the two rows of a file's card.
+    pub card: Option<u8>,
     /// Cells from the view's left edge to the text.
     pub indent: usize,
     pub pieces: Vec<(String, Look)>,
@@ -262,7 +266,7 @@ pub struct Row {
 
 impl Row {
     fn new(msg: Option<MsgId>, indent: usize, pieces: Vec<(String, Look)>) -> Row {
-        Row { msg, top: false, file: false, indent, pieces, picture: None, bubble: None, stamp: None, quote: false, avatar: None, audio: false, chips: Vec::new(), span: None, text: None }
+        Row { msg, top: false, file: false, card: None, indent, pieces, picture: None, bubble: None, stamp: None, quote: false, avatar: None, audio: false, chips: Vec::new(), span: None, text: None }
     }
 
     /// The byte of the message's text at `col` cells from the row's indent:
@@ -547,7 +551,16 @@ pub fn rows(c: &Store, cols: usize, (cw, ch): (i32, i32)) -> Vec<Row> {
             (r.audio, r.span) = (true, Some(maxw.min(AUDIO_COLS)));
             body.push(r);
         }
-        if let Some(media) = att.map(Attachment::label).filter(|x| !is_audio && !is_video && (picture.is_none() || x.as_str() != "foto")) {
+        if let (true, Some(a)) = (c.file_cards, att.filter(|a| a.is_file() && !is_audio && !is_video && picture.is_none())) {
+            // A file is a card of two rows: its button, its name, what it is.
+            let span = maxw.min(CARD_COLS);
+            for k in 0..2u8 {
+                let mut r = Row::new(id, 0, Vec::new());
+                (r.file, r.card, r.span) = (true, Some(k), Some(span));
+                body.push(r);
+            }
+            let _ = a;
+        } else if let Some(media) = att.map(Attachment::label).filter(|x| !is_audio && !is_video && (picture.is_none() || x.as_str() != "foto")) {
             let mut r = Row::new(id, 0, vec![(clip(&format!("[{media}]"), maxw), Look::plain(theme::CODE))]);
             r.file = att.is_some_and(Attachment::is_file);
             body.push(r);
@@ -610,7 +623,7 @@ pub fn rows(c: &Store, cols: usize, (cw, ch): (i32, i32)) -> Vec<Row> {
         let stamp = format!("{}{}{checks}", if m.edited { "✎ " } else { "" }, hm(m.time));
         let sw = cells(&stamp);
         match body.last_mut() {
-            Some(last) if last.picture.is_none() && !last.quote && !last.audio && last.indent + last.width(cw) + 1 + sw <= maxw => last.stamp = Some(stamp),
+            Some(last) if last.picture.is_none() && !last.quote && !last.audio && last.card.is_none() && last.indent + last.width(cw) + 1 + sw <= maxw => last.stamp = Some(stamp),
             _ => {
                 let mut r = Row::new(id, 0, Vec::new());
                 r.stamp = Some(stamp);
@@ -717,6 +730,35 @@ pub fn audio_hit(row: &Row, rel: i32, cell: (i32, i32)) -> Option<AudioHit> {
     } else {
         None
     }
+}
+
+/// A file's card, over its two rows (`y` is the first's top): a round button that says
+/// where the file is (to fetch, on its way, here, failed), the name, what it is.
+fn draw_card(c: &mut Canvas, g: &mut Glyphs, k: &ChatColours, out: bool, a: &Attachment, (x, y, w): (i32, i32, i32)) {
+    let (cw, ch) = g.cell;
+    let d = 2 * ch - 8;
+    let (button, ink) = if out { (theme::FG, k.bubble_out) } else { (k.accent, theme::BG) };
+    c.disc(x, y + 4, d, None, button);
+    let icon = match &a.state {
+        Transfer::NotLoaded => '\u{f019}',
+        Transfer::Queued | Transfer::Downloading(_) => '\u{f110}',
+        Transfer::Ready(_) => '\u{f15b}',
+        Transfer::Failed(_) => WARN,
+    };
+    glyph(c, g, icon, (x, y + 4, d), d / 2, ink);
+    let tx = x + d + 8;
+    let room = ((w - d - 8) / cw).max(1) as usize;
+    let name = if a.name.is_empty() { a.label() } else { a.name.clone() };
+    g.draw_text(c, (tx, y + 2), &clip(&name, room), usize::MAX, theme::FG, true);
+    let kind = a.mime.rsplit('/').next().filter(|t| !t.is_empty());
+    let size = if a.size >= 10 << 20 { format!("{} MB", a.size >> 20) } else if a.size >= 1 << 20 { format!("{:.1} MB", a.size as f64 / (1 << 20) as f64) } else if a.size >= 1 << 10 { format!("{} kB", a.size >> 10) } else if a.size > 0 { format!("{} B", a.size) } else { String::new() };
+    let line = match (size.is_empty(), kind) {
+        (false, Some(t)) => format!("{size} · {t}"),
+        (false, None) => size,
+        (true, Some(t)) => t.to_string(),
+        (true, None) => "file".to_string(),
+    };
+    g.draw_text(c, (tx, y + ch + 2), &clip(&line, room), usize::MAX, if out { k.dim_out } else { theme::DIM }, false);
 }
 
 /// A statement page (tg's Stars): the figure and the latest rows.
@@ -899,9 +941,19 @@ pub fn draw(c: &mut Canvas, g: &mut Glyphs, chats: &Store, size: (i32, i32), err
             c.fill(x + a as i32 * cw, y + 1, (b - a) as i32 * cw, ch - 2, chats.skin.colours.mark);
         }
         draw_pieces(c, g, (x, y), &row.pieces, bubble_right.saturating_sub(row.indent));
+        if row.card == Some(1) {
+            if let Some((m, a)) = row.msg.and_then(|id| chats.message(id)).and_then(|m| Some((m, m.attach.as_ref()?))) {
+                draw_card(c, g, &chats.skin.colours, m.from.mine, a, (x, y - ch, row.width(cw) as i32 * cw));
+            }
+        }
         if let (Some(stamp), Some(b)) = (&row.stamp, &row.bubble) {
             let faint = if b.kind == BubbleKind::Out { chats.skin.colours.dim_out } else { theme::DIM };
             g.draw_text(c, (vx + (b.left + b.width - 1 - cells(stamp)) as i32 * cw, y), stamp, usize::MAX, faint, false);
+            if let (true, Some(_)) = (b.kind == BubbleKind::Out, stamp.strip_suffix("✓✓")) {
+                // The ticks of a message that was read are lit.
+                let at = (b.left + b.width - 3) as i32;
+                g.draw_text(c, (vx + at * cw, y), "✓✓", 2, chats.skin.colours.tick_read, false);
+            }
         }
         if let Some(id) = row.avatar {
             let name = chats.chat(ChatId::new(id.as_str())).map(|c| c.title.as_str()).or_else(|| chats.open.and_then(|o| chats.person(o, id))).unwrap_or_else(|| row.pieces.first().map_or("", |p| p.0.as_str()));
