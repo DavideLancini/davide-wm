@@ -5,10 +5,12 @@
 
 use ::tg::{Audio, Chat, ChatId, Kind, Msg, Status, Style};
 
-use super::chats::{Act, Chats, Focus, Menu, PlayState, Recording};
+use super::chats::{Act, Chats, Focus, Menu, PlayState};
 use crate::chatkit::draw::menu::{self, MenuItem};
 use crate::chatkit::draw::panels::{self, StickerCell};
 pub use crate::chatkit::draw::panels::{emoji_hit, picker_item, sticker_hit, sticker_rect, EmojiHit, StickerHit, PACKS_W};
+use crate::chatkit::draw::parts::{self, audio_geometry, AudioView, EntryView};
+pub use crate::chatkit::draw::parts::Chip;
 use crate::chatkit::skin::TELEGRAM;
 use crate::canvas::{corner, Canvas, Color};
 use crate::glyphs::Glyphs;
@@ -24,16 +26,11 @@ const PICTURE_H: i32 = 300;
 const AUDIO_COLS: usize = sc(30) as usize;
 
 // Font Awesome glyphs of the Nerd Font.
-const PLAY: char = '\u{f04b}';
-const PAUSE: char = '\u{f04c}';
-const SPINNER: char = '\u{f110}';
-const CLOSE: char = '\u{f00d}';
 /// The text of the messages selected with the pointer.
 const MARK: Color = theme::rgb(0x5b8fd6);
 const ARROW_DOWN: char = '\u{f078}';
 const STICKER_ICON: char = '\u{f249}';
 const STAR: char = '\u{f005}';
-const LOCK: char = '\u{f023}';
 
 pub struct Layout {
     /// The folders' column.
@@ -119,6 +116,54 @@ pub fn layout(c: &Chats, (w, h): (i32, i32), (cw, ch): (i32, i32)) -> Layout {
     }
 }
 
+/// What goes over a picture, after the rows are drawn.
+enum Badge {
+    /// A video's play button at (x, y).
+    Play(i32, i32),
+    /// A video's length, or "GIF", in a pill at (x, y).
+    Label(i32, i32, String),
+}
+
+/// A chat's (or a sender's) picture in a circle at (x, y), else its
+/// initial on a colour of its own.
+fn avatar(c: &mut Canvas, g: &mut Glyphs, chats: &Chats, id: ChatId, name: &str, at: (i32, i32, i32)) {
+    parts::avatar(c, g, chats.avatars.get(&id), name, person(Some(id), name), at);
+}
+
+fn entry(c: &mut Canvas, g: &mut Glyphs, chats: &Chats, chat: &Chat, rect: Rect, now: i64) {
+    let preview = chat.last.as_ref().map_or_else(String::new, |m| {
+        let who = if m.out { "Tu: ".to_string() } else if chat.kind == Kind::Group && !m.sender.is_empty() && !m.service { format!("{}: ", m.sender.split(' ').next().unwrap_or("")) } else { String::new() };
+        format!("{who}{}", m.preview())
+    });
+    let view = EntryView {
+        title: &chat.name,
+        secret: chat.secret,
+        unread: chat.unread.max(0) as u32,
+        pinned: chat.pinned,
+        muted: chat.muted,
+        date: chat.last.as_ref().map_or_else(String::new, |m| short_date(m.date, now)),
+        preview,
+        typing: chats.typing_line(chat.id),
+        avatar: chats.avatars.get(&chat.id),
+        colour: person(Some(chat.id), &chat.name),
+    };
+    parts::entry(c, g, &TELEGRAM.colours, &view, rect);
+}
+
+fn draw_audio(c: &mut Canvas, g: &mut Glyphs, chats: &Chats, m: &Msg, a: &Audio, at: (i32, i32, i32)) {
+    let live = chats.playback.as_ref().filter(|p| p.chat == m.chat && p.id == m.id);
+    let state = match live.map(|p| p.state) {
+        Some(PlayState::Playing) => parts::PlayState::Playing,
+        Some(PlayState::Loading) => parts::PlayState::Loading,
+        Some(PlayState::Paused) => parts::PlayState::Paused,
+        None => parts::PlayState::Idle,
+    };
+    let frac = live.filter(|p| p.total > 0.0).map_or(0.0, |p| (p.pos / p.total).clamp(0.0, 1.0));
+    let view = AudioView { out: m.out, state, frac, wave: &a.waveform, wave_max: 31, time: clock(live.map_or(a.seconds as f64, |p| p.pos)) };
+    parts::audio(c, g, &TELEGRAM.colours, &view, at);
+}
+
+
 fn menu_items(chats: &Chats, m: &Menu, armed: bool) -> Vec<MenuItem> {
     let armed = armed && chats.confirm == Some(m.msg);
     m.acts.iter().map(|a| MenuItem { label: a.label(armed).into(), measure: a.label(true).into(), key: a.key(), danger: *a == Act::Delete && armed }).collect()
@@ -183,16 +228,6 @@ pub struct Bubble {
     /// The bubble's first and last row (their corners are round).
     pub top: bool,
     pub bottom: bool,
-}
-
-/// A reaction chip under a message, in cells from the bubble's text.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Chip {
-    pub emoji: String,
-    pub count: i32,
-    pub mine: bool,
-    pub left: usize,
-    pub width: usize,
 }
 
 /// A row of the message view: the message it belongs to, its pieces.
@@ -626,14 +661,6 @@ fn draw_pieces(c: &mut Canvas, g: &mut Glyphs, (x, y): (i32, i32), pieces: &[(St
     }
 }
 
-/// Where an audio row's controls are, in pixels from its left edge: the
-/// button's diameter, the waveform's start and its width.
-fn audio_geometry(span: usize, (cw, ch): (i32, i32)) -> (i32, i32, i32) {
-    let d = ch - 2;
-    let wave_x = d + 8;
-    (d, wave_x, (span as i32 * cw - wave_x - 6 * cw - 4).max(8))
-}
-
 /// What a click on an audio row reaches.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum AudioHit {
@@ -707,154 +734,6 @@ fn clock(secs: f64) -> String {
 }
 
 
-/// An audio message's player: the button, the waveform with what was
-/// played lit, the time.
-fn draw_audio(c: &mut Canvas, g: &mut Glyphs, chats: &Chats, m: &Msg, a: &Audio, (x, y, w): (i32, i32, i32)) {
-    let (cw, ch) = g.cell;
-    let (d, wx, ww) = audio_geometry((w / cw) as usize, g.cell);
-    let live = chats.playback.as_ref().filter(|p| p.chat == m.chat && p.id == m.id);
-    let (button, ink) = if m.out { (theme::FG, theme::BUBBLE_OUT) } else { (theme::ACCENT, theme::BG) };
-    c.disc(x, y + 1, d, None, button);
-    let icon = match live.map(|p| p.state) {
-        Some(PlayState::Playing) => PAUSE,
-        Some(PlayState::Loading) => SPINNER,
-        _ => PLAY,
-    };
-    glyph(c, g, icon, (x + if icon == PLAY { 1 } else { 0 }, y + 1, d), d / 2, ink);
-    let frac = live.filter(|p| p.total > 0.0).map_or(0.0, |p| (p.pos / p.total).clamp(0.0, 1.0));
-    let (lit, unlit) = if m.out { (theme::FG, theme::DIM_OUT) } else { (theme::ACCENT, theme::DIM) };
-    let bars = (ww / 4).max(1);
-    for i in 0..bars {
-        // A voice message has its waveform; music a plain strip.
-        let hh = match a.waveform.len() {
-            0 => 5,
-            n => 3 + a.waveform[(i as usize * n / bars as usize).min(n - 1)] as i32 * (ch - 8) / 31,
-        };
-        let color = if (i as f64 + 0.5) / bars as f64 <= frac { lit } else { unlit };
-        c.fill_round(x + wx + i * 4, y + (ch - hh) / 2, 3, hh, 1, corner::ALL, color);
-    }
-    let t = clock(live.map_or(a.seconds as f64, |p| p.pos));
-    g.draw_text(c, (x + w - cells(&t) as i32 * cw, y), &t, usize::MAX, if m.out { theme::DIM_OUT } else { theme::DIM }, false);
-}
-
-/// The composer while recording: the time, how loud it is, how to end it.
-fn draw_recording(c: &mut Canvas, g: &mut Glyphs, rec: &Recording, (x, y, w, h): Rect, cancel: Option<Rect>) {
-    let (cw, ch) = g.cell;
-    c.fill_round(x, y, w, h, 10, corner::ALL, theme::FIELD);
-    if let Some(r) = cancel {
-        c.disc(r.0, r.1, r.2, None, theme::LINE);
-        glyph(c, g, CLOSE, (r.0, r.1, r.2), r.2 / 2, theme::FG);
-    }
-    let cy = y + h / 2;
-    let dot_x = x + 56;
-    c.disc(dot_x, cy - 6, 12, None, theme::ERROR);
-    let t = clock(rec.secs);
-    g.draw_text(c, (dot_x + 22, cy - ch / 2), &t, usize::MAX, theme::FG, true);
-    let hint = "Invio invia · Esc annulla";
-    let hint_w = cells(hint) as i32 * cw;
-    let right = if w > 560 { x + w - hint_w - 16 } else { x + w - 8 };
-    if w > 560 {
-        g.draw_text(c, (right, cy - ch / 2), hint, usize::MAX, theme::DIM, false);
-    }
-    let left = dot_x + 22 + (cells(&t) as i32 + 2) * cw;
-    let n = ((right - 12 - left) / 4).max(0) as usize;
-    for k in 0..n {
-        // The newest at the right, older ones before it.
-        let level = rec.levels.len().checked_sub(n - k).map_or(0.0, |i| rec.levels[i]);
-        let hh = 3 + (level * (h - 24) as f32) as i32;
-        c.fill_round(left + k as i32 * 4, cy - hh / 2, 3, hh, 1, corner::ALL, theme::ACCENT);
-    }
-}
-
-/// The round button: a plane to send, a microphone to record.
-fn draw_action(c: &mut Canvas, g: &mut Glyphs, chats: &Chats, (x, y, d, _): Rect) {
-    let send = chats.recording.is_some() || !chats.composer.text().trim().is_empty();
-    c.disc(x, y, d, None, theme::ACCENT);
-    glyph(c, g, if send { SEND } else { MIC }, (x, y, d), d / 2, theme::BG);
-}
-
-/// The reactions of a row, as rounded chips: the emoji, how many.
-fn draw_chips(c: &mut Canvas, g: &mut Glyphs, chips: &[Chip], (x, y): (i32, i32), out: bool) {
-    let (cw, ch) = g.cell;
-    for chip in chips {
-        let (cx, w) = (x + chip.left as i32 * cw, chip.width as i32 * cw);
-        let fill = if chip.mine { theme::ACCENT } else if out { theme::CHIP_OUT } else { theme::CHIP_IN };
-        c.fill_round(cx, y + 1, w, ch - 2, (ch - 2) / 2, corner::ALL, fill);
-        let first = chip.emoji.chars().next().unwrap_or(' ');
-        match g.emoji_image(first) {
-            Some(img) => c.image(cx + cw / 2 + (2 * cw - img.width as i32) / 2, y + 1 + (ch - 2 - img.height as i32) / 2, img.width as i32, img.height as i32, &img),
-            None => g.draw_text(c, (cx + cw, y), &chip.emoji, 2, theme::FG, false),
-        }
-        g.draw_text(c, (cx + 4 * cw, y), &chip.count.to_string(), usize::MAX, if chip.mine { theme::BG } else { theme::FG }, true);
-    }
-}
-
-/// What goes over a picture, after the rows are drawn.
-enum Badge {
-    /// A video's play button at (x, y).
-    Play(i32, i32),
-    /// A video's length, or "GIF", in a pill at (x, y).
-    Label(i32, i32, String),
-}
-
-/// A chat's (or a sender's) picture in a circle at (x, y), else its
-/// initial on a colour of its own.
-fn avatar(c: &mut Canvas, g: &mut Glyphs, chats: &Chats, id: ChatId, name: &str, (x, y, d): (i32, i32, i32)) {
-    let img = chats.avatars.get(&id);
-    c.disc(x, y, d, img, person(Some(id), name));
-    if img.is_none() {
-        let initial = name.chars().find(|ch| ch.is_alphanumeric()).map_or('?', |ch| ch.to_uppercase().next().unwrap_or(ch));
-        let size = d * 11 / 20;
-        if let Some(m) = g.icon(initial, size) {
-            c.mask(x + (d - size) / 2, y + (d - size) / 2, &m, theme::BG);
-        }
-    }
-}
-
-fn entry(c: &mut Canvas, g: &mut Glyphs, chats: &Chats, chat: &Chat, (x, y, w, h): Rect, now: i64) {
-    let (cw, ch) = g.cell;
-    let av = h - 12;
-    avatar(c, g, chats, chat.id, &chat.name, (x + PAD, y + 6, av));
-    let tx = x + 2 * PAD + av;
-    let cols = ((w - PAD - (tx - x)) / cw).max(1) as usize;
-    let date = chat.last.as_ref().map_or_else(String::new, |m| short_date(m.date, now));
-    let badge = if chat.unread > 0 { chat.unread.to_string() } else { String::new() };
-    let right = cells(&date);
-    // A secret chat's lock stands before its name.
-    let lock = if chat.secret { ch * 3 / 4 + 4 } else { 0 };
-    if chat.secret {
-        glyph(c, g, LOCK, (tx, y + 8, ch), ch * 3 / 5, theme::PEOPLE[3]);
-    }
-    g.draw_text(c, (tx + lock, y + 8), &chat.name, cols.saturating_sub(right + 1 + (lock / cw) as usize), theme::FG, chat.unread > 0);
-    g.draw_text(c, (x + w - PAD - right as i32 * cw, y + 8), &date, right, theme::DIM, false);
-    let bw = if badge.is_empty() { 0 } else { (cells(&badge) as i32 + 1) * cw + 4 };
-    // Without a badge, a pin and a muted bell mark the chat.
-    if bw == 0 {
-        let mut ix = x + w - PAD - ch;
-        for (on, icon) in [(chat.pinned, PIN), (chat.muted, MUTED)] {
-            if on {
-                glyph(c, g, icon, (ix, y + ch + 6, ch), ch * 2 / 3, theme::DIM);
-                ix -= ch;
-            }
-        }
-    }
-    if bw > 0 {
-        let bx = x + w - PAD - bw;
-        c.fill_round(bx, y + ch + 8, bw, ch - 2, (ch - 2) / 2, corner::ALL, if chat.muted { theme::LINE } else { theme::ACCENT });
-        g.draw_text(c, (bx + cw / 2 + 2, y + ch + 7), &badge, usize::MAX, if chat.muted { theme::FG } else { theme::BG }, true);
-    }
-    let typing = chats.typing_line(chat.id);
-    let preview = chat.last.as_ref().map_or_else(String::new, |m| {
-        let who = if m.out { "Tu: ".to_string() } else if chat.kind == Kind::Group && !m.sender.is_empty() && !m.service { format!("{}: ", m.sender.split(' ').next().unwrap_or("")) } else { String::new() };
-        format!("{who}{}", m.preview())
-    });
-    let room = cols.saturating_sub(if bw > 0 { (bw / cw) as usize + 2 } else { 0 });
-    match &typing {
-        Some(t) => g.draw_text(c, (tx, y + ch + 7), t, room, theme::ACCENT, false),
-        None => g.draw_text(c, (tx, y + ch + 7), &preview, room, theme::DIM, false),
-    }
-}
-
 /// Draws the logged-in view.
 #[allow(clippy::too_many_arguments)]
 pub fn draw(c: &mut Canvas, g: &mut Glyphs, chats: &Chats, size: (i32, i32), error: Option<&str>, focused: bool, now: i64) {
@@ -869,20 +748,7 @@ pub fn draw(c: &mut Canvas, g: &mut Glyphs, chats: &Chats, size: (i32, i32), err
 
     let current = chats.folder.map_or(0, |f| f + 1);
     for (k, (t, r)) in chats.tabs().iter().zip(&l.rail_items).enumerate() {
-        if k == current {
-            c.fill_round(r.0, r.1, r.2, r.3, RADIUS, corner::ALL, theme::SELECTED);
-        }
-        let badge = if t.1 > 0 { t.1.to_string() } else { String::new() };
-        let bw = if badge.is_empty() { 0 } else { (cells(&badge) as i32 + 1) * cw };
-        let room = ((r.2 - bw) / cw - 1).max(1) as usize;
-        let color = if k == current { theme::FG } else { theme::DIM };
-        let ty = r.1 + (r.3 - ch) / 2;
-        g.draw_text(c, (r.0 + cw / 2 + 2, ty), &t.0, room, color, k == current);
-        if bw > 0 {
-            let bx = r.0 + r.2 - bw - 4;
-            c.fill_round(bx, ty + 2, bw, ch - 4, (ch - 4) / 2, corner::ALL, if k == current { theme::FG } else { theme::ACCENT });
-            g.draw_text(c, (bx + cw / 2, ty + 1), &badge, usize::MAX, theme::BG, true);
-        }
+        parts::rail_tab(c, g, &TELEGRAM.colours, *r, &t.0, t.1, k == current);
     }
     // The Stars: the balance at the rail's foot, its page in place of the chat.
     {
@@ -1008,7 +874,7 @@ pub fn draw(c: &mut Canvas, g: &mut Glyphs, chats: &Chats, size: (i32, i32), err
             avatar(c, g, chats, id, name, (vx, y + 2, AVATAR_MSG));
         }
         if !row.chips.is_empty() {
-            draw_chips(c, g, &row.chips, (x, y), row.bubble.is_some_and(|b| b.kind == BubbleKind::Out));
+            parts::chips(c, g, &TELEGRAM.colours, &row.chips, (x, y), row.bubble.is_some_and(|b| b.kind == BubbleKind::Out));
         }
         if row.audio {
             if let Some((m, a)) = row.msg.and_then(|id| chats.message(id)).and_then(|m| Some((m, m.audio.as_ref()?))) {
@@ -1059,15 +925,8 @@ pub fn draw(c: &mut Canvas, g: &mut Glyphs, chats: &Chats, size: (i32, i32), err
     }
     for badge in badges {
         match badge {
-            Badge::Play(bx, by) => {
-                c.disc(bx, by, 48, None, theme::BG);
-                glyph(c, g, PLAY, (bx + 2, by, 48), 24, theme::FG);
-            }
-            Badge::Label(bx, by, label) => {
-                let w = (cells(&label) as i32 + 1) * cw;
-                c.fill_round(bx, by, w, ch - 4, (ch - 4) / 2, corner::ALL, theme::PILL);
-                g.draw_text(c, (bx + cw / 2, by - 1), &label, usize::MAX, theme::FG, false);
-            }
+            Badge::Play(bx, by) => parts::play_badge(c, g, bx, by),
+            Badge::Label(bx, by, label) => parts::label_badge(c, g, bx, by, &label),
         }
     }
     });
@@ -1098,10 +957,10 @@ pub fn draw(c: &mut Canvas, g: &mut Glyphs, chats: &Chats, size: (i32, i32), err
     let composer_focus = focused && matches!(chats.focus, Focus::Composer);
     let placeholder = if chats.open.is_some() { "Scrivi un messaggio… (Invio invia, Maiusc+Invio a capo)" } else { "" };
     match &chats.recording {
-        Some(rec) => draw_recording(c, g, rec, l.composer, l.cancel),
+        Some(rec) => parts::recording(c, g, &TELEGRAM.colours, &clock(rec.secs), &rec.levels, l.composer, l.cancel),
         None => chats.composer.draw_round(c, g, l.composer, composer_focus, placeholder),
     }
-    draw_action(c, g, chats, l.action);
+    parts::action(c, g, &TELEGRAM.colours, l.action, chats.recording.is_some() || !chats.composer.text().trim().is_empty());
     if chats.recording.is_none() {
         let s = l.smile;
         glyph(c, g, SMILE, (s.0, s.1, s.2), s.2 * 3 / 5, if chats.emojis.is_some() { theme::ACCENT } else { theme::DIM });
