@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use std::time::{Duration, Instant};
 
-use super::engine::{At, Caps, ChatAct, Command, PageHow, Scope, Target, Update, Why};
+use super::engine::{At, Caps, ChatAct, Command, Health, PageHow, Scope, Target, Update, Why};
 use super::model::*;
 use super::skin::{ChatSkin, TELEGRAM};
 
@@ -223,6 +223,10 @@ pub enum Act {
     Archive,
     Unarchive,
     Delete,
+    /// Gone from our devices only (the service offers both).
+    DeleteMe,
+    /// Gone for everyone, when `DeleteMe` is there too.
+    RevokeAll,
 }
 
 impl Act {
@@ -252,9 +256,15 @@ impl Act {
             Act::Unmute => "Attiva le notifiche",
             Act::Archive => "Archivia",
             Act::Unarchive => "Estrai dall'archivio",
-            Act::Delete if armed => "Elimina davvero",
+            Act::Delete | Act::DeleteMe | Act::RevokeAll if armed => "Elimina davvero",
             Act::Delete => "Elimina",
+            Act::DeleteMe => "Elimina per me",
+            Act::RevokeAll => "Elimina per tutti",
         }
+    }
+
+    pub fn is_delete(self) -> bool {
+        matches!(self, Act::Delete | Act::DeleteMe | Act::RevokeAll)
     }
 
     pub fn key(self) -> &'static str {
@@ -273,6 +283,7 @@ impl Act {
             Act::Mute | Act::Unmute => "Ctrl+M",
             Act::Archive | Act::Unarchive => "Ctrl+E",
             Act::Delete => "Canc",
+            Act::DeleteMe | Act::RevokeAll => "",
         }
     }
 }
@@ -383,6 +394,19 @@ pub struct Store {
     /// The emoji one can react with.
     pub reaction_list: Vec<String>,
     reactions_asked: bool,
+    /// What holds the engine back or is wrong, as last told and when.
+    pub health: Health,
+    health_at: Option<Instant>,
+    /// Why the last message was not sent, and until when to say so.
+    pub failure: Option<(String, Instant)>,
+    /// The connection is down (the chats stay shown).
+    pub offline: bool,
+    /// Our messages still on their way, and since when.
+    sending: HashMap<MsgId, Instant>,
+    /// What each chat's composer held when it was left.
+    pub drafts: HashMap<ChatId, String>,
+    /// The line at the top of a chat, from the engine.
+    pub top_lines: HashMap<ChatId, (String, Option<&'static str>)>,
     pub picker: Option<Picker>,
     /// The emoji panel over the composer, while open.
     pub emojis: Option<EmojiPanel>,
@@ -443,6 +467,20 @@ fn lower(s: &str) -> String {
     s.to_lowercase()
 }
 
+/// How serious what the indicator says is: orange is a limit of ours, red is
+/// something that does not work.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Level {
+    Limit,
+    Fault,
+}
+
+/// A limit or a failure stays shown at least this long; a failure to send this long.
+const SHOWN: Duration = Duration::from_secs(2);
+pub const FAILURE_SHOWN: Duration = Duration::from_secs(30);
+/// A send waiting in a queue is slow only after this long.
+const QUEUE_TROUBLE: Duration = Duration::from_secs(120);
+
 impl Default for Store {
     fn default() -> Store {
         Store::new()
@@ -492,6 +530,13 @@ impl Store {
             pinned: HashMap::new(),
             reaction_list: Vec::new(),
             reactions_asked: false,
+            health: Health::default(),
+            health_at: None,
+            failure: None,
+            offline: false,
+            sending: HashMap::new(),
+            drafts: HashMap::new(),
+            top_lines: HashMap::new(),
             picker: None,
             emojis: None,
             stickers: None,
@@ -522,6 +567,90 @@ impl Store {
             extra_acts: HashMap::new(),
             stars_asked: false,
             last_ping: None,
+        }
+    }
+
+    /// What the connection's symbol and the header's second line say, if
+    /// something is blocked, limited or wrong at `now`: the most serious first.
+    pub fn indicator(&self, now: Instant) -> Option<(Level, String)> {
+        let left = |t: Instant| t.saturating_duration_since(now);
+        let secs = |d: Duration| if d < Duration::from_secs(10) { format!("{:.1} s", d.as_secs_f32()) } else { format!("{} s", d.as_secs()) };
+        let at = self.health_at.unwrap_or(now);
+        if let Some(until) = self.health.ban.map(|d| at + d).filter(|u| *u > now) {
+            let d = left(until).as_secs();
+            return Some((Level::Fault, format!("sospeso: {}:{:02}", d / 60, d % 60)));
+        }
+        if let Some((why, _)) = self.failure.as_ref().filter(|(_, t)| *t > now) {
+            return Some((Level::Fault, why.clone()));
+        }
+        if let Some(n) = &self.health.notice {
+            return Some((Level::Fault, n.clone()));
+        }
+        if self.offline {
+            return Some((Level::Fault, "offline".into()));
+        }
+        if let Some((what, wait, refused)) = self.health.limit.as_ref() {
+            let (ready, shown) = (at + *wait, at + (*wait).max(SHOWN));
+            if shown > now {
+                let wait = left(ready);
+                return Some((Level::Limit, if *refused { format!("{what}: attendi {}", secs(wait)) } else { format!("{what}: in attesa {}", secs(wait)) }));
+            }
+        }
+        let oldest = self.sending.values().map(|t| now.saturating_duration_since(*t)).max()?;
+        let limit = if self.health.queues.iter().any(|q| q.0 == "messaggi") { QUEUE_TROUBLE } else { self.caps.slow_send };
+        (oldest > limit).then(|| (Level::Limit, format!("invio in corso da {} s", oldest.as_secs())))
+    }
+
+    /// What waits in the engine, for the header: not a failure, a queue.
+    pub fn queue_line(&self) -> Option<String> {
+        let mut all: Vec<_> = self.health.queues.iter().collect();
+        all.sort();
+        let parts: Vec<String> = all.iter().map(|(what, n, eta)| format!("{what}: {n} in coda, circa {} s", eta.as_secs().max(1))).collect();
+        (!parts.is_empty()).then(|| parts.join(" · "))
+    }
+
+    /// Something in the indicator changes with time.
+    pub fn timed(&self) -> bool {
+        self.health.limit.is_some() || self.health.ban.is_some() || self.failure.is_some() || !self.sending.is_empty()
+    }
+
+    /// Forgets what ran out.
+    pub fn expire(&mut self, now: Instant) {
+        let at = self.health_at.unwrap_or(now);
+        if self.health.limit.as_ref().is_some_and(|(_, w, _)| at + (*w).max(SHOWN) <= now) {
+            self.health.limit = None;
+        }
+        if self.health.ban.is_some_and(|d| at + d <= now) {
+            self.health.ban = None;
+        }
+        self.failure = self.failure.take().filter(|(_, t)| *t > now);
+    }
+
+    /// The line at the top of the open chat, and what a click on it asks.
+    pub fn top_line(&self) -> Option<(String, Option<&'static str>)> {
+        let chat = self.open?;
+        if !self.history.get(&chat).is_some_and(|h| h.complete) {
+            return None;
+        }
+        self.top_lines.get(&chat).cloned().or_else(|| self.caps.top_line.map(|(t, a)| (t.to_string(), Some(a))))
+    }
+
+    /// The composer's text is kept for its chat, and the chat's own comes back.
+    fn keep_draft(&mut self) {
+        if let Some(o) = self.open {
+            let text = self.composer.text().to_string();
+            if text.trim().is_empty() {
+                self.drafts.remove(&o);
+            } else {
+                self.drafts.insert(o, text);
+            }
+            self.composer = Editor::new();
+        }
+    }
+
+    fn take_draft(&mut self, chat: ChatId) {
+        if let Some(d) = self.drafts.remove(&chat) {
+            self.composer.insert_text(&d);
         }
     }
 
@@ -594,12 +723,27 @@ impl Store {
     /// was asked for that way: the divider goes before it and the view there.
     fn find_unread(&mut self, chat: ChatId) -> bool {
         let Some(h) = self.history.get_mut(&chat) else { return false };
-        let Some((read_upto, unread)) = h.unread_after.take() else { return false };
+        let Some((read_upto, unread)) = h.unread_after else { return false };
         h.unread_from = first_unread(&h.messages, read_upto, unread);
         h.unread_n = unread;
         let found = h.unread_from.is_some();
+        // Not in what came: with the engine's pages older ones are asked for (`seek_unread`), else it is not looked for.
+        if found || !self.caps.seek_unread || h.complete {
+            h.unread_after = None;
+        }
         self.jump_unread |= found && self.open == Some(chat);
         found
+    }
+
+    /// The first unread message is not in what came: the page before it.
+    fn seek_older(&mut self, chat: ChatId) -> Vec<Command> {
+        let Some(h) = self.history.get_mut(&chat) else { return Vec::new() };
+        if h.unread_after.is_none() || h.complete || h.loading {
+            return Vec::new();
+        }
+        let Some(first) = h.messages.first() else { return Vec::new() };
+        h.loading = true;
+        vec![Command::Older { chat, before: first.id, have: h.messages.len() }]
     }
 
     /// When the open chat's first unread message has come, puts it at the top
@@ -714,14 +858,12 @@ impl Store {
     /// Closes the open chat; the list's highlight goes to it.
     fn close_chat(&mut self) {
         self.leave_unread();
+        self.keep_draft();
         let Some(o) = self.open.take() else { return };
         self.jump_unread = false;
         (self.stickers, self.sel) = (None, None);
         self.picked = self.visible().iter().position(|i| self.list[*i].id == o).unwrap_or(0);
         (self.selected, self.scroll, self.reply, self.editing, self.found, self.confirm, self.menu) = (None, 0, None, None, None, None, None);
-        if !self.composer.text().is_empty() {
-            self.composer = Editor::new();
-        }
     }
 
     /// The messages the selection covers and, in each, the bytes of its text.
@@ -847,13 +989,20 @@ impl Store {
     }
 
     /// Esc: the copy waiting for downloads is dropped (what still arrives is ignored).
-    pub fn cancel_copy(&mut self) -> bool {
-        let Some(job) = self.copying.take() else { return false };
+    pub fn cancel_copy(&mut self) -> Option<Vec<Command>> {
+        let job = self.copying.take()?;
         if let Some((chat, id, _)) = job.files.get(job.got.len()) {
             self.dropped.insert((*chat, *id));
         }
+        let mut cmds = Vec::new();
+        for (chat, id, _) in &job.files[job.got.len()..] {
+            match cmds.last_mut() {
+                Some(Command::Cancel { chat: c, msgs }) if c == chat => msgs.push(*id),
+                _ => cmds.push(Command::Cancel { chat: *chat, msgs: vec![*id] }),
+            }
+        }
         self.note = Some("copia annullata".into());
-        true
+        Some(cmds)
     }
 
     /// The word of message `id`'s text around byte `at`, as a range.
@@ -890,7 +1039,9 @@ impl Store {
         self.stars_open = false;
         if self.open != Some(id) {
             self.leave_unread();
+            self.keep_draft();
             self.open = Some(id);
+            self.take_draft(id);
             (self.stickers, self.sel) = (None, None);
             (self.selected, self.scroll, self.reply, self.editing, self.found, self.confirm) = (None, 0, None, None, None, None);
             self.msgs.set(0.0);
@@ -1012,6 +1163,11 @@ impl Store {
     /// order, the unread count.
     fn message_in(&mut self, m: Message, cmds: &mut Vec<Command>) {
         let chat = m.chat;
+        if m.delivery == Some(Delivery::Sending) {
+            self.sending.entry(m.id).or_insert_with(Instant::now);
+        } else {
+            self.sending.remove(&m.id);
+        }
         let open = self.open == Some(chat);
         // A message from someone who was typing ends it.
         if let Some(list) = self.typing.get_mut(&chat) {
@@ -1064,6 +1220,32 @@ impl Store {
         match e {
             Update::Chats(list) => self.list = list,
             Update::Reactable(list) => self.reaction_list = list,
+            Update::Health(h) => (self.health, self.health_at) = (h, Some(Instant::now())),
+            Update::TopLine { chat, text, action } => match text {
+                Some(t) => {
+                    self.top_lines.insert(chat, (t, action));
+                }
+                None => {
+                    self.top_lines.remove(&chat);
+                }
+            },
+            Update::SendFailed { chat, text, reason } => {
+                let title = self.chat(chat).map_or_else(|| chat.to_string(), |c| c.title.clone());
+                let shown = if self.open == Some(chat) { reason } else { format!("{title}: {reason}") };
+                self.failure = Some((shown, Instant::now() + FAILURE_SHOWN));
+                if self.open == Some(chat) {
+                    let draft = self.composer.text().to_string();
+                    self.composer = Editor::new();
+                    self.composer.insert_text(&text);
+                    if !draft.is_empty() {
+                        self.composer.insert_text("\n");
+                        self.composer.insert_text(&draft);
+                    }
+                    self.focus = Focus::Composer;
+                } else {
+                    self.drafts.entry(chat).and_modify(|d| *d = format!("{text}\n{d}")).or_insert(text);
+                }
+            }
             Update::Page { id, page } => {
                 if id == "stars" {
                     self.stars = Some(page);
@@ -1094,6 +1276,7 @@ impl Store {
                     h.messages = msgs;
                     (h.gap_below, h.newer_loading) = (false, false);
                     self.find_unread(chat);
+                    cmds.extend(self.seek_older(chat));
                 }
                 PageHow::Older => {
                     let h = self.history.entry(chat).or_default();
@@ -1103,6 +1286,8 @@ impl Store {
                     let mut older: Vec<Message> = msgs.into_iter().filter(|m| m.sort < first).collect();
                     older.append(&mut h.messages);
                     h.messages = older;
+                    self.find_unread(chat);
+                    cmds.extend(self.seek_older(chat));
                 }
                 PageHow::Around => {
                     let h = self.history.entry(chat).or_default();
@@ -1126,6 +1311,9 @@ impl Store {
             },
             Update::Message(m) => self.message_in(m, &mut cmds),
             Update::Deleted { chat, ids } => {
+                for id in &ids {
+                    self.sending.remove(id);
+                }
                 for (id, h) in self.history.iter_mut() {
                     if chat.is_none_or(|c| c == *id) {
                         h.messages.retain(|m| !ids.contains(&m.id));
@@ -1179,6 +1367,11 @@ impl Store {
                 }
             }
             Update::Delivery { chat, ids, delivery } => {
+                if delivery != Delivery::Sending {
+                    for id in &ids {
+                        self.sending.remove(id);
+                    }
+                }
                 if let Some(h) = self.history.get_mut(&chat) {
                     for m in h.messages.iter_mut().filter(|m| ids.contains(&m.id) && m.delivery.is_none_or(|d| d < delivery)) {
                         m.delivery = Some(delivery);
@@ -1373,6 +1566,11 @@ impl Store {
         let Some(chat) = self.open else { return Vec::new() };
         let mut cmds = Vec::new();
         for id in ids {
+            let big = self.caps.image_up_to.zip(self.message(id).and_then(|m| m.attach.as_ref())).is_some_and(|(limit, a)| matches!(a.kind, Kind::Image | Kind::Sticker) && a.state == Transfer::NotLoaded && a.size <= limit);
+            if big && !self.caps.previews_fetched && self.wanted.insert((chat, id)) {
+                cmds.push(Command::Fetch { chat, msg: id, why: Why::View, urgent: false });
+                continue;
+            }
             if self.caps.previews_fetched && self.message(id).is_some_and(|m| m.attach.as_ref().is_some_and(|a| a.dims.is_some())) && self.wanted.insert((chat, id)) {
                 cmds.push(Command::Fetch { chat, msg: id, why: Why::Preview, urgent: false });
             }
@@ -1430,16 +1628,16 @@ impl Store {
     /// each asked for once: the chat's pinned message, the reactions to offer.
     pub fn want_extras(&mut self) -> Vec<Command> {
         let mut cmds = Vec::new();
-        if let Some(o) = self.open {
+        if let (Some(o), true) = (self.open, self.caps.pin_message) {
             if let std::collections::hash_map::Entry::Vacant(e) = self.pinned.entry(o) {
                 e.insert(None);
                 cmds.push(Command::Pinned(o));
             }
         }
-        if !self.list.is_empty() && !std::mem::replace(&mut self.reactions_asked, true) {
+        if self.caps.reactions_asked && !self.list.is_empty() && !std::mem::replace(&mut self.reactions_asked, true) {
             cmds.push(Command::Reactions);
         }
-        if !self.list.is_empty() && !std::mem::replace(&mut self.stars_asked, true) {
+        if !self.caps.pages.is_empty() && !self.list.is_empty() && !std::mem::replace(&mut self.stars_asked, true) {
             cmds.push(Command::Page("stars".into()));
         }
         cmds
@@ -1454,7 +1652,7 @@ impl Store {
     }
 
     /// What can be done to a message, in the menu's order.
-    pub fn acts(m: &Message) -> Vec<Act> {
+    pub fn acts(&self, m: &Message) -> Vec<Act> {
         let mut acts = Vec::new();
         if !m.body.links.is_empty() {
             acts.push(Act::OpenLink);
@@ -1462,14 +1660,17 @@ impl Store {
         if m.attach.as_ref().is_some_and(|a| matches!(a.kind, Kind::Voice | Kind::Audio)) {
             acts.push(Act::Play);
         }
-        if !m.service {
+        if !m.service && self.caps.reactions.is_some() {
             acts.push(Act::React);
         }
         if m.attach.as_ref().is_some_and(Attachment::is_file) {
             acts.extend([Act::Open, Act::Save, Act::Show, Act::CopyPath]);
         }
-        acts.extend([Act::Reply, Act::Forward]);
-        if m.from.mine && !m.service {
+        acts.push(Act::Reply);
+        if self.caps.forward {
+            acts.push(Act::Forward);
+        }
+        if m.from.mine && !m.service && self.caps.edit {
             acts.push(Act::Edit);
         }
         if !m.body.text.is_empty() {
@@ -1481,8 +1682,20 @@ impl Store {
         if !m.service {
             acts.push(Act::Select);
         }
-        acts.push(Act::Delete);
+        if self.caps.delete_me {
+            acts.push(Act::DeleteMe);
+            if m.from.mine && self.caps.delete_everyone {
+                acts.push(Act::RevokeAll);
+            }
+        } else if self.caps.delete_everyone && (m.from.mine || self.caps.delete_any) {
+            acts.push(Act::Delete);
+        }
         acts
+    }
+
+    /// The act the Delete key does: the service's only one, or the one for everyone.
+    fn delete_act(acts: &[Act]) -> Option<Act> {
+        acts.iter().copied().find(|a| matches!(a, Act::Delete | Act::RevokeAll)).or_else(|| acts.iter().copied().find(|a| *a == Act::DeleteMe))
     }
 
     fn set_reactions(&mut self, chat: ChatId, id: MsgId, reactions: Vec<crate::chatkit::model::Reaction>) {
@@ -1663,8 +1876,8 @@ impl Store {
     /// Opens the menu of message `id` at `at`.
     pub fn open_menu(&mut self, id: MsgId, at: (i32, i32)) {
         let Some(m) = self.message(id) else { return };
-        let mut acts = Store::acts(m);
-        if !m.service {
+        let mut acts = self.acts(m);
+        if !m.service && self.caps.pin_message {
             let before = acts.iter().position(|a| *a == Act::Reply).unwrap_or(0);
             acts.insert(before, self.pin_act(m));
         }
@@ -1817,10 +2030,10 @@ impl Store {
                 let Some(name) = m.attach.as_ref().filter(|a| a.is_file()).map(|a| if a.name.is_empty() { a.label() } else { a.name.clone() }) else { return Effects::default() };
                 return Effects { save: Some((m.chat, id, name)), ..Effects::default() };
             }
-            Act::Delete => {
+            Act::Delete | Act::DeleteMe | Act::RevokeAll => {
                 if self.confirm == Some(id) {
                     self.confirm = None;
-                    vec![Command::Delete { chat: m.chat, msgs: vec![id], scope: Scope::Everyone }]
+                    vec![Command::Delete { chat: m.chat, msgs: vec![id], scope: if act == Act::DeleteMe { Scope::Me } else { Scope::Everyone } }]
                 } else {
                     self.confirm = Some(id);
                     self.note = Some("Canc di nuovo per eliminare il messaggio".into());
@@ -1860,7 +2073,7 @@ impl Store {
             return self.chat_act(chat, act);
         }
         let armed = self.confirm == Some(id);
-        if act == Act::Delete && !armed {
+        if act.is_delete() && !armed {
             self.confirm = Some(id);
             return Effects::default();
         }
@@ -1911,8 +2124,10 @@ impl Store {
                 return r;
             }
         }
-        if sym == key::ESCAPE && self.menu.is_none() && self.cancel_copy() {
-            return Effects::default();
+        if sym == key::ESCAPE && self.menu.is_none() {
+            if let Some(cmds) = self.cancel_copy() {
+                return Effects { cmds, ..Effects::default() };
+            }
         }
         if sym == key::ESCAPE && self.menu.is_none() && self.sel.take().is_some() {
             return Effects::default();
@@ -2078,7 +2293,10 @@ impl Store {
                 (self.selected, self.focus, self.confirm) = (None, Focus::Composer, None);
                 Vec::new()
             }
-            (key::DELETE, _) => return self.act(id, Act::Delete),
+            (key::DELETE, _) => return match Store::delete_act(&self.acts(self.message(id).unwrap())) {
+                Some(a) => self.act(id, a),
+                None => Effects::default(),
+            },
             (0x20, _) if audio => return self.toggle_audio(id),
             (_, Some(0x63)) => return self.act(id, Act::Copy),
             (_, Some(0x72)) if !ctrl => return self.act(id, Act::Reply),
@@ -2170,6 +2388,12 @@ pub mod tests {
 
     use crate::chatkit::engine::Paging;
 
+    pub fn store() -> Store {
+        let mut s = Store::new();
+        s.caps = crate::tg::engine::caps();
+        s
+    }
+
     pub fn mid(n: i32) -> MsgId {
         MsgId::new(n.to_string())
     }
@@ -2225,7 +2449,7 @@ pub mod tests {
 
     #[test]
     fn audio_plays_after_its_download_and_goes_on_to_the_next() {
-        let mut c = Store::new();
+        let mut c = store();
         c.apply(Update::Chats(vec![chat(1, "Anna", 0)]));
         let a = c.list[0].id;
         c.open_chat(a);
@@ -2253,7 +2477,7 @@ pub mod tests {
 
     #[test]
     fn an_unsupported_file_goes_to_its_application() {
-        let mut c = Store::new();
+        let mut c = store();
         c.apply(Update::Chats(vec![chat(1, "Anna", 0)]));
         let a = c.list[0].id;
         c.open_chat(a);
@@ -2267,7 +2491,7 @@ pub mod tests {
 
     #[test]
     fn a_secret_chat_keeps_only_what_makes_sense_and_the_engine_adds_its_own() {
-        let mut c = Store::new();
+        let mut c = store();
         let mut secret = chat(2, "Bruno 🔒", 0);
         secret.secret = true;
         c.apply(Update::Chats(vec![chat(1, "Anna", 0), secret]));
@@ -2286,7 +2510,7 @@ pub mod tests {
 
     #[test]
     fn the_stars_page_asks_once_for_the_balance_and_again_when_opened() {
-        let mut c = Store::new();
+        let mut c = store();
         assert!(c.want_extras().is_empty());
         c.apply(Update::Chats(vec![chat(1, "Anna", 0)]));
         let stars = |x: &Command| matches!(x, Command::Page(p) if p == "stars");
@@ -2305,7 +2529,7 @@ pub mod tests {
 
     #[test]
     fn the_emoji_panel_opens_with_a_shortcut_and_inserts_into_the_composer() {
-        let mut c = Store::new();
+        let mut c = store();
         c.apply(Update::Chats(vec![chat(1, "Anna", 0)]));
         // No chat open: nothing to write to.
         c.key(0x2e, Some(0x2e), None, mods::CTRL);
@@ -2326,7 +2550,7 @@ pub mod tests {
 
     #[test]
     fn reacting_shows_at_once_and_the_same_emoji_takes_it_back() {
-        let mut c = Store::new();
+        let mut c = store();
         c.apply(Update::Chats(vec![chat(1, "Anna", 0)]));
         let a = c.list[0].id;
         c.open_chat(a);
@@ -2351,13 +2575,13 @@ pub mod tests {
 
     #[test]
     fn the_picker_takes_arrows_and_enter() {
-        let mut c = Store::new();
+        let mut c = store();
         c.apply(Update::Chats(vec![chat(1, "Anna", 0)]));
         let a = c.list[0].id;
         c.open_chat(a);
         c.apply(hist(a, vec![msg(a, 5, false, "ciao")]));
         c.open_menu(mid(5), (10, 10));
-        assert!(Store::acts(c.message(mid(5)).unwrap()).contains(&Act::React));
+        assert!(c.acts(c.message(mid(5)).unwrap()).contains(&Act::React));
         c.menu_act(mid(5), Act::React);
         assert!(c.picker.is_some() && c.menu.is_none());
         c.key(0xff53, None, None, 0);
@@ -2373,7 +2597,7 @@ pub mod tests {
 
     #[test]
     fn a_message_is_pinned_and_unpinned_and_the_bar_jumps_to_it() {
-        let mut c = Store::new();
+        let mut c = store();
         c.apply(Update::Chats(vec![chat(1, "Anna", 0)]));
         let a = c.list[0].id;
         c.open_chat(a);
@@ -2381,7 +2605,7 @@ pub mod tests {
         assert!(matches!(&cmds[..], [Command::Pinned(_), Command::Reactions, Command::Page(_)]));
         assert!(c.want_extras().is_empty());
         c.apply(hist(a, vec![msg(a, 5, false, "avviso"), msg(a, 6, false, "altro")]));
-        assert!(Store::acts(c.message(mid(5)).unwrap()).contains(&Act::React));
+        assert!(c.acts(c.message(mid(5)).unwrap()).contains(&Act::React));
         c.open_menu(mid(5), (0, 0));
         assert!(c.menu.as_ref().unwrap().acts.contains(&Act::PinMessage));
         assert!(matches!(&c.act(mid(5), Act::PinMessage).cmds[..], [Command::PinMessage { msg, on: true, .. }] if *msg == mid(5)));
@@ -2396,7 +2620,7 @@ pub mod tests {
 
     #[test]
     fn chats_are_pinned_muted_archived_and_marked_from_the_menu_or_the_keys() {
-        let mut c = Store::new();
+        let mut c = store();
         c.apply(Update::Chats(vec![chat(1, "Anna", 2), chat(2, "Bruno", 0), chat(3, "Carla", 0)]));
         let (a, b) = (c.list[0].id, c.list[1].id);
         assert_eq!(c.chat_acts(a), vec![Act::MarkRead, Act::Pin, Act::Mute, Act::Archive]);
@@ -2424,7 +2648,7 @@ pub mod tests {
 
     #[test]
     fn typing_shows_for_a_while_and_ends_with_a_message() {
-        let mut c = Store::new();
+        let mut c = store();
         let mut g = chat(1, "Famiglia", 0);
         g.kind = ChatKind::Group;
         c.apply(Update::Chats(vec![g, chat(2, "Anna", 0)]));
@@ -2458,7 +2682,7 @@ pub mod tests {
 
     #[test]
     fn our_typing_is_announced_every_few_seconds() {
-        let mut c = Store::new();
+        let mut c = store();
         c.apply(Update::Chats(vec![chat(1, "Anna", 0)]));
         let a = c.list[0].id;
         assert!(c.typing_ping().is_none());
@@ -2471,7 +2695,7 @@ pub mod tests {
 
     #[test]
     fn presence_and_read_marks_follow_updates() {
-        let mut c = Store::new();
+        let mut c = store();
         c.apply(Update::Chats(vec![chat(1, "Anna", 0)]));
         let a = c.list[0].id;
         c.apply(Update::Presence { chat: a, presence: Presence::Online });
@@ -2492,15 +2716,15 @@ pub mod tests {
 
     #[test]
     fn a_file_is_saved_under_its_name() {
-        let mut c = Store::new();
+        let mut c = store();
         c.apply(Update::Chats(vec![chat(1, "Anna", 0)]));
         let a = c.list[0].id;
         c.open_chat(a);
         let mut doc = msg(a, 9, false, "");
         doc.attach = Some({ let mut f = Attachment::new(Kind::File); (f.name, f.label) = ("relazione.pdf".into(), "relazione.pdf".into()); f });
         c.apply(hist(a, vec![doc, msg(a, 10, false, "solo testo")]));
-        assert!(Store::acts(c.message(mid(9)).unwrap()).contains(&Act::Save));
-        assert!(!Store::acts(c.message(mid(10)).unwrap()).contains(&Act::Save));
+        assert!(c.acts(c.message(mid(9)).unwrap()).contains(&Act::Save));
+        assert!(!c.acts(c.message(mid(10)).unwrap()).contains(&Act::Save));
         let r = c.act(mid(9), Act::Save);
         assert_eq!(r.save, Some((a, mid(9), "relazione.pdf".into())));
         assert!(c.act(mid(10), Act::Save).save.is_none());
@@ -2508,7 +2732,7 @@ pub mod tests {
 
     #[test]
     fn files_go_to_the_open_chat_with_the_text_as_caption() {
-        let mut c = Store::new();
+        let mut c = store();
         c.apply(Update::Chats(vec![chat(1, "Anna", 0)]));
         // No chat open: nowhere to send.
         assert!(c.send_files(vec!["/etc/hostname".into()]).is_empty());
@@ -2533,7 +2757,7 @@ pub mod tests {
 
     #[test]
     fn the_button_sends_text_else_records_a_voice_message() {
-        let mut c = Store::new();
+        let mut c = store();
         c.apply(Update::Chats(vec![chat(1, "Anna", 0)]));
         let a = c.list[0].id;
         c.open_chat(a);
@@ -2556,7 +2780,7 @@ pub mod tests {
 
     #[test]
     fn opening_loads_once_and_reads_nothing_yet() {
-        let mut c = Store::new();
+        let mut c = store();
         c.active = true;
         assert!(c.apply(Update::Chats(vec![chat(1, "Anna", 2), chat(2, "Bruno", 0)])).is_empty());
         assert_eq!(c.open, None);
@@ -2571,7 +2795,7 @@ pub mod tests {
 
     /// Ids 1..=n from others, 16 pixels a row; the unread ones counted from the end.
     fn conversation(unread: i32, read_inbox: i32) -> (Store, ChatId) {
-        let mut c = Store::new();
+        let mut c = store();
         let mut anna = chat(1, "Anna", unread);
         anna.read_upto = Some(read_inbox as i64);
         c.apply(Update::Chats(vec![anna]));
@@ -2724,7 +2948,7 @@ pub mod tests {
 
     #[test]
     fn new_messages_reorder_and_count() {
-        let mut c = Store::new();
+        let mut c = store();
         c.apply(Update::Chats(vec![chat(1, "Anna", 0), chat(2, "Bruno", 0)]));
         c.open_chat(c.list[0].id);
         let b = c.list[1].id;
@@ -2739,7 +2963,7 @@ pub mod tests {
 
     #[test]
     fn send_reply_edit() {
-        let mut c = Store::new();
+        let mut c = store();
         c.apply(Update::Chats(vec![chat(1, "Anna", 0)]));
         c.open_chat(c.list[0].id);
         let a = c.list[0].id;
@@ -2763,7 +2987,7 @@ pub mod tests {
 
     #[test]
     fn filter_and_forward() {
-        let mut c = Store::new();
+        let mut c = store();
         c.apply(Update::Chats(vec![chat(1, "Anna", 0), chat(2, "Bruno", 0)]));
         c.open_chat(c.list[0].id);
         let (a, b) = (c.list[0].id, c.list[1].id);
@@ -2780,7 +3004,7 @@ pub mod tests {
 
     #[test]
     fn list_search_with_a_chat_open() {
-        let mut c = Store::new();
+        let mut c = store();
         c.apply(Update::Chats(vec![chat(1, "Anna", 0), chat(2, "Bruno", 0), chat(3, "Brando", 0)]));
         c.open_chat(c.list[0].id);
         let (a, b) = (c.list[0].id, c.list[2].id);
@@ -2811,7 +3035,7 @@ pub mod tests {
 
     #[test]
     fn sticker_panel_asks_lazily_and_sends() {
-        let mut c = Store::new();
+        let mut c = store();
         c.apply(Update::Chats(vec![chat(1, "Anna", 0)]));
         assert!(c.toggle_stickers().is_empty());
         c.open_chat(c.list[0].id);
@@ -2841,7 +3065,7 @@ pub mod tests {
 
     #[test]
     fn selecting_text_across_messages_and_copying_it() {
-        let mut c = Store::new();
+        let mut c = store();
         c.apply(Update::Chats(vec![chat(1, "Anna", 0)]));
         c.open_chat(c.list[0].id);
         let a = c.list[0].id;
@@ -2876,7 +3100,7 @@ pub mod tests {
             std::fs::write(&p, b"x").unwrap();
             p
         };
-        let mut c = Store::new();
+        let mut c = store();
         c.apply(Update::Chats(vec![chat(1, "Anna", 0)]));
         c.open_chat(c.list[0].id);
         let a = c.list[0].id;
@@ -2925,14 +3149,14 @@ pub mod tests {
 
     #[test]
     fn file_actions_download_and_follow() {
-        let mut c = Store::new();
+        let mut c = store();
         c.apply(Update::Chats(vec![chat(1, "Anna", 0)]));
         c.open_chat(c.list[0].id);
         let a = c.list[0].id;
         let mut m = msg(a, 9, false, "");
         m.attach = Some({ let mut f = Attachment::new(Kind::File); (f.name, f.label) = ("relazione.pdf".into(), "relazione.pdf".into()); f });
         c.apply(hist(a, vec![m]));
-        let acts = Store::acts(c.message(mid(9)).unwrap());
+        let acts = c.acts(c.message(mid(9)).unwrap());
         assert!(acts.contains(&Act::Show) && acts.contains(&Act::CopyPath) && !acts.contains(&Act::CopyImage) && !acts.contains(&Act::Copy));
         let r = c.act(mid(9), Act::Show);
         assert!(matches!(&r.cmds[..], [Command::Fetch { msg, .. }] if *msg == mid(9)) && c.note.is_some());
@@ -2941,7 +3165,7 @@ pub mod tests {
 
     #[test]
     fn the_view_keeps_still_unless_it_is_at_the_bottom() {
-        let mut c = Store::new();
+        let mut c = store();
         c.apply(Update::Chats(vec![chat(1, "Anna", 0)]));
         c.open_chat(c.list[0].id);
         let a = c.list[0].id;
@@ -2971,7 +3195,7 @@ pub mod tests {
 
     #[test]
     fn page_keys_glide_and_whole_row_assignments_jump() {
-        let mut c = Store::new();
+        let mut c = store();
         c.row_px = 16;
         c.msgs.set_max(1000.0);
         c.scroll_by(10);
@@ -2987,7 +3211,7 @@ pub mod tests {
 
     #[test]
     fn menu_and_notices() {
-        let mut c = Store::new();
+        let mut c = store();
         c.apply(Update::Chats(vec![chat(1, "Anna", 0), chat(2, "Bruno", 0)]));
         c.open_chat(c.list[0].id);
         let (a, b) = (c.list[0].id, c.list[1].id);
@@ -3016,7 +3240,7 @@ pub mod tests {
 
     #[test]
     fn folders_and_escape() {
-        let mut c = Store::new();
+        let mut c = store();
         let mut list = vec![chat(1, "Anna", 0), chat(2, "Gruppo", 1), chat(3, "Vecchia", 0), chat(4, "Bruno", 0)];
         list[1].kind = ChatKind::Group;
         list[2].archived = true;
@@ -3047,7 +3271,7 @@ pub mod tests {
 
     #[test]
     fn older_pages_go_before() {
-        let mut c = Store::new();
+        let mut c = store();
         c.apply(Update::Chats(vec![chat(1, "Anna", 0)]));
         c.open_chat(c.list[0].id);
         let a = c.list[0].id;

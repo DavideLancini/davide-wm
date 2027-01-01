@@ -157,7 +157,7 @@ impl<E: Engine> ChatBus<E> {
         let id = m.body.first().and_then(Value::as_u32);
         let key = self.shown.iter().find(|(_, v)| Some(**v) == id).map(|(k, _)| *k);
         if m.is_call(Self::name(), "Open") {
-            c.request(Open);
+            c.request(Open { window: true });
             send(&mut self.bus, m.reply(Vec::new()));
         } else if let Some(serial) = m.reply_serial {
             if let (Some(key), Some(id)) = (self.sent.remove(&serial), id.filter(|_| m.kind == dbus::METHOD_RETURN)) {

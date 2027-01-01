@@ -214,10 +214,11 @@ fn thousands(n: i64) -> String {
     if n < 0 { format!("-{s}") } else { s }
 }
 
-fn caps() -> Caps {
+pub fn caps() -> Caps {
     Caps {
         edit: true,
         delete_everyone: true,
+        delete_any: true,
         forward: true,
         reactions: Some(Vec::new()),
         reactions_asked: true,
@@ -232,6 +233,7 @@ fn caps() -> Caps {
         avatars: AvatarKind::Lazy,
         previews_fetched: true,
         folders: true,
+        maintenance: vec![('l', "logout")],
         pages: vec![PageDef { id: "stars", title: "Stelle di Telegram", short: "Stelle", icon: '\u{f005}' }],
         ..Caps::default()
     }
@@ -417,6 +419,7 @@ impl TgEngine {
             Command::Reactions => vec![Cmd::ReactionList],
             Command::Page(_) => vec![Cmd::Stars],
             Command::LogOut => vec![Cmd::LogOut],
+            Command::Custom { id: "logout", .. } => vec![Cmd::LogOut],
             Command::Custom { id: "secret-start", target: Some(Target::Chat(c)) } => one(p(&c).map(|user| Cmd::SecretStart { user, name: self.names.get(&user).cloned().unwrap_or_default() })),
             Command::Custom { id: "secret-close", target: Some(Target::Chat(c)) } => one(p(&c).map(Cmd::SecretClose)),
             Command::Custom { id: "login-back", .. } => match self.login {

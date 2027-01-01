@@ -111,12 +111,13 @@ pub enum Session {
     Login(LoginStep),
     /// A code to scan from the phone.
     Qr(String),
-    Paired,
+    /// A screen of lines in place of the chats (paired, stopped, logged out): with
+    /// `restart`, Enter asks the engine for a new connection.
+    Screen { lines: Vec<String>, restart: bool },
     Ready { name: String },
+    /// Chats are shown, the connection is down.
     Offline,
     LoggedOut,
-    /// The connection ended; Enter starts again.
-    Stopped,
 }
 
 /// What holds the engine back or is wrong, as the indicator says it.
@@ -199,6 +200,12 @@ pub struct Caps {
     /// A message still sending after this long is shown as slow.
     pub slow_send: Duration,
     pub folders: bool,
+    /// The window looks for the first unread message by asking older pages.
+    pub seek_unread: bool,
+    /// Anyone's message can be deleted for everyone, not only ours.
+    pub delete_any: bool,
+    /// The line at the top of a chat that holds all there is (text, action), when the engine can get more.
+    pub top_line: Option<(&'static str, &'static str)>,
     pub pages: Vec<PageDef>,
     /// Keys of the engine's own: (Ctrl+Shift+letter, id).
     pub maintenance: Vec<(char, &'static str)>,
@@ -208,7 +215,7 @@ pub struct Caps {
 
 impl Default for Caps {
     fn default() -> Caps {
-        Caps { edit: false, delete_everyone: false, delete_me: false, forward: false, reactions: None, reactions_asked: false, pin_message: false, search: SearchKind::None, stickers: StickerKind::None, voice: false, attach: false, mark_unread: false, archive: false, typing_out: false, avatars: AvatarKind::None, previews_fetched: false, image_up_to: None, slow_send: Duration::from_secs(3), folders: false, pages: Vec::new(), maintenance: Vec::new(), background: true }
+        Caps { edit: false, delete_everyone: false, delete_me: false, forward: false, reactions: None, reactions_asked: false, pin_message: false, search: SearchKind::None, stickers: StickerKind::None, voice: false, attach: false, mark_unread: false, archive: false, typing_out: false, avatars: AvatarKind::None, previews_fetched: false, image_up_to: None, slow_send: Duration::from_secs(3), folders: false, seek_unread: false, delete_any: false, top_line: None, pages: Vec::new(), maintenance: Vec::new(), background: true }
     }
 }
 
@@ -292,6 +299,10 @@ pub trait Engine: Sized + 'static {
     /// The answer to a login field; an error is shown under it.
     fn login_submit(&mut self, _step: &LoginStep, _text: &str) -> Result<(), String> {
         Ok(())
+    }
+    /// When the engine wants `poll` again without news (a timeout of its own).
+    fn tick_due(&self) -> Option<std::time::Duration> {
+        None
     }
     /// What the engine adds to the menu of `target`.
     fn extra_acts(&self, _target: &Target) -> Vec<ExtraAct> {

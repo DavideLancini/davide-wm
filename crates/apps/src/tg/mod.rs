@@ -196,7 +196,7 @@ pub(crate) mod tests {
         let mut s = State::default();
         let mut gpu = render::Renderer::new("/dev/dri/renderD128").ok();
         let mut shapes = ui::Shapes::new();
-        a.request(Open);
+        a.request(Open { window: true });
         let surface = a.app.windows[0].surface;
         a.app.set_pending(a.app.windows[0].toplevel(), (1100, 760));
         a.chat_configure(&mut s, 0, 1);
@@ -356,7 +356,7 @@ pub(crate) mod tests {
         let mut a = Client::with_stream(ours, Tg::default()).unwrap();
         (a.compositor, a.wm_base, a.shm) = (100, 101, 102);
         let mut s = State::default();
-        a.request(Open);
+        a.request(Open { window: true });
         let surface = a.app.windows[0].surface;
         a.app.set_pending(a.app.windows[0].toplevel(), (1100, 760));
         a.chat_configure(&mut s, 0, 1);

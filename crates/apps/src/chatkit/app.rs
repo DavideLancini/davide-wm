@@ -61,8 +61,10 @@ pub enum Want {
     Save { chat: ChatId, id: MsgId, name: String },
 }
 
-/// The chat window, asked for.
-pub struct Open;
+/// The chat window, asked for, or only the connection (the start of the session).
+pub struct Open {
+    pub window: bool,
+}
 
 pub struct ChatApp<E: Engine> {
     pub windows: Vec<Window>,
@@ -159,11 +161,15 @@ impl<E: Engine> Program for ChatApp<E> {
 
     /// A window is open, or the account stays connected.
     fn busy(&self) -> bool {
-        !self.windows.is_empty() || (self.engine.running() && self.ready())
+        !self.windows.is_empty() || (self.engine.running() && matches!(self.step, Session::Ready { .. } | Session::Offline | Session::Starting | Session::Screen { restart: false, .. }))
     }
 
-    fn request(c: &mut Client<ChatApp<E>>, _: Open) {
-        c.open_chat_window();
+    fn request(c: &mut Client<ChatApp<E>>, open: Open) {
+        if open.window {
+            c.open_chat_window();
+        } else {
+            c.chat_connect();
+        }
     }
 
     /// The folder tab and the open chat.
@@ -243,6 +249,9 @@ impl<E: Engine> Program for ChatApp<E> {
         if self.chats.read_waiting() {
             return Some(Duration::from_millis(250));
         }
+        if self.chats.timed() || self.engine.tick_due().is_some() {
+            return Some(Duration::from_millis(250));
+        }
         (!self.chats.typing.is_empty()).then_some(Duration::from_secs(1))
     }
 
@@ -252,6 +261,13 @@ impl<E: Engine> Program for ChatApp<E> {
         }
         for cmd in c.app.chats.flush_read(Instant::now()) {
             c.chat_send(cmd);
+        }
+        c.app.chats.expire(Instant::now());
+        if c.app.engine.tick_due().is_some() {
+            c.chat_ready(s);
+        }
+        if c.app.chats.timed() && !c.app.windows.is_empty() {
+            c.chat_damage(s, 0);
         }
         if c.app.chats.expire_typing(Instant::now()) && !c.app.windows.is_empty() {
             c.chat_damage(s, 0);
@@ -300,12 +316,12 @@ impl<E: Engine> Program for ChatApp<E> {
 
 impl<E: Engine> ChatApp<E> {
     pub(crate) fn ready(&self) -> bool {
-        matches!(self.step, Session::Ready { .. })
+        matches!(self.step, Session::Ready { .. } | Session::Offline)
     }
 
     pub(crate) fn editor(&mut self) -> &mut Editor {
         match self.step {
-            Session::Ready { .. } => self.chats.editor(),
+            Session::Ready { .. } | Session::Offline => self.chats.editor(),
             _ => &mut self.field,
         }
     }
@@ -318,6 +334,7 @@ impl<E: Engine> ChatApp<E> {
         if matches!(step, Session::Ready { .. }) {
             self.error = None;
         }
+        self.chats.offline = step == Session::Offline;
         self.step = step;
     }
 
@@ -339,6 +356,14 @@ impl<E: Engine> ChatApp<E> {
 }
 
 impl<E: Engine> Client<ChatApp<E>> {
+    /// The connection, with no window: started if it is not running.
+    pub fn chat_connect(&mut self) {
+        if !self.app.engine.running() {
+            self.app.error = self.app.engine.start().err().map(|e| format!("non parte: {e}"));
+            self.app.step = Session::Starting;
+        }
+    }
+
     /// The chat window; there is only ever one.
     pub fn open_chat_window(&mut self) {
         if !self.app.windows.is_empty() {
@@ -537,7 +562,7 @@ impl<E: Engine> Client<ChatApp<E>> {
         let t = &mut self.app;
         match e {
             Update::Session(step) => {
-                if let (Session::Ready { .. }, false) = (&step, t.ready()) {
+                if let (Session::Ready { .. } | Session::Offline, false) = (&step, t.ready()) {
                     let active = t.chats.active;
                     t.chats = t.fresh_store();
                     t.chats.active = active;
@@ -549,6 +574,16 @@ impl<E: Engine> Client<ChatApp<E>> {
                 t.error = Some(e);
                 if let Some(r) = copy {
                     self.chat_react(0, r);
+                }
+            }
+            Update::Transfer { chat, msg, state: Transfer::Failed(reason) } => {
+                t.chats.follow.remove(&(chat, msg));
+                t.chats.note = None;
+                if let Some(r) = t.chats.copy_progress(Some((chat, msg)), Err(reason.clone())) {
+                    return self.chat_react(0, r);
+                }
+                if reason != "annullato" {
+                    t.chats.failure = Some((reason, Instant::now() + store::FAILURE_SHOWN));
                 }
             }
             Update::Transfer { chat, msg, state: Transfer::Ready(path) } => {
@@ -565,7 +600,8 @@ impl<E: Engine> Client<ChatApp<E>> {
                 }
                 t.chats.note = None;
                 let shown = quote(&path.to_string_lossy());
-                match follow.unwrap_or(store::Follow::Open) {
+                let Some(follow) = follow else { return };
+                match follow {
                     store::Follow::Open => self.spawn(&format!("xdg-open {shown}")),
                     store::Follow::Show => self.spawn(&format!("davide-wm msg files {shown}")),
                     store::Follow::CopyPath => {
@@ -618,7 +654,7 @@ impl<E: Engine> Client<ChatApp<E>> {
     /// A notification was clicked: its chat, in the window.
     pub fn chat_notice(&mut self, s: &mut State, key: u64) {
         let Some(&chat) = self.app.notified.get(key as usize) else { return };
-        self.request(Open);
+        self.request(Open { window: true });
         let c = &mut self.app.chats;
         (c.focus, c.selected, c.menu) = (Focus::Composer, None, None);
         for cmd in c.open_chat(chat) {
@@ -810,11 +846,21 @@ impl<E: Engine> Client<ChatApp<E>> {
             return self.chat_disconnect();
         }
         let t = &mut self.app;
-        if t.ready() {
-            if ctrl && m & mods::SHIFT != 0 && base == Some(0x6c) {
-                self.chat_send(Command::LogOut);
+        if ctrl && m & mods::SHIFT != 0 {
+            if let Some((_, id)) = t.chats.caps.maintenance.iter().find(|(ch, _)| base == Some(*ch as u32)) {
+                let id = *id;
+                self.chat_send(Command::Custom { id, target: None });
                 return;
             }
+        }
+        if let (Session::Screen { restart: true, .. }, true) = (&t.step, matches!(sym, key::RETURN | key::KP_ENTER)) {
+            // Asked for by the person, once: a new connection.
+            t.engine.stop();
+            t.step = Session::Starting;
+            t.error = t.engine.start().err().map(|e| format!("non parte: {e}"));
+            return self.chat_damage(s, i);
+        }
+        if t.ready() {
             t.error = None;
             let r = t.chats.key(sym, base, text, m);
             if r.unhandled {
@@ -1050,6 +1096,19 @@ impl<E: Engine> Client<ChatApp<E>> {
         self.chat_damage(s, i);
     }
 
+    /// Whether (x, y) is on the line at the top of the chat.
+    fn chat_top_at(&self, i: usize, x: f64, y: f64) -> bool {
+        let cell @ (cw, ch) = self.cell();
+        let l = self.chat_layout(i);
+        let c = &self.app.chats;
+        if !draw::contains(l.view, x, y) || c.top_line().is_none() {
+            return false;
+        }
+        let rows = draw::rows(c, (l.view.2 / cw).max(1) as usize, cell);
+        let pos = draw::scroll_offset(c, rows.len(), l.view.3, ch);
+        draw::row_at(rows.len(), pos, l.view, ch, y, false).is_some_and(|k| rows[k].top)
+    }
+
     /// The message under (x, y) in the view, and its row there.
     fn chat_message_at(&self, i: usize, x: f64, y: f64) -> Option<(MsgId, draw::Row)> {
         let cell @ (cw, ch) = self.cell();
@@ -1151,6 +1210,12 @@ impl<E: Engine> Client<ChatApp<E>> {
             return true;
         }
         if draw::contains(l.view, x, y) {
+            if self.chat_top_at(i, x, y) {
+                if let Some((_, Some(id))) = self.app.chats.top_line() {
+                    self.chat_send(Command::Custom { id, target: None });
+                }
+                return true;
+            }
             let pos = self.chat_text_pos(i, x, y);
             if let Some((id, row)) = self.chat_message_at(i, x, y) {
                 let col = ((x - l.view.0 as f64) / cw as f64).max(0.0) as usize;
@@ -1171,10 +1236,14 @@ impl<E: Engine> Client<ChatApp<E>> {
                     self.chat_react(i, r);
                     return true;
                 }
+                if row.top {
+                    return true;
+                }
                 let url = col.checked_sub(row.indent).and_then(|col| row.link_at(col)).and_then(|k| c.message(id)?.body.links.get(k)).map(|a| a.url.clone());
                 let r = match (url, row.picture) {
                     (Some(url), _) => Effects { open: Some(url), ..Effects::default() },
                     (None, Some(_)) => c.act(id, store::Act::Open),
+                    (None, None) if row.file => c.act(id, store::Act::Open),
                     _ => {
                         (c.selected, c.focus, c.confirm) = (Some(id), Focus::Messages, None);
                         if let Some(at) = pos.filter(|_| row.text.is_some()) {
@@ -1382,6 +1451,11 @@ impl<E: Engine> Client<ChatApp<E>> {
         if t.ready() {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
             return draw::draw(c, g, &t.chats, size, t.error.as_deref(), focused, now);
+        }
+        match &t.step {
+            Session::Qr(code) => return super::draw::login::pairing(c, g, code, E::SKIN.pairing, size),
+            Session::Screen { lines, .. } => return super::draw::login::say(c, g, lines, size),
+            _ => {}
         }
         let (x, y, fw, fh) = login;
         let room = (fw / g.cell.0.max(1)) as usize;

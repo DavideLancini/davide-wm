@@ -10,7 +10,7 @@ use super::draw::parts::{self, audio_geometry, AudioView, EntryView};
 pub use super::draw::parts::Chip;
 use super::model::*;
 use super::skin::ChatColours;
-use super::store::{Act, Focus, Menu, PlayState, Store};
+use super::store::{Act, Focus, Level, Menu, PlayState, Store};
 use crate::canvas::{corner, Canvas, Color};
 use crate::glyphs::Glyphs;
 use crate::textedit::{cells, wrap};
@@ -26,6 +26,11 @@ const AUDIO_COLS: usize = sc(30) as usize;
 
 // Font Awesome glyphs of the Nerd Font.
 const ARROW_DOWN: char = '\u{f078}';
+/// Font Awesome's warning triangle, by the search field when something is held
+/// back or wrong.
+const WARN: char = '\u{f071}';
+/// A limit of ours, as opposed to `theme::ERROR`.
+const LIMIT: Color = theme::rgb(0xf0a030);
 const STICKER_ICON: char = '\u{f249}';
 const STAR: char = '\u{f005}';
 
@@ -230,6 +235,10 @@ pub struct Bubble {
 /// A row of the message view: the message it belongs to, its pieces.
 pub struct Row {
     pub msg: Option<MsgId>,
+    /// The line at the top of the chat that asks the engine for more.
+    pub top: bool,
+    /// The row of an attachment's label: a click opens the file.
+    pub file: bool,
     /// Cells from the view's left edge to the text.
     pub indent: usize,
     pub pieces: Vec<(String, Look)>,
@@ -253,7 +262,7 @@ pub struct Row {
 
 impl Row {
     fn new(msg: Option<MsgId>, indent: usize, pieces: Vec<(String, Look)>) -> Row {
-        Row { msg, indent, pieces, picture: None, bubble: None, stamp: None, quote: false, avatar: None, audio: false, chips: Vec::new(), span: None, text: None }
+        Row { msg, top: false, file: false, indent, pieces, picture: None, bubble: None, stamp: None, quote: false, avatar: None, audio: false, chips: Vec::new(), span: None, text: None }
     }
 
     /// The byte of the message's text at `col` cells from the row's indent:
@@ -444,6 +453,10 @@ fn person(id: Option<PersonId>, name: &str) -> Color {
     parts::person_colour(n)
 }
 
+fn level_colour(level: Level) -> Color {
+    if level == Level::Limit { LIMIT } else { theme::ERROR }
+}
+
 /// A centred row on a pill: a day or a service message.
 fn pill(cols: usize, id: Option<MsgId>, text: String) -> Row {
     let w = cells(&text).min(cols.saturating_sub(2));
@@ -467,6 +480,14 @@ pub fn rows(c: &Store, cols: usize, (cw, ch): (i32, i32)) -> Vec<Row> {
     let maxw = cols.saturating_sub(gutter + 3).clamp(8, sc(BUBBLE_COLS as i32) as usize);
     let mut day = None;
     let mut prev: Option<&Message> = None;
+    if let Some((text, _)) = c.top_line() {
+        let w = cells(&text).min(cols.saturating_sub(2));
+        let left = cols.saturating_sub(w + 2) / 2;
+        let mut r = Row::new(None, left + 1, vec![(clip(&text, w), Look::bold(k.accent))]);
+        r.bubble = Some(Bubble { left, width: w + 2, kind: BubbleKind::Pill, top: true, bottom: true });
+        r.top = true;
+        rows.push(r);
+    }
     for m in c.shown() {
         let (y, mo, d, _, _) = local(m.time);
         if day != Some((y, mo, d)) {
@@ -527,7 +548,9 @@ pub fn rows(c: &Store, cols: usize, (cw, ch): (i32, i32)) -> Vec<Row> {
             body.push(r);
         }
         if let Some(media) = att.map(Attachment::label).filter(|x| !is_audio && !is_video && (picture.is_none() || x.as_str() != "foto")) {
-            body.push(Row::new(id, 0, vec![(clip(&format!("[{media}]"), maxw), Look::plain(theme::CODE))]));
+            let mut r = Row::new(id, 0, vec![(clip(&format!("[{media}]"), maxw), Look::plain(theme::CODE))]);
+            r.file = att.is_some_and(Attachment::is_file);
+            body.push(r);
         }
         if let (Some(p), true) = (picture, is_sticker) {
             // A sticker stands on its own, with no bubble and no time.
@@ -759,7 +782,15 @@ pub fn draw(c: &mut Canvas, g: &mut Glyphs, chats: &Store, size: (i32, i32), err
         let balance = chats.stars.as_ref().map_or_else(|| "Stelle".to_string(), |p| p.figure.clone());
         g.draw_text(c, (r.0 + 6 + ch, r.1 + (r.3 - ch) / 2), &balance, ((r.2 - ch - 12) / cw).max(1) as usize, if chats.stars_open { theme::FG } else { theme::DIM }, chats.stars_open);
     }
-    chats.filter.draw_round(c, g, l.filter, focused && chats.focus == Focus::Filter, if chats.forward.is_some() { "inoltra a…" } else { "cerca una chat…" });
+    let alert = error.map(|e| (Level::Fault, e.to_string())).or_else(|| chats.indicator(std::time::Instant::now()));
+    chats.filter.draw_round_in(c, g, l.filter, focused && chats.focus == Focus::Filter, if chats.forward.is_some() { "inoltra a…" } else { "cerca una chat…" }, chats.skin.colours.accent);
+    if let Some((level, _)) = &alert {
+        // The state of the connection, at the field's end; the header says it in words.
+        let f = l.filter;
+        let d = f.3 - 4;
+        c.fill(f.0 + f.2 - d - 4, f.1 + 2, d + 2, d, theme::FIELD);
+        glyph(c, g, WARN, (f.0 + f.2 - d - 3, f.1 + 2, d), d * 3 / 4, level_colour(*level));
+    }
     let shown = chats.visible();
     let list_pos = (chats.list_px().round() as i32).clamp(0, (shown.len() as i32 * l.entry_h - l.list.3).max(0));
     let first_entry = (list_pos / l.entry_h) as usize;
@@ -807,9 +838,10 @@ pub fn draw(c: &mut Canvas, g: &mut Glyphs, chats: &Store, size: (i32, i32), err
     };
     let typing = chats.open.and_then(|o| chats.typing_line(o));
     let status = open_chat.map_or_else(String::new, |c| about(c, now));
-    let (line, color) = match (error, &chats.note) {
-        (Some(e), _) => (e.to_string(), theme::ERROR),
+    let (line, color) = match (&alert, &chats.note) {
+        (Some((level, text)), _) => (text.clone(), level_colour(*level)),
         (None, Some(n)) => (n.clone(), theme::FG),
+        _ if chats.queue_line().is_some() => (chats.queue_line().unwrap_or_default(), theme::DIM),
         _ if !hint.is_empty() => (hint.to_string(), theme::DIM),
         _ => match typing {
             Some(t) => (t, chats.skin.colours.accent),
@@ -827,7 +859,7 @@ pub fn draw(c: &mut Canvas, g: &mut Glyphs, chats: &Store, size: (i32, i32), err
         g.draw_text(c, (r.0 + PAD + 14 + ch, r.1 + 5), &clip(&pin.preview(), room), usize::MAX, theme::FG, false);
     }
     if let Some(f) = l.search {
-        chats.find.draw_round(c, g, f, focused, "cerca nella chat…");
+        chats.find.draw_round_in(c, g, f, focused, "cerca nella chat…", chats.skin.colours.accent);
     }
 
     let (vx, vy, vw, vh) = l.view;
@@ -885,7 +917,7 @@ pub fn draw(c: &mut Canvas, g: &mut Glyphs, chats: &Store, size: (i32, i32), err
             let top = y - b.band * ch + 2;
             let video = chats.message(id).and_then(|m| m.attach.as_ref()).filter(|a| matches!(a.kind, Kind::Video | Kind::Gif)).map(|a| (a.seconds, a.kind == Kind::Gif));
             let band = (x, y.max(vy), b.size.0, (y + ch).min(vy + vh) - y.max(vy));
-            match chats.open.and_then(|o| chats.pictures.get(&(o, id))) {
+            match chats.open.and_then(|o| chats.pictures.get(&(o, id))).or_else(|| chats.message(id).and_then(|m| m.attach.as_ref()?.preview.as_ref())) {
                 Some(img) => c.image_in(x, top, b.size.0, b.size.1, &img.0, band),
                 None => {
                     let (bx, by, bw, bh) = band;
@@ -958,7 +990,7 @@ pub fn draw(c: &mut Canvas, g: &mut Glyphs, chats: &Store, size: (i32, i32), err
     let placeholder = if chats.open.is_some() { "Scrivi un messaggio… (Invio invia, Maiusc+Invio a capo)" } else { "" };
     match &chats.recording {
         Some(rec) => parts::recording(c, g, &chats.skin.colours, &clock(rec.secs), &rec.levels, l.composer, l.cancel),
-        None => chats.composer.draw_round(c, g, l.composer, composer_focus, placeholder),
+        None => chats.composer.draw_round_in(c, g, l.composer, composer_focus, placeholder, chats.skin.colours.accent),
     }
     parts::action(c, g, &chats.skin.colours, l.action, chats.recording.is_some() || !chats.composer.text().trim().is_empty());
     if chats.recording.is_none() {
@@ -1000,12 +1032,12 @@ pub fn draw(c: &mut Canvas, g: &mut Glyphs, chats: &Store, size: (i32, i32), err
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chatkit::store::tests::{chat, mid, msg};
+    use crate::chatkit::store::tests::{chat, mid, msg, store};
     use crate::chatkit::engine::{PageHow, Paging, Update};
 
     #[test]
     fn rows_group_by_day_and_wrap() {
-        let mut c = Store::new();
+        let mut c = store();
         c.apply(Update::Chats(vec![chat(1, "Anna", 0)]));
         let a = c.list[0].id;
         c.open_chat(a);
@@ -1027,7 +1059,7 @@ mod tests {
 
     #[test]
     fn a_sticker_has_no_bubble_and_sits_on_its_side() {
-        let mut c = Store::new();
+        let mut c = store();
         c.apply(Update::Chats(vec![chat(1, "Anna", 0)]));
         let a = c.list[0].id;
         c.open_chat(a);
@@ -1049,7 +1081,7 @@ mod tests {
 
     #[test]
     fn reactions_are_chips_that_wrap_and_can_be_hit() {
-        let mut c = Store::new();
+        let mut c = store();
         c.apply(Update::Chats(vec![chat(1, "Anna", 0)]));
         let a = c.list[0].id;
         c.open_chat(a);
@@ -1069,7 +1101,7 @@ mod tests {
 
     #[test]
     fn our_messages_carry_one_check_or_two() {
-        let mut c = Store::new();
+        let mut c = store();
         c.apply(Update::Chats(vec![chat(1, "Anna", 0)]));
         let a = c.list[0].id;
         c.open_chat(a);
@@ -1098,7 +1130,7 @@ mod tests {
 
     #[test]
     fn a_run_of_messages_shares_a_gap_and_a_name() {
-        let mut c = Store::new();
+        let mut c = store();
         let mut g = chat(1, "Famiglia", 0);
         g.kind = ChatKind::Group;
         c.apply(Update::Chats(vec![g]));

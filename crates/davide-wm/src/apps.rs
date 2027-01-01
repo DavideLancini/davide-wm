@@ -214,7 +214,7 @@ impl Apps {
 
     /// Starts tg if it is not running, and asks it for its window.
     pub fn open_tg(&mut self, s: &mut State) -> io::Result<()> {
-        self.tg(s)?.host.client.request(Open);
+        self.tg(s)?.host.client.request(Open { window: true });
         Ok(())
     }
 
