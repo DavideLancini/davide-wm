@@ -8,3 +8,5 @@ pub mod model;
 pub mod skin;
 #[cfg(test)]
 pub mod testing;
+pub mod draw;
+pub mod emojis;

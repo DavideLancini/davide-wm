@@ -138,30 +138,7 @@ pub struct Picker {
     pub hover: usize,
 }
 
-/// Reactions in a row of the picker.
-pub const PICKER_COLS: usize = 8;
-/// Emoji in a row of the composer's panel.
-pub const EMOJI_COLS: usize = 10;
-
-/// The composer's emoji panel: a category and the emoji under the pointer.
-pub struct EmojiPanel {
-    pub tab: usize,
-    pub hover: usize,
-}
-
-/// Stickers in a row of the sticker panel, and rows on screen.
-pub const STICKER_COLS: usize = 4;
-pub const STICKER_ROWS: usize = 4;
-
-/// The composer's sticker panel: the pack shown (an index of `packs`), the
-/// sticker under the pointer, how far the grid and the list of packs are
-/// scrolled.
-pub struct StickerPanel {
-    pub pack: usize,
-    pub hover: usize,
-    pub scroll: usize,
-    pub list_top: usize,
-}
+pub use crate::chatkit::draw::panels::{EmojiPanel, StickerPanel, PICKER_COLS, STICKER_COLS, STICKER_ROWS};
 
 /// A range of text across the messages: where it began and where it is
 /// now, each a message and a byte of its text.

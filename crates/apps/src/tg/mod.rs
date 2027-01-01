@@ -8,7 +8,7 @@
 mod chats;
 pub mod engine;
 pub(crate) mod draw;
-pub(crate) mod emojis;
+pub(crate) use crate::chatkit::emojis;
 pub mod service;
 
 use std::time::{Duration, Instant};
@@ -987,7 +987,7 @@ impl Client<Tg> {
             let c = &mut self.app.chats;
             match hit {
                 Some(draw::EmojiHit::Tab(k)) => {
-                    c.emojis = Some(chats::EmojiPanel { tab: k, hover: 0 });
+                    c.emojis = Some(crate::chatkit::draw::panels::EmojiPanel { tab: k, hover: 0 });
                     return self.tg_damage(s, i);
                 }
                 Some(draw::EmojiHit::Item(ch, _)) => {
@@ -1019,7 +1019,7 @@ impl Client<Tg> {
             let c = &mut self.app.chats;
             let items = c.picker_items();
             let p = c.picker.as_ref().unwrap();
-            let r = match draw::picker_item(p, items.len(), size, cell, x, y) {
+            let r = match draw::picker_item(p.at, items.len(), size, cell, x, y) {
                 Some(k) => {
                     let id = p.msg;
                     c.react(id, &items[k])
@@ -1262,7 +1262,7 @@ impl Client<Tg> {
         }
         if let Some(p) = &self.app.chats.picker {
             let n = self.app.chats.picker_items().len();
-            if let Some(k) = draw::picker_item(p, n, self.app.windows[i].size, self.cell(), x, y) {
+            if let Some(k) = draw::picker_item(p.at, n, self.app.windows[i].size, self.cell(), x, y) {
                 if k != p.hover {
                     self.app.chats.picker.as_mut().unwrap().hover = k;
                     self.tg_damage(s, i);
@@ -1699,7 +1699,7 @@ mod tests {
             if name == "tg-emoji" {
                 a.app.chats.dropping = false;
                 a.app.chats.note = None;
-                a.app.chats.emojis = Some(chats::EmojiPanel { tab: 2, hover: 5 });
+                a.app.chats.emojis = Some(crate::chatkit::draw::panels::EmojiPanel { tab: 2, hover: 5 });
             }
             if name == "tg-drop" {
                 a.app.chats.dropping = true;
