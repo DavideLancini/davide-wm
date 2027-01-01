@@ -2653,9 +2653,10 @@ fn finish(mut app: App, renderer: Renderer, exe: PathBuf) -> io::Result<Ctx> {
     event_loop::arm_periodic(&app.battery_timer, std::time::Duration::from_secs(60));
     app.night_light();
     ep.add(app.battery_timer.as_raw_fd(), TOKEN_BATTERY)?;
-    if app.state.wallpaper.is_none() && !WALLPAPER.is_empty() {
-        worker.run(|| {
-            let mut img = jpeg::decode(WALLPAPER).map_err(|e| e.to_string())?;
+    let wallpaper = wallpaper_bytes();
+    if app.state.wallpaper.is_none() && !wallpaper.is_empty() {
+        worker.run(move || {
+            let mut img = jpeg::decode(&wallpaper).map_err(|e| e.to_string())?;
             let (mw, mh) = config::WALLPAPER_MIN_SIZE;
             while img.width / 2 >= mw && img.height / 2 >= mh {
                 img = jpeg::halve(&img);
@@ -2665,6 +2666,25 @@ fn finish(mut app: App, renderer: Renderer, exe: PathBuf) -> io::Result<Ctx> {
     }
     keep_previous_binary();
     Ok(Ctx { app, renderer, ep, worker, _signals: signals, exe })
+}
+
+/// The wallpaper: the user's `$XDG_DATA_HOME/davide-wm/wallpaper.jpg` (read at
+/// each start, so that it can be changed without a build), else the one embedded
+/// at build time; empty when there is neither.
+fn wallpaper_bytes() -> Vec<u8> {
+    let data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")));
+    if let Some(path) = data.map(|d| d.join("davide-wm/wallpaper.jpg")) {
+        match std::fs::read(&path) {
+            Ok(bytes) if !bytes.is_empty() => return bytes,
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => log!("wallpaper {}: {e}", path.display()),
+        }
+    }
+    if WALLPAPER.is_empty() {
+        log!("no wallpaper: put a JPEG at ~/.local/share/davide-wm/wallpaper.jpg");
+    }
+    WALLPAPER.to_vec()
 }
 
 fn fresh(nested: bool, session: bool) -> io::Result<Ctx> {
