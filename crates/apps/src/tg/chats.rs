@@ -54,7 +54,34 @@ pub struct History {
     pub complete: bool,
     /// An older page is on its way.
     pub loading: bool,
+    /// The newest messages are not here (the window opened at the first
+    /// unread one): a newer page is to be asked for as the view nears the end.
+    pub gap_below: bool,
+    /// A newer page is on its way.
+    pub newer_loading: bool,
+    /// Asked for at the first unread message: the last read id and how many
+    /// are unread, to find it when the messages come.
+    unread_after: Option<(i32, i32)>,
+    /// The first unread message (a divider stands before it) and how many there were.
+    pub unread_from: Option<i32>,
+    pub unread_n: i32,
 }
+
+/// The first unread incoming message of `messages`: the first after
+/// `read_inbox`; when that is not known, the `unread`th incoming from the end.
+fn first_unread(messages: &[Msg], read_inbox: i32, unread: i32) -> Option<i32> {
+    let incoming = || messages.iter().filter(|m| !m.out && !m.service);
+    if read_inbox > 0 {
+        return incoming().find(|m| m.id > read_inbox).map(|m| m.id);
+    }
+    let all: Vec<&Msg> = incoming().collect();
+    all.get(all.len().saturating_sub(unread.max(1) as usize)).map(|m| m.id)
+}
+
+/// Unread messages from this many on are looked for where they are, not in the latest page.
+const FAR_UNREAD: i32 = 45;
+/// At most one read mark this often (the newest visible message wins).
+const READ_EVERY: Duration = Duration::from_millis(400);
 
 /// What the sound player is asked to do.
 #[derive(Debug, PartialEq)]
@@ -387,6 +414,13 @@ pub struct Chats {
     pub stickers: Option<StickerPanel>,
     /// The text selected across the messages.
     pub sel: Option<Sel>,
+    /// The open chat's view is to be put at its first unread message.
+    pub jump_unread: bool,
+    /// Height of the messages' view, as last laid out.
+    pub view_h: i32,
+    /// The newest message seen in view not yet marked read, and when a mark was last sent.
+    read_pending: Option<(ChatId, i32)>,
+    read_sent: Option<Instant>,
     /// A copy of the selection waiting for downloads.
     pub copying: Option<CopyJob>,
     /// Downloads of a cancelled copy still to arrive, to be dropped.
@@ -401,7 +435,7 @@ pub struct Chats {
     pub entry_px: i32,
     /// The newest message and number of rows last laid out, to keep the view
     /// still when content comes in below it.
-    anchor: (Option<ChatId>, Option<i32>, usize),
+    anchor: (Option<ChatId>, Option<i32>, usize, bool),
     /// Where the button went down on text: dragging extends the selection from here.
     pub drag_from: Option<(i32, usize)>,
     /// What a download asked for is to be followed by.
@@ -469,13 +503,17 @@ impl Chats {
             emojis: None,
             stickers: None,
             sel: None,
+            jump_unread: false,
+            view_h: 0,
+            read_pending: None,
+            read_sent: None,
             copying: None,
             dropped: HashSet::new(),
             msgs: Scroller::new(),
             listed: Scroller::new(),
             row_px: 16,
             entry_px: 44,
-            anchor: (None, None, 0),
+            anchor: (None, None, 0, false),
             drag_from: None,
             follow: HashMap::new(),
             sticker_sets: None,
@@ -566,9 +604,129 @@ impl Chats {
         self.picked = self.open.and_then(|o| self.visible().iter().position(|i| self.list[*i].id == o)).unwrap_or(0);
     }
 
+    /// Finds the first unread message of `chat` in what came for it, if it
+    /// was asked for that way: the divider goes before it and the view there.
+    fn find_unread(&mut self, chat: ChatId) -> bool {
+        let Some(h) = self.history.get_mut(&chat) else { return false };
+        let Some((read_inbox, unread)) = h.unread_after.take() else { return false };
+        h.unread_from = first_unread(&h.messages, read_inbox, unread);
+        h.unread_n = unread;
+        let found = h.unread_from.is_some();
+        self.jump_unread |= found && self.open == Some(chat);
+        found
+    }
+
+    /// When the open chat's first unread message has come, puts it at the top
+    /// of the view (`view_h` pixels high, rows of `ch`), its divider above it.
+    pub fn jump_to_unread(&mut self, rows: &[super::draw::Row], view_h: i32, ch: i32) {
+        if !self.jump_unread {
+            return;
+        }
+        let from = self.open.and_then(|o| self.history.get(&o)).and_then(|h| h.unread_from);
+        if let Some(k) = from.and_then(|id| super::draw::divider_row(rows, id)) {
+            self.msgs.set(((rows.len() - k) as i32 * ch - view_h).max(0) as f32);
+            self.mirror_scroll();
+        }
+        self.jump_unread = false;
+    }
+
+    /// The button that takes back to the bottom is due: the view is well
+    /// above it, or the newest messages are not loaded.
+    pub fn away_from_bottom(&self) -> bool {
+        self.open.and_then(|o| self.history.get(&o)).is_some_and(|h| h.gap_below) || self.msgs_px() > self.view_h as f32 / 2.0
+    }
+
+    /// Back to the newest messages: gliding when they are here, else
+    /// loaded first.
+    pub fn jump_bottom(&mut self) -> Vec<Cmd> {
+        let Some(chat) = self.open else { return Vec::new() };
+        self.settle_scroll();
+        match self.history.get_mut(&chat) {
+            Some(h) if h.gap_below => {
+                (h.loading, h.gap_below) = (true, false);
+                self.msgs.set(0.0);
+                self.mirror_scroll();
+                vec![Cmd::Open(chat)]
+            }
+            _ => {
+                self.msgs.go_to(0.0);
+                Vec::new()
+            }
+        }
+    }
+
+    /// The view at the newest message at once (after sending); the latest
+    /// page first when the window holds a stretch of the middle.
+    fn go_to_bottom(&mut self) -> Vec<Cmd> {
+        self.scroll = 0;
+        self.msgs.set(0.0);
+        match self.open {
+            Some(chat) if self.history.get(&chat).is_some_and(|h| h.gap_below) => self.jump_bottom(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The page after the window's, when the view nears its end.
+    pub fn newer(&mut self) -> Vec<Cmd> {
+        let Some(chat) = self.open else { return Vec::new() };
+        let Some(h) = self.history.get_mut(&chat) else { return Vec::new() };
+        if !h.gap_below || h.newer_loading || h.loading {
+            return Vec::new();
+        }
+        let Some(last) = h.messages.last() else { return Vec::new() };
+        h.newer_loading = true;
+        vec![Cmd::Newer { chat, after: last.id }]
+    }
+
+    /// The incoming messages in view tell how far the chat is read: the
+    /// mark goes out for the newest, once in a while (`flush_read`).
+    pub fn read_visible(&mut self, newest_visible: Option<i32>, now: Instant) -> Vec<Cmd> {
+        let (Some(chat), true) = (self.open, self.active) else { return Vec::new() };
+        let read = self.chat(chat).map_or(i32::MAX, |c| c.read_inbox);
+        if let Some(id) = newest_visible.filter(|id| *id > read) {
+            if self.read_pending.is_none_or(|p| p.0 != chat || p.1 < id) {
+                self.read_pending = Some((chat, id));
+            }
+        }
+        self.flush_read(now)
+    }
+
+    /// A read mark waits for its turn.
+    pub fn read_waiting(&self) -> bool {
+        self.read_pending.is_some()
+    }
+
+    /// Sends the waiting read mark if none went lately.
+    pub fn flush_read(&mut self, now: Instant) -> Vec<Cmd> {
+        let Some((chat, max_id)) = self.read_pending else { return Vec::new() };
+        if self.open != Some(chat) || !self.active {
+            self.read_pending = None;
+            return Vec::new();
+        }
+        if self.read_sent.is_some_and(|t| now.duration_since(t) < READ_EVERY) {
+            return Vec::new();
+        }
+        (self.read_pending, self.read_sent) = (None, Some(now));
+        let before = self.chat(chat).map_or(0, |c| c.read_inbox);
+        let (newest, counted) = self.history.get(&chat).map_or((0, 0), |h| (h.messages.last().map_or(0, |m| m.id), h.messages.iter().filter(|m| !m.out && !m.service && m.id > before && m.id <= max_id).count() as i32));
+        let Some(c) = self.chat_mut(chat) else { return Vec::new() };
+        c.read_inbox = max_id;
+        c.unread = if max_id >= newest.max(c.last.as_ref().map_or(0, |l| l.id)) { 0 } else { (c.unread - counted).max(0) };
+        vec![if c.secret { Cmd::Read(chat) } else { Cmd::ReadUpTo { chat, max_id } }]
+    }
+
+    /// The open chat is left: its divider goes.
+    fn leave_unread(&mut self) {
+        if let Some(h) = self.open.and_then(|o| self.history.get_mut(&o)) {
+            h.unread_from = None;
+        }
+    }
+
     /// Closes the open chat; the list's highlight goes to it.
     fn close_chat(&mut self) {
+        self.leave_unread();
         let Some(o) = self.open.take() else { return };
+        self.jump_unread = false;
         (self.stickers, self.sel) = (None, None);
         self.picked = self.visible().iter().position(|i| self.list[*i].id == o).unwrap_or(0);
         (self.selected, self.scroll, self.reply, self.editing, self.found, self.confirm, self.menu) = (None, 0, None, None, None, None, None);
@@ -742,19 +900,26 @@ impl Chats {
         let mut cmds = Vec::new();
         self.stars_open = false;
         if self.open != Some(id) {
+            self.leave_unread();
             self.open = Some(id);
             (self.stickers, self.sel) = (None, None);
             (self.selected, self.scroll, self.reply, self.editing, self.found, self.confirm) = (None, 0, None, None, None, None);
-            if let std::collections::hash_map::Entry::Vacant(e) = self.history.entry(id) {
-                e.insert(History { loading: true, ..History::default() });
-                cmds.push(Cmd::Open(id));
+            self.msgs.set(0.0);
+            self.jump_unread = false;
+            let (unread, read_inbox, secret) = self.chat(id).map_or((0, 0, false), |c| (c.unread, c.read_inbox, c.secret));
+            match self.history.entry(id) {
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(History { loading: true, unread_after: (unread > 0).then_some((read_inbox, unread)), ..History::default() });
+                    cmds.push(if unread >= FAR_UNREAD && read_inbox > 0 && !secret { Cmd::OpenAt { chat: id, after: read_inbox } } else { Cmd::Open(id) });
+                }
+                std::collections::hash_map::Entry::Occupied(mut e) => {
+                    // Back in a chat the window has: the divider goes where the unread begin.
+                    let h = e.get_mut();
+                    h.unread_from = (unread > 0 && !h.gap_below).then(|| first_unread(&h.messages, read_inbox, unread)).flatten();
+                    h.unread_n = unread;
+                    self.jump_unread = h.unread_from.is_some();
+                }
             }
-
-        }
-        let active = self.active;
-        if let Some(c) = self.chat_mut(id).filter(|c| active && c.unread > 0) {
-            c.unread = 0;
-            cmds.push(Cmd::Read(id));
         }
         cmds
     }
@@ -825,11 +990,14 @@ impl Chats {
         self.settle_scroll();
         let newest = self.shown().last().map(|m| m.id);
         let same_chat = self.anchor.0 == self.open;
+        self.view_h = view_h;
         self.msgs.set_max((n as i32 * self.row_px - view_h).max(0) as f32);
-        if same_chat && newest != self.anchor.1 && n > self.anchor.2 && self.anchor.2 > 0 && !self.msgs.at_origin() {
+        // A page loaded after the window's own end must not carry the view along.
+        let gap = self.open.and_then(|o| self.history.get(&o)).is_some_and(|h| h.gap_below);
+        if same_chat && newest != self.anchor.1 && n > self.anchor.2 && self.anchor.2 > 0 && (!self.msgs.at_origin() || self.anchor.3) {
             self.msgs.shift(((n - self.anchor.2) as i32 * self.row_px) as f32);
         }
-        self.anchor = (self.open, newest, n);
+        self.anchor = (self.open, newest, n, gap);
         self.listed.set_max((entries as i32 * self.entry_px - list_h).max(0) as f32);
         self.mirror_scroll();
     }
@@ -856,21 +1024,25 @@ impl Chats {
     fn message_in(&mut self, m: Msg, cmds: &mut Vec<Cmd>) {
         let chat = m.chat;
         let open = self.open == Some(chat);
-        let mut fresh = false;
         // A message from someone who was typing ends it.
         if let Some(list) = self.typing.get_mut(&chat) {
             list.retain(|t| t.who != m.sender_id || m.out);
         }
+        // Reading up the history, the messages after a gap are not added to it.
+        let reading_up = open && self.history.get(&chat).is_some_and(|h| h.gap_below);
         if let Some(h) = self.history.get_mut(&chat) {
             match h.messages.iter().position(|x| x.id == m.id) {
                 Some(i) => h.messages[i] = m.clone(),
                 None => {
                     let at = h.messages.partition_point(|x| x.id < m.id);
-                    fresh = at == h.messages.len();
-                    h.messages.insert(at, m.clone());
+                    if at < h.messages.len() || !h.gap_below {
+                        h.messages.insert(at, m.clone());
+                    }
                 }
             }
         }
+        // Someone sees it at once when the chat is open, has the keyboard and is at its end.
+        let seen = open && self.active && !reading_up && self.msgs.at_origin();
         let Some(i) = self.list.iter().position(|c| c.id == chat) else {
             cmds.push(Cmd::Chats);
             return;
@@ -880,13 +1052,12 @@ impl Chats {
             let is_new = self.list[i].last.as_ref().is_none_or(|l| m.id > l.id);
             self.list[i].last = Some(m.clone());
             if is_new {
-                fresh = true;
                 let c = &self.list[i];
                 if !m.out && !c.muted && !(open && self.active) {
                     let body = if c.kind == Kind::User || m.sender.is_empty() { m.preview() } else { format!("{}: {}", m.sender, m.preview()) };
                     self.notices.push(Notice { chat, title: c.name.clone(), body });
                 }
-                if !m.out && !(open && self.active) {
+                if !m.out && !seen {
                     self.list[i].unread += 1;
                 }
                 // Up to the first chat that is not pinned (or the top, if pinned).
@@ -894,9 +1065,6 @@ impl Chats {
                 let to = if c.pinned { 0 } else { self.list.iter().position(|x| !x.pinned).unwrap_or(self.list.len()) };
                 self.list.insert(to, c);
             }
-        }
-        if open && self.active && fresh && !m.out {
-            cmds.push(Cmd::Read(chat));
         }
     }
 
@@ -933,7 +1101,28 @@ impl Chats {
                 } else {
                     h.complete = messages.len() < 50;
                     h.messages = messages;
+                    (h.gap_below, h.newer_loading) = (false, false);
+                    self.find_unread(chat);
                 }
+            }
+            Event::Around { chat, messages, at_end } => {
+                let h = self.history.entry(chat).or_default();
+                h.loading = false;
+                h.complete = false;
+                h.messages = messages;
+                (h.gap_below, h.newer_loading) = (!at_end, false);
+                if !self.find_unread(chat) && !at_end {
+                    // The first unread is not in what came: the latest is what to show.
+                    let h = self.history.entry(chat).or_default();
+                    (h.loading, h.gap_below) = (true, false);
+                    cmds.push(Cmd::Open(chat));
+                }
+            }
+            Event::Newer { chat, messages, at_end } => {
+                let h = self.history.entry(chat).or_default();
+                let last = h.messages.last().map_or(0, |m| m.id);
+                h.messages.extend(messages.into_iter().filter(|m| m.id > last));
+                (h.gap_below, h.newer_loading) = (!at_end, false);
             }
             Event::Message(m) => self.message_in(m, &mut cmds),
             Event::Deleted { chat, ids } => {
@@ -1104,8 +1293,9 @@ impl Chats {
         }
         let caption = self.composer.text().trim_end().to_string();
         self.composer = Editor::new();
-        self.scroll = 0;
-        vec![Cmd::SendFiles { chat, files, caption, reply_to: self.reply.take() }]
+        let mut cmds = self.go_to_bottom();
+        cmds.push(Cmd::SendFiles { chat, files, caption, reply_to: self.reply.take() });
+        cmds
     }
 
     /// The button beside the composer: sends the text, else records.
@@ -1413,10 +1603,11 @@ impl Chats {
     pub fn send_sticker(&mut self, k: usize) -> Vec<Cmd> {
         let (Some(chat), Some(s)) = (self.open, self.sticker_view().get(k).map(|s| s.id)) else { return Vec::new() };
         self.stickers = None;
-        self.scroll = 0;
+        let mut cmds = self.go_to_bottom();
         // The recent ones now include it.
         self.sticker_asked.remove(&Pack::Recent);
-        vec![Cmd::SendSticker { chat, id: s, reply_to: self.reply.take() }]
+        cmds.push(Cmd::SendSticker { chat, id: s, reply_to: self.reply.take() });
+        cmds
     }
 
     /// An emoji of the panel goes into the composer, which keeps the focus.
@@ -1694,11 +1885,12 @@ impl Chats {
             return Vec::new();
         }
         self.composer = Editor::new();
-        self.scroll = 0;
-        match self.editing.take() {
-            Some(id) => vec![Cmd::Edit { chat, id, text }],
-            None => vec![Cmd::Send { chat, text, reply_to: self.reply.take() }],
-        }
+        let mut cmds = self.go_to_bottom();
+        cmds.push(match self.editing.take() {
+            Some(id) => Cmd::Edit { chat, id, text },
+            None => Cmd::Send { chat, text, reply_to: self.reply.take() },
+        });
+        cmds
     }
 
     /// A key; `sym` with the modifiers `m`, typing `text`.
@@ -1977,7 +2169,7 @@ pub mod tests {
 
     pub fn chat(id: i64, name: &str, unread: i32) -> Chat {
         let id = ChatId::user(id).unwrap();
-        Chat { id, name: name.into(), kind: ::tg::Kind::User, unread, pinned: false, muted: false, archived: false, contact: true, bot: false, status: ::tg::Status::Unknown, read_outbox: 0, secret: false, last: Some(msg(id, 1, false, "ciao")) }
+        Chat { id, name: name.into(), kind: ::tg::Kind::User, unread, pinned: false, muted: false, archived: false, contact: true, bot: false, status: ::tg::Status::Unknown, read_outbox: 0, read_inbox: 0, secret: false, last: Some(msg(id, 1, false, "ciao")) }
     }
 
     fn type_text(c: &mut Chats, s: &str) {
@@ -2320,32 +2512,171 @@ pub mod tests {
     }
 
     #[test]
-    fn opening_reads_and_loads_once() {
+    fn opening_loads_once_and_reads_nothing_yet() {
         let mut c = Chats::new();
         c.active = true;
         assert!(c.apply(Event::Chats(vec![chat(1, "Anna", 2), chat(2, "Bruno", 0)])).is_empty());
         assert_eq!(c.open, None);
         let a = c.list[0].id;
         let cmds = c.key(key::RETURN, Some(key::RETURN), None, 0);
-        assert!(matches!(cmds.cmds[..], [Cmd::Open(x), Cmd::Read(y)] if x == a && y == a));
-        assert_eq!(c.list[0].unread, 0);
+        assert!(matches!(cmds.cmds[..], [Cmd::Open(x)] if x == a));
+        assert_eq!(c.list[0].unread, 2);
         let cmds = c.step_chat(1);
         assert!(matches!(cmds[..], [Cmd::Open(_)]));
         assert!(c.step_chat(-1).is_empty());
     }
 
-    #[test]
-    fn unread_until_the_window_has_the_keyboard() {
+    /// Ids 1..=n from others, 16 pixels a row; the unread ones counted from the end.
+    fn conversation(unread: i32, read_inbox: i32) -> (Chats, ChatId) {
         let mut c = Chats::new();
-        c.apply(Event::Chats(vec![chat(1, "Anna", 2)]));
+        let mut anna = chat(1, "Anna", unread);
+        anna.read_inbox = read_inbox;
+        c.apply(Event::Chats(vec![anna]));
+        c.active = true;
+        c.row_px = 16;
         let a = c.list[0].id;
+        (c, a)
+    }
+
+    fn lay_out(c: &mut Chats, view_h: i32) -> Vec<super::super::draw::Row> {
+        let rows = super::super::draw::rows(c, 60, (8, 16));
+        c.fit_scroll(rows.len(), view_h, 1, 400);
+        c.jump_to_unread(&rows, view_h, 16);
+        rows
+    }
+
+    /// The incoming messages in view: their newest id.
+    fn newest_in_view(c: &Chats, rows: &[super::super::draw::Row], view_h: i32) -> Option<i32> {
+        use super::super::draw;
+        let pos = draw::scroll_offset(c, rows.len(), view_h, 16);
+        let (from, to) = draw::visible_rows(rows.len(), pos, view_h, 16);
+        rows[from..to].iter().filter_map(|r| r.msg).filter(|id| c.message(*id).is_some_and(|m| !m.out)).max()
+    }
+
+    #[test]
+    fn a_chat_with_unread_opens_at_the_first_one() {
+        use super::super::draw;
+        let (mut c, a) = conversation(40, 260);
         let cmds = c.open_chat(a);
         assert!(matches!(cmds[..], [Cmd::Open(_)]));
-        c.apply(Event::Message(msg(a, 9, false, "ci sei?")));
-        assert_eq!(c.list[0].unread, 3);
-        assert!(matches!(c.set_active(true)[..], [Cmd::Read(_)]));
+        c.apply(Event::History { chat: a, messages: (251..=300).map(|id| msg(a, id, false, "x")).collect(), older: false });
+        let view_h = 160;
+        let rows = lay_out(&mut c, view_h);
+        // The divider is the top row; message 261 follows it after one blank row.
+        let k = draw::divider_row(&rows, 261).unwrap();
+        let pos = draw::scroll_offset(&c, rows.len(), view_h, 16);
+        assert_eq!(draw::row_top(rows.len(), k, pos, (0, view_h), 16), 0);
+        assert_eq!(rows[k].pieces[0].0, "40 messaggi non letti");
+        assert_eq!(rows[k + 2].msg, Some(261));
+        assert!(c.away_from_bottom() && !c.jump_unread);
+        // Nothing is read by opening: only what is in view, and only the newest of it, in time.
+        assert_eq!(c.list[0].unread, 40);
+        let seen = newest_in_view(&c, &rows, view_h).unwrap();
+        assert!((261..280).contains(&seen), "{seen}");
+        let now = Instant::now();
+        let cmds = c.read_visible(Some(seen), now);
+        assert!(matches!(cmds[..], [Cmd::ReadUpTo { max_id, .. }] if max_id == seen));
+        assert_eq!((c.list[0].read_inbox, c.list[0].unread), (seen, 300 - seen));
+        // Scrolling on within the same moment only waits; its turn comes.
+        assert!(c.read_visible(Some(seen + 5), now).is_empty() && c.read_waiting());
+        assert!(c.flush_read(now + Duration::from_millis(100)).is_empty());
+        let cmds = c.flush_read(now + Duration::from_millis(500));
+        assert!(matches!(cmds[..], [Cmd::ReadUpTo { max_id, .. }] if max_id == seen + 5));
+        // Not what is below the view, and not without the keyboard.
+        assert!(c.read_visible(Some(seen), now + Duration::from_secs(5)).is_empty());
+        c.active = false;
+        assert!(c.read_visible(Some(seen + 9), now + Duration::from_secs(9)).is_empty());
+        // The divider stays while reading, and goes with the chat.
+        c.apply(Event::Message(msg(a, 301, false, "nuovo")));
+        assert_eq!(c.history[&a].unread_from, Some(261));
+        assert_eq!(c.list[0].unread, 300 - seen - 5 + 1);
+        c.key(key::ESCAPE, Some(key::ESCAPE), None, 0);
+        assert_eq!(c.history[&a].unread_from, None);
+    }
+
+    #[test]
+    fn a_chat_with_nothing_unread_opens_at_the_bottom() {
+        let (mut c, a) = conversation(0, 300);
+        c.open_chat(a);
+        c.apply(Event::History { chat: a, messages: (251..=300).map(|id| msg(a, id, false, "x")).collect(), older: false });
+        let rows = lay_out(&mut c, 160);
+        assert!(c.msgs.at_origin() && !c.away_from_bottom() && !c.jump_unread);
+        assert_eq!(c.history[&a].unread_from, None);
+        // What is in view is already read: no mark for it.
+        let seen = newest_in_view(&c, &rows, 160);
+        assert_eq!(seen, Some(300));
+        assert!(c.read_visible(seen, Instant::now()).is_empty());
+    }
+
+    #[test]
+    fn far_unread_messages_are_looked_for_where_they_are() {
+        use super::super::draw;
+        let (mut c, a) = conversation(200, 100);
+        let cmds = c.open_chat(a);
+        assert!(matches!(cmds[..], [Cmd::OpenAt { after: 100, .. }]));
+        c.apply(Event::Around { chat: a, messages: (76..=150).map(|id| msg(a, id, false, "x")).collect(), at_end: false });
+        assert_eq!(c.history[&a].unread_from, Some(101));
+        assert!(c.history[&a].gap_below);
+        let rows = lay_out(&mut c, 160);
+        let k = draw::divider_row(&rows, 101).unwrap();
+        let pos = draw::scroll_offset(&c, rows.len(), 160, 16);
+        assert_eq!(draw::row_top(rows.len(), k, pos, (0, 160), 16), 0);
+        // Reading down, the window grows at its end: once, and the view stays on what it shows.
+        let cmds = c.newer();
+        assert!(matches!(cmds[..], [Cmd::Newer { after: 150, .. }]));
+        assert!(c.newer().is_empty());
+        // What arrives live after the gap is not put in the middle of the history.
+        c.apply(Event::Message(msg(a, 301, false, "nuovo")));
+        assert_eq!(c.history[&a].messages.last().map(|m| m.id), Some(150));
+        assert_eq!(c.list[0].unread, 201);
+        c.apply(Event::Newer { chat: a, messages: (151..=200).map(|id| msg(a, id, false, "x")).collect(), at_end: false });
+        let (before, rows_before) = (c.msgs.pos(), rows.len());
+        let rows = lay_out(&mut c, 160);
+        assert_eq!(c.msgs.pos(), before + ((rows.len() - rows_before) * 16) as f32, "anchored");
+        assert!(c.history[&a].gap_below && c.away_from_bottom());
+        // Back to the bottom loads the latest page.
+        assert!(matches!(c.jump_bottom()[..], [Cmd::Open(_)]));
+        assert!(!c.history[&a].gap_below);
+    }
+
+    #[test]
+    fn sending_brings_the_view_to_the_bottom() {
+        let (mut c, a) = conversation(0, 60);
+        c.open_chat(a);
+        c.apply(Event::History { chat: a, messages: (1..=60).map(|id| msg(a, id, false, "x")).collect(), older: false });
+        lay_out(&mut c, 160);
+        c.msgs.set(300.0);
+        c.mirror_scroll();
+        assert!(c.away_from_bottom());
+        type_text(&mut c, "ciao");
+        let r = c.key(key::RETURN, Some(key::RETURN), None, 0);
+        assert!(matches!(&r.cmds[..], [Cmd::Send { .. }]));
+        assert_eq!((c.msgs.pos(), c.scroll), (0.0, 0));
+        // Even a couple of pixels up counts, and from a window in the middle the latest page is loaded first.
+        c.msgs.set(5.0);
+        c.mirror_scroll();
+        type_text(&mut c, "ancora");
+        c.key(key::RETURN, Some(key::RETURN), None, 0);
+        assert_eq!(c.msgs.pos(), 0.0);
+        c.history.get_mut(&a).unwrap().gap_below = true;
+        type_text(&mut c, "e poi");
+        let r = c.key(key::RETURN, Some(key::RETURN), None, 0);
+        assert!(matches!(&r.cmds[..], [Cmd::Open(_), Cmd::Send { .. }]));
+    }
+
+    #[test]
+    fn unread_counts_while_the_view_is_away_from_the_bottom() {
+        let (mut c, a) = conversation(0, 60);
+        c.open_chat(a);
+        c.apply(Event::History { chat: a, messages: (1..=60).map(|id| msg(a, id, false, "x")).collect(), older: false });
+        lay_out(&mut c, 160);
+        c.apply(Event::Message(msg(a, 61, false, "visto subito")));
         assert_eq!(c.list[0].unread, 0);
-        assert!(matches!(c.apply(Event::Message(msg(a, 10, false, "ok")))[..], [Cmd::Read(_)]));
+        lay_out(&mut c, 160);
+        c.msgs.set(400.0);
+        c.mirror_scroll();
+        c.apply(Event::Message(msg(a, 62, false, "non ancora visto")));
+        assert_eq!(c.list[0].unread, 1);
     }
 
     #[test]

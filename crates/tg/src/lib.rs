@@ -58,6 +58,13 @@ pub enum Cmd {
     Open(ChatId),
     /// The page before message `before`.
     Older { chat: ChatId, before: i32 },
+    /// The messages around the first unread one: a page up to message
+    /// `after` (the last read) and the page after it.
+    OpenAt { chat: ChatId, after: i32 },
+    /// The page after message `after`.
+    Newer { chat: ChatId, after: i32 },
+    /// The messages up to `max_id` are read (what the view has shown).
+    ReadUpTo { chat: ChatId, max_id: i32 },
     /// The chat's messages are read.
     Read(ChatId),
     Send { chat: ChatId, text: String, reply_to: Option<i32> },
@@ -141,6 +148,11 @@ pub enum Event {
     /// A page of a chat's history, oldest first: the latest (`older` false)
     /// or the one before what the window has.
     History { chat: ChatId, messages: Vec<Msg>, older: bool },
+    /// The messages around a point of the history (`at_end`: the newest is
+    /// among them), replacing what the window had of the chat.
+    Around { chat: ChatId, messages: Vec<Msg>, at_end: bool },
+    /// The page after what the window has, oldest first (`at_end`: it was the last).
+    Newer { chat: ChatId, messages: Vec<Msg>, at_end: bool },
     /// A message, new or changed.
     Message(Msg),
     /// Messages gone: in `chat`, or (private chats and groups, whose ids
@@ -389,6 +401,9 @@ fn secret_command(cmd: &Cmd) -> Option<ChatId> {
     let chat = match cmd {
         Cmd::Open(c) | Cmd::Read(c) | Cmd::Typing(c) | Cmd::Avatar(c) => *c,
         Cmd::Older { chat, .. }
+        | Cmd::OpenAt { chat, .. }
+        | Cmd::Newer { chat, .. }
+        | Cmd::ReadUpTo { chat, .. }
         | Cmd::Send { chat, .. }
         | Cmd::Edit { chat, .. }
         | Cmd::Delete { chat, .. }
@@ -625,6 +640,36 @@ impl Link {
         Ok(())
     }
 
+    /// Up to one page of the messages after `after`, oldest first, and
+    /// whether that reaches the newest.
+    async fn after(&self, chat: ChatId, after: i32) -> Result<(Vec<Msg>, bool), String> {
+        let peer = self.peer(chat).await?;
+        let mut it = self.client.iter_messages(peer).reverse(true).offset_id(after).limit(PAGE);
+        let mut messages = Vec::new();
+        while let Some(m) = it.next().await.map_err(|e| describe(&e))? {
+            messages.push(chat::msg(&m));
+        }
+        messages.sort_by_key(|m| m.id);
+        let at_end = messages.len() < PAGE;
+        Ok((messages, at_end))
+    }
+
+    /// A page up to message `after` and the page after it, as one window.
+    async fn around(&self, chat: ChatId, after: i32) -> Result<(), String> {
+        let peer = self.peer(chat).await?;
+        let mut it = self.client.iter_messages(peer).offset_id(after + 1).limit(PAGE / 2);
+        let mut messages = Vec::new();
+        while let Some(m) = it.next().await.map_err(|e| describe(&e))? {
+            messages.push(chat::msg(&m));
+        }
+        let (newer, at_end) = self.after(chat, after).await?;
+        messages.extend(newer);
+        messages.sort_by_key(|m| m.id);
+        messages.dedup_by_key(|m| m.id);
+        self.out.send(Event::Around { chat, messages, at_end });
+        Ok(())
+    }
+
     async fn command(&self, cmd: Cmd) -> Result<(), String> {
         let e = |e: InvocationError| describe(&e);
         // What a secret chat does itself; what it cannot do is said.
@@ -639,7 +684,7 @@ impl Link {
                     Ok(())
                 }
                 Cmd::Send { text, .. } => self.secret_text(chat, text).await,
-                Cmd::Read(chat) => self.secret_read(chat).await,
+                Cmd::Read(chat) | Cmd::ReadUpTo { chat, .. } => self.secret_read(chat).await,
                 Cmd::Typing(chat) => self.secret_typing(chat).await,
                 Cmd::Avatar(_) | Cmd::Pinned(_) => Ok(()),
                 _ => Err("nelle chat segrete questo non è ancora possibile".into()),
@@ -652,6 +697,19 @@ impl Link {
             Cmd::Folders => self.folders().await,
             Cmd::Open(chat) => self.history(chat, None).await?,
             Cmd::Older { chat, before } => self.history(chat, Some(before)).await?,
+            Cmd::OpenAt { chat, after } => self.around(chat, after).await?,
+            Cmd::Newer { chat, after } => {
+                let (messages, at_end) = self.after(chat, after).await?;
+                self.out.send(Event::Newer { chat, messages, at_end });
+            }
+            Cmd::ReadUpTo { chat, max_id } => {
+                let peer = self.peer(chat).await?;
+                match chat.kind() {
+                    grammers_client::session::types::PeerKind::Channel => self.client.invoke(&tl::functions::channels::ReadHistory { channel: peer.into(), max_id }).await.map(drop),
+                    _ => self.client.invoke(&tl::functions::messages::ReadHistory { peer: peer.into(), max_id }).await.map(drop),
+                }
+                .map_err(e)?
+            }
             Cmd::Read(chat) => self.client.mark_as_read(self.peer(chat).await?).await.map_err(e)?,
             Cmd::Send { chat, text, reply_to } => {
                 let m = self.client.send_message(self.peer(chat).await?, InputMessage::new().text(text).reply_to(reply_to)).await.map_err(e)?;

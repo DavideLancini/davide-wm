@@ -27,6 +27,7 @@ const SPINNER: char = '\u{f110}';
 const CLOSE: char = '\u{f00d}';
 /// The text of the messages selected with the pointer.
 const MARK: Color = theme::rgb(0x5b8fd6);
+const ARROW_DOWN: char = '\u{f078}';
 const STICKER_ICON: char = '\u{f249}';
 const STAR: char = '\u{f005}';
 const LOCK: char = '\u{f023}';
@@ -460,6 +461,12 @@ pub fn rows(c: &Chats, cols: usize, (cw, ch): (i32, i32)) -> Vec<Row> {
             prev = None;
             continue;
         }
+        let divider = c.open.filter(|_| c.found.is_none()).and_then(|o| c.history.get(&o)).filter(|h| h.unread_from == Some(m.id)).map(|h| h.unread_n);
+        if let Some(n) = divider {
+            rows.push(Row::new(None, 0, Vec::new()));
+            rows.push(pill(cols, None, if n == 1 { "1 messaggio non letto".to_string() } else { format!("{n} messaggi non letti") }));
+            prev = None;
+        }
         let run = prev.is_some_and(|p| continues(p, m));
         if !run {
             rows.push(Row::new(None, 0, Vec::new()));
@@ -567,6 +574,16 @@ pub fn rows(c: &Chats, cols: usize, (cw, ch): (i32, i32)) -> Vec<Row> {
         }
     }
     rows
+}
+
+/// The row of the unread divider standing before message `id`: the pill, two rows above its first.
+pub fn divider_row(rows: &[Row], id: i32) -> Option<usize> {
+    rows.iter().position(|r| r.msg == Some(id)).map(|k| k.saturating_sub(2))
+}
+
+/// The round button that takes the view back to the bottom.
+pub fn jump_rect(view: Rect) -> Rect {
+    (view.0 + view.2 - 48, view.1 + view.3 - 48, 40, 40)
 }
 
 /// How far the messages are scrolled, in whole pixels, kept inside the
@@ -1217,6 +1234,19 @@ pub fn draw(c: &mut Canvas, g: &mut Glyphs, chats: &Chats, size: (i32, i32), err
                     badges.push(Badge::Label(x + 6, y + 6, if gif { "GIF".to_string() } else { clock(secs as f64) }));
                 }
             }
+        }
+    }
+    if chats.open.is_some() && chats.found.is_none() && chats.away_from_bottom() {
+        let (jx, jy, jd, _) = jump_rect(l.view);
+        c.disc(jx - 1, jy - 1, jd + 2, None, theme::LINE);
+        c.disc(jx, jy, jd, None, theme::PANEL);
+        glyph(c, g, ARROW_DOWN, (jx, jy, jd), jd / 2, theme::FG);
+        let unread = chats.open.and_then(|o| chats.chat(o)).map_or(0, |c| c.unread);
+        if unread > 0 {
+            let label = if unread > 99 { "99+".to_string() } else { unread.to_string() };
+            let bw = (cells(&label) as i32 + 1) * cw;
+            c.fill_round(jx + (jd - bw) / 2, jy - ch / 2, bw, ch - 2, (ch - 2) / 2, corner::ALL, theme::ACCENT);
+            g.draw_text(c, (jx + (jd - bw) / 2 + cw / 2, jy - ch / 2 - 1), &label, usize::MAX, theme::BG, true);
         }
     }
     for badge in badges {

@@ -142,7 +142,7 @@ impl Link {
                 let id = secret_chat_id(c.id);
                 let last = secret::read_log(&self.dir, c.id).last().map(|e| message(id, &c.name, e));
                 let name = if matches!(c.phase, Phase::Waiting(_)) { format!("{} (in attesa)", c.name) } else { c.name.clone() };
-                chat::Chat { id, name, kind: Kind::User, unread: 0, pinned: false, muted: false, archived: false, contact: true, bot: false, status: Status::Unknown, read_outbox: 0, secret: true, last }
+                chat::Chat { id, name, kind: Kind::User, unread: 0, pinned: false, muted: false, archived: false, contact: true, bot: false, status: Status::Unknown, read_outbox: 0, read_inbox: 0, secret: true, last }
             })
             .collect();
         out.sort_by_key(|c| std::cmp::Reverse(c.last.as_ref().map_or(0, |m| m.date)));

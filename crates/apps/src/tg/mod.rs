@@ -236,12 +236,18 @@ impl Program for Tg {
         if self.chats.scrolling() {
             return Some(chatui::FRAME);
         }
+        if self.chats.read_waiting() {
+            return Some(Duration::from_millis(250));
+        }
         (!self.chats.typing.is_empty()).then_some(Duration::from_secs(1))
     }
 
     fn tick(c: &mut Client<Tg>, s: &mut State) {
         if c.app.chats.scrolling() {
             c.tg_glide(s);
+        }
+        for cmd in c.app.chats.flush_read(Instant::now()) {
+            c.tg_send(cmd);
         }
         if c.app.chats.expire_typing(Instant::now()) && !c.app.windows.is_empty() {
             c.tg_damage(s, 0);
@@ -447,6 +453,7 @@ impl Client<Tg> {
         let listed = c.visible();
         c.fit_scroll(n, l.view.3, listed.len(), l.list.3);
         c.keep_listed(l.list.3);
+        c.jump_to_unread(&rows, l.view.3, ch);
         if let Some(sel) = c.selected {
             let at = rows.iter().position(|r| r.msg == Some(sel));
             let end = rows.iter().rposition(|r| r.msg == Some(sel));
@@ -467,6 +474,12 @@ impl Client<Tg> {
         let visible = &rows[first..end];
         let shown: Vec<i32> = visible.iter().filter(|r| r.picture.is_some()).filter_map(|r| r.msg).collect();
         let mut cmds = c.want_pictures(shown);
+        // What is in view is read; the end of a window in the middle of the chat is near.
+        let newest_seen = visible.iter().filter_map(|r| r.msg).filter(|id| c.message(*id).is_some_and(|m| !m.out && !m.service)).max();
+        cmds.extend(c.read_visible(newest_seen, Instant::now()));
+        if pos <= 2 * l.view.3 {
+            cmds.extend(c.newer());
+        }
         cmds.extend(c.want_extras());
         let top = c.list_top.min(listed.len().saturating_sub(1));
         let entries = (l.list.3 / l.entry_h).max(1) as usize + 2;
@@ -614,6 +627,9 @@ impl Client<Tg> {
     pub(crate) fn tg_active(&mut self, active: bool) {
         for cmd in self.app.chats.set_active(active) {
             self.tg_send(cmd);
+        }
+        if active && !self.app.windows.is_empty() && matches!(self.app.step, Step::Ready(_)) {
+            self.tg_follow(0);
         }
     }
 
@@ -1110,6 +1126,12 @@ impl Client<Tg> {
             self.app.chats.set_folder(k);
             return true;
         }
+        if self.app.chats.open.is_some() && self.app.chats.found.is_none() && self.app.chats.away_from_bottom() && draw::contains(draw::jump_rect(l.view), x, y) {
+            for cmd in self.app.chats.jump_bottom() {
+                self.tg_send(cmd);
+            }
+            return true;
+        }
         if draw::contains(l.list, x, y) {
             let c = &mut self.app.chats;
             let k = draw::list_entry_at(l.list, l.entry_h, c.list_px().round() as i32, y);
@@ -1587,6 +1609,7 @@ mod tests {
             ("tg-select", Step::Ready("Davide Lancini".into()), None, ""),
             ("tg-menu", Step::Ready("Davide Lancini".into()), None, ""),
             ("tg-scrolled", Step::Ready("Davide Lancini".into()), None, ""),
+            ("tg-unread", Step::Ready("Davide Lancini".into()), None, ""),
         ];
         for (name, step, error, text) in shots {
             a.app.test_step(step, error);
@@ -1596,7 +1619,7 @@ mod tests {
             if name == "tg-none" {
                 a.app.test_close();
             }
-            if name == "tg-group" || name == "tg-rec" || name == "tg-drop" || name == "tg-react" || name == "tg-emoji" || name == "tg-stars" || name == "tg-search" || name == "tg-stickers" || name == "tg-select" || name == "tg-menu" || name == "tg-scrolled" {
+            if name == "tg-group" || name == "tg-rec" || name == "tg-drop" || name == "tg-react" || name == "tg-emoji" || name == "tg-stars" || name == "tg-search" || name == "tg-stickers" || name == "tg-select" || name == "tg-menu" || name == "tg-scrolled" || name == "tg-unread" {
                 a.app.test_close();
                 a.app.test_group();
             }
@@ -1620,6 +1643,18 @@ mod tests {
                 (c.stars_open, c.dropping, c.note, c.focus, c.filter, c.stickers) = (false, false, None, Focus::Composer, Editor::new(), None);
                 c.sel = Some(chats::Sel { anchor: (1, 9), head: (4, 21) });
                 c.scroll = 999;
+            }
+            if name == "tg-unread" {
+                let c = &mut a.app.chats;
+                (c.stars_open, c.dropping, c.note, c.focus, c.filter, c.stickers, c.sel, c.menu) = (false, false, None, Focus::Composer, Editor::new(), None, None, None);
+                let g = c.open.unwrap();
+                if let Some(h) = c.history.get_mut(&g) {
+                    (h.unread_from, h.unread_n) = (Some(3), 3);
+                }
+                if let Some(x) = c.list.iter_mut().find(|x| x.id == g) {
+                    x.unread = 3;
+                }
+                c.jump_unread = true;
             }
             if name == "tg-scrolled" {
                 let c = &mut a.app.chats;

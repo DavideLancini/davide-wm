@@ -139,3 +139,14 @@ the real clients accept them is what this checks. If something fails, note at wh
 - [ ] "Seleziona" on a photo then Ctrl+C: its path alone; pasting in the file manager (Ctrl+V) takes the file.
 - [ ] Attachments not yet downloaded show "scarico N file…" in the header; Esc cancels (nothing opens, nothing copied).
 - [ ] With the network off, the copy still ends, with `[non scaricato: nome]` where the file would be, and the error in the header.
+
+## Opening at the first unread (2027-01-01)
+
+- [ ] A chat with a few unread messages opens with "N messaggi non letti" at the top of the view and the first unread message just under it; the messages before it are above (scroll up).
+- [ ] A chat with 100+ unread does the same (it loads around that message); scrolling down loads the newer messages as you near the end, without the view jumping.
+- [ ] A chat with nothing unread opens at the bottom as before.
+- [ ] Opening does not mark the chat read on the phone: only what scrolls into view is, a few at a time (the list's badge drops as you read).
+- [ ] With the window out of focus nothing is marked read; focusing it marks what is in view.
+- [ ] The round "↓" appears when you are well above the bottom, with the unread count; clicking it glides to the bottom (or loads the latest messages first).
+- [ ] A message arriving while you read up the history does not move the view and raises the count; at the bottom it is read at once.
+- [ ] Sending a message from above the bottom (or from the middle of a long unread stretch) shows it at the bottom.

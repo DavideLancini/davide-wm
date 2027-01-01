@@ -78,6 +78,8 @@ pub struct Chat {
     pub status: Status,
     /// Our messages up to this id were read by the other side.
     pub read_outbox: i32,
+    /// The incoming messages up to this id are read (by us, anywhere).
+    pub read_inbox: i32,
     /// An end-to-end encrypted chat with a person.
     pub secret: bool,
     pub last: Option<Msg>,
@@ -362,13 +364,13 @@ pub fn peer_name(p: &Peer) -> String {
 }
 
 pub fn chat(d: &Dialog) -> Chat {
-    let (unread, pinned, muted, archived, read_outbox) = match &d.raw {
+    let (unread, pinned, muted, archived, read_outbox, read_inbox) = match &d.raw {
         tl::enums::Dialog::Dialog(r) => {
             let tl::enums::PeerNotifySettings::Settings(n) = &r.notify_settings;
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-            (r.unread_count.max(r.unread_mark as i32), r.pinned, n.mute_until.is_some_and(|t| t as i64 > now), r.folder_id == Some(1), r.read_outbox_max_id)
+            (r.unread_count.max(r.unread_mark as i32), r.pinned, n.mute_until.is_some_and(|t| t as i64 > now), r.folder_id == Some(1), r.read_outbox_max_id, r.read_inbox_max_id)
         }
-        _ => (0, false, false, false, 0),
+        _ => (0, false, false, false, 0, 0),
     };
     let (contact, bot) = match d.peer() {
         Peer::User(u) => (u.contact() || u.is_self(), u.is_bot()),
@@ -378,7 +380,7 @@ pub fn chat(d: &Dialog) -> Chat {
         Peer::User(u) => status(u.status()),
         _ => Status::Unknown,
     };
-    Chat { id: d.peer_id(), name: peer_name(d.peer()), kind: kind(d.peer()), unread, pinned, muted, archived, contact, bot, status, read_outbox, secret: false, last: d.last_message.as_ref().map(msg) }
+    Chat { id: d.peer_id(), name: peer_name(d.peer()), kind: kind(d.peer()), unread, pinned, muted, archived, contact, bot, status, read_outbox, read_inbox, secret: false, last: d.last_message.as_ref().map(msg) }
 }
 
 /// UTF-16 offsets, as Telegram counts them, to byte offsets of `text`.
