@@ -6,6 +6,7 @@
 //! `davide-tg` runs it, with its bus service in `service.rs`.
 
 mod chats;
+pub mod engine;
 pub(crate) mod draw;
 pub(crate) mod emojis;
 pub mod service;

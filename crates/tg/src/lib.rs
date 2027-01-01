@@ -42,6 +42,7 @@ const CHATS: usize = 200;
 const PAGE: usize = 50;
 
 /// What the window asks for.
+#[derive(Clone, Debug, PartialEq)]
 pub enum Cmd {
     Api { id: i32, hash: String },
     Phone(String),

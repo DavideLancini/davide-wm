@@ -79,7 +79,7 @@ fn first_unread(messages: &[Msg], read_inbox: i32, unread: i32) -> Option<i32> {
 }
 
 /// Unread messages from this many on are looked for where they are, not in the latest page.
-const FAR_UNREAD: i32 = 45;
+pub(super) const FAR_UNREAD: i32 = 45;
 /// At most one read mark this often (the newest visible message wins).
 const READ_EVERY: Duration = Duration::from_millis(400);
 
