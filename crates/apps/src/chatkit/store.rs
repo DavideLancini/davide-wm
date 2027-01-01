@@ -70,12 +70,16 @@ pub struct History {
 
 /// The first unread incoming message of `messages`: the first after
 /// `read_inbox`; when that is not known, the `unread`th incoming from the end.
-fn first_unread(messages: &[Message], read_upto: i64, unread: u32) -> Option<MsgId> {
+fn first_unread(messages: &[Message], read_upto: i64, unread: u32, complete: bool) -> Option<MsgId> {
     let incoming = || messages.iter().filter(|m| !m.from.mine && !m.service);
     if read_upto > 0 {
         return incoming().find(|m| m.sort > read_upto).map(|m| m.id);
     }
     let all: Vec<&Message> = incoming().collect();
+    // Fewer incoming than unread: the first one is further back, unless this is all there is.
+    if all.len() < unread as usize && !complete {
+        return None;
+    }
     all.get(all.len().saturating_sub(unread.max(1) as usize)).map(|m| m.id)
 }
 
@@ -454,6 +458,10 @@ pub struct Store {
     pub stars_open: bool,
     /// What the engine can do.
     pub caps: Caps,
+    /// What the list last followed.
+    follow_key: String,
+    /// Pictures asked for by themselves and not here yet.
+    auto: HashSet<(ChatId, MsgId)>,
     /// The service's colours and names.
     pub skin: &'static ChatSkin,
     /// What the engine adds to each chat's menu (ids of `ExtraAct`).
@@ -475,6 +483,8 @@ pub enum Level {
     Fault,
 }
 
+/// A message older than this when it arrives does not ring (see `Caps::backlog`).
+const FRESH: i64 = 600;
 /// A limit or a failure stays shown at least this long; a failure to send this long.
 const SHOWN: Duration = Duration::from_secs(2);
 pub const FAILURE_SHOWN: Duration = Duration::from_secs(30);
@@ -563,6 +573,8 @@ impl Store {
             stars: None,
             stars_open: false,
             caps: Caps::default(),
+            follow_key: String::new(),
+            auto: HashSet::new(),
             skin: &TELEGRAM,
             extra_acts: HashMap::new(),
             stars_asked: false,
@@ -724,7 +736,7 @@ impl Store {
     fn find_unread(&mut self, chat: ChatId) -> bool {
         let Some(h) = self.history.get_mut(&chat) else { return false };
         let Some((read_upto, unread)) = h.unread_after else { return false };
-        h.unread_from = first_unread(&h.messages, read_upto, unread);
+        h.unread_from = first_unread(&h.messages, read_upto, unread, h.complete);
         h.unread_n = unread;
         let found = h.unread_from.is_some();
         // Not in what came: with the engine's pages older ones are asked for (`seek_unread`), else it is not looked for.
@@ -1055,7 +1067,7 @@ impl Store {
                 std::collections::hash_map::Entry::Occupied(mut e) => {
                     // Back in a chat the window has: the divider goes where the unread begin.
                     let h = e.get_mut();
-                    h.unread_from = (unread > 0 && !h.gap_below).then(|| first_unread(&h.messages, read_upto, unread)).flatten();
+                    h.unread_from = (unread > 0 && !h.gap_below).then(|| first_unread(&h.messages, read_upto, unread, h.complete)).flatten();
                     h.unread_n = unread;
                     self.jump_unread = h.unread_from.is_some();
                 }
@@ -1145,6 +1157,12 @@ impl Store {
     /// Brings the open (or highlighted) chat into the list's view, `view_h`
     /// pixels high, gliding.
     pub fn keep_listed(&mut self, view_h: i32) {
+        // The list follows the selection only when the selection (or the folder, or the
+        // filter) changes: never while the person scrolls the list.
+        let key = format!("{:?}|{}|{}|{}", self.open.filter(|_| self.focus != Focus::Filter), self.picked, self.folder, self.filter.text());
+        if std::mem::replace(&mut self.follow_key, key.clone()) == key {
+            return;
+        }
         let at = match self.open {
             Some(o) if self.focus != Focus::Filter => self.visible().iter().position(|i| self.list[*i].id == o),
             _ => Some(self.picked),
@@ -1198,11 +1216,14 @@ impl Store {
             self.list[i].last = Some(preview_of(&m));
             if is_new {
                 let c = &self.list[i];
-                if !m.from.mine && !c.muted && !(open && self.active) {
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+                // A message of a backlog (after a long absence) does not ring.
+                let stale = self.caps.backlog && (now - m.time > FRESH || c.archived);
+                if !m.from.mine && !c.muted && !(open && self.active) && !stale {
                     let body = if c.kind == ChatKind::Private || m.from.name.is_empty() { m.preview() } else { format!("{}: {}", m.from.name, m.preview()) };
                     self.notices.push(Notice { chat, title: c.title.clone(), body });
                 }
-                if !m.from.mine && !seen {
+                if !m.from.mine && !seen && !self.caps.backlog {
                     self.list[i].unread += 1;
                 }
                 // Up to the first chat that is not pinned (or the top, if pinned).
@@ -1220,6 +1241,17 @@ impl Store {
         match e {
             Update::Chats(list) => self.list = list,
             Update::Reactable(list) => self.reaction_list = list,
+            Update::More(chat) => {
+                if let Some(h) = self.history.get_mut(&chat) {
+                    h.complete = false;
+                    if self.open == Some(chat) && !h.loading {
+                        if let Some(first) = h.messages.first() {
+                            h.loading = true;
+                            cmds.push(Command::Older { chat, before: first.id, have: h.messages.len() });
+                        }
+                    }
+                }
+            }
             Update::Health(h) => (self.health, self.health_at) = (h, Some(Instant::now())),
             Update::TopLine { chat, text, action } => match text {
                 Some(t) => {
@@ -1341,6 +1373,7 @@ impl Store {
                 self.sticker_pics.insert(id, image);
             }
             Update::Preview { chat, msg, image } => {
+                self.auto.remove(&(chat, msg));
                 self.pictures.insert((chat, msg), image);
             }
             Update::Note(text) => self.note = (!text.is_empty()).then_some(text),
@@ -1379,6 +1412,9 @@ impl Store {
                 }
             }
             Update::Transfer { chat, msg, state } => {
+                if matches!(state, Transfer::Ready(_) | Transfer::Failed(_)) {
+                    self.auto.remove(&(chat, msg));
+                }
                 if let Some(a) = self.history.get_mut(&chat).and_then(|h| h.messages.iter_mut().find(|m| m.id == msg)).and_then(|m| m.attach.as_mut()) {
                     a.state = state;
                 }
@@ -1566,9 +1602,25 @@ impl Store {
         let Some(chat) = self.open else { return Vec::new() };
         let mut cmds = Vec::new();
         for id in ids {
-            let big = self.caps.image_up_to.zip(self.message(id).and_then(|m| m.attach.as_ref())).is_some_and(|(limit, a)| matches!(a.kind, Kind::Image | Kind::Sticker) && a.state == Transfer::NotLoaded && a.size <= limit);
-            if big && !self.caps.previews_fetched && self.wanted.insert((chat, id)) {
-                cmds.push(Command::Fetch { chat, msg: id, why: Why::View, urgent: false });
+            // Pictures the engine gives whole: those it has, and the small ones by asking, a few at a time.
+            let whole = self.caps.image_up_to.zip(self.message(id).and_then(|m| m.attach.as_ref())).filter(|_| !self.caps.previews_fetched).and_then(|(limit, a)| {
+                if !matches!(a.kind, Kind::Image | Kind::Sticker) {
+                    return None;
+                }
+                match a.state {
+                    Transfer::Ready(_) => Some(false),
+                    Transfer::NotLoaded if a.size <= limit => Some(true),
+                    _ => None,
+                }
+            });
+            if let Some(network) = whole {
+                if !self.pictures.contains_key(&(chat, id)) && !self.wanted.contains(&(chat, id)) && !(network && self.auto.len() >= self.caps.auto_parallel) {
+                    self.wanted.insert((chat, id));
+                    if network {
+                        self.auto.insert((chat, id));
+                    }
+                    cmds.push(Command::Fetch { chat, msg: id, why: Why::View, urgent: false });
+                }
                 continue;
             }
             if self.caps.previews_fetched && self.message(id).is_some_and(|m| m.attach.as_ref().is_some_and(|a| a.dims.is_some())) && self.wanted.insert((chat, id)) {
@@ -2384,7 +2436,7 @@ impl Store {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use crate::chatkit::engine::{At, ChatAct, Command, PageHow, Update};
+    use crate::chatkit::engine::{At, ChatAct, Command, Health, PageHow, Scope, Update};
 
     use crate::chatkit::engine::Paging;
 
@@ -3282,5 +3334,176 @@ pub mod tests {
         c.apply(older(a, (1..=50).map(|i| msg(a, i, false, "x")).collect()));
         let ids: Vec<i64> = c.shown().iter().map(|m| m.sort).collect();
         assert_eq!(ids, (1..=100).collect::<Vec<_>>());
+    }
+
+    fn wa_store() -> Store {
+        let mut s = Store::new();
+        s.caps = crate::wa::engine::caps();
+        s.skin = &crate::chatkit::skin::WHATSAPP;
+        s
+    }
+
+    fn stored(chat: ChatId, n: i32, from: i32) -> Vec<Message> {
+        (from..n).map(|k| msg(chat, k, false, &format!("riga {k}"))).collect()
+    }
+
+    #[test]
+    fn a_message_rings_unless_it_is_ours_old_muted_archived_or_in_view() {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+        let mut c = wa_store();
+        let mut bruno = chat(2, "Bruno", 0);
+        bruno.muted = true;
+        c.apply(Update::Chats(vec![chat(1, "Anna", 0), bruno]));
+        let (a, b) = (c.list[0].id, c.list[1].id);
+        let say = |c: &mut Store, chat: ChatId, id: i32, out: bool, ago: i64| {
+            let mut m = msg(chat, id, out, "ciao");
+            m.time = now - ago;
+            m.sort = m.time * 1000 + id as i64;
+            c.apply(Update::Message(m));
+        };
+        say(&mut c, a, 1, false, 0);
+        assert_eq!(c.notices.len(), 1);
+        say(&mut c, a, 2, true, 0);
+        say(&mut c, b, 3, false, 0);
+        say(&mut c, a, 4, false, 3600);
+        assert_eq!(c.notices.len(), 1);
+        // The chat open and looked at: no ring; and the engine's count is not ours to bump.
+        c.active = true;
+        c.open_chat(a);
+        say(&mut c, a, 5, false, 0);
+        assert_eq!((c.notices.len(), c.chat(a).unwrap().unread), (1, 0));
+    }
+
+    #[test]
+    fn the_indicator_says_what_is_held_back_and_a_queue_is_not_a_failure() {
+        let now = Instant::now();
+        let mut c = wa_store();
+        assert_eq!(c.indicator(now), None);
+        // A message still on its way: slow after a few seconds.
+        let mut m = msg(ChatId::new("1"), 1, true, "x");
+        m.delivery = Some(Delivery::Sending);
+        c.apply(Update::Message(m));
+        let at = c.sending.values().next().copied().unwrap();
+        assert_eq!(c.indicator(at + Duration::from_secs(1)), None);
+        assert_eq!(c.indicator(at + Duration::from_secs(5)), Some((Level::Limit, "invio in corso da 5 s".into())));
+        // With the messages' queue, only after two minutes.
+        c.apply(Update::Health(Health { queues: vec![("file".into(), 9, Duration::from_secs(40)), ("messaggi".into(), 3, Duration::from_secs(9))], ..Health::default() }));
+        assert_eq!(c.queue_line().as_deref(), Some("file: 9 in coda, circa 40 s · messaggi: 3 in coda, circa 9 s"));
+        assert_eq!(c.indicator(at + Duration::from_secs(30)), None);
+        assert_eq!(c.indicator(at + Duration::from_secs(130)).map(|i| i.0), Some(Level::Limit));
+        // A limit, a failure, a ban, the connection down.
+        let health_at = c.health_at.unwrap();
+        c.apply(Update::Health(Health { limit: Some(("messaggi".into(), Duration::from_secs(12), true)), ..Health::default() }));
+        let health_at2 = c.health_at.unwrap();
+        assert!(health_at2 >= health_at);
+        assert_eq!(c.indicator(health_at2).map(|i| i.1.starts_with("messaggi: attendi 1")), Some(true));
+        c.sending.clear();
+        assert_eq!(c.indicator(health_at2 + Duration::from_secs(13)), None);
+        c.offline = true;
+        assert_eq!(c.indicator(now).map(|i| i.0), Some(Level::Fault));
+        c.failure = Some(("nessuna risposta dopo 45 s".into(), now + Duration::from_secs(30)));
+        assert_eq!(c.indicator(now), Some((Level::Fault, "nessuna risposta dopo 45 s".into())));
+        c.apply(Update::Health(Health { ban: Some(Duration::from_secs(125)), ..Health::default() }));
+        let t = c.health_at.unwrap();
+        assert_eq!(c.indicator(t), Some((Level::Fault, "sospeso: 2:05".into())));
+    }
+
+    #[test]
+    fn the_page_is_widened_until_it_holds_the_first_unread() {
+        let mut c = wa_store();
+        c.active = true;
+        c.apply(Update::Chats(vec![chat(1, "Anna", 120)]));
+        let a = c.list[0].id;
+        let cmds = c.open_chat(a);
+        assert!(matches!(&cmds[..], [Command::Open { at: At::FirstUnread, .. }]));
+        // 80 of 300 came: not enough for 120 unread, so an older page is asked for.
+        let cmds = c.apply(hist(a, stored(a, 300, 220)));
+        assert!(matches!(&cmds[..], [Command::Older { have: 80, .. }]));
+        assert!(c.history[&a].unread_from.is_none());
+        c.apply(older(a, stored(a, 300, 20)));
+        assert_eq!(c.history[&a].unread_from, Some(mid(180)));
+        assert!(c.jump_unread);
+    }
+
+    #[test]
+    fn a_failed_send_gives_its_text_back_and_drafts_follow_their_chats() {
+        let mut c = wa_store();
+        c.apply(Update::Chats(vec![chat(1, "Anna", 0), chat(2, "Bruno", 0)]));
+        let (a, b) = (c.list[0].id, c.list[1].id);
+        c.open_chat(a);
+        type_text(&mut c, "mezza frase");
+        c.open_chat(b);
+        assert_eq!(c.composer.text(), "");
+        c.open_chat(a);
+        assert_eq!(c.composer.text(), "mezza frase");
+        // The failed text goes back, the draft after it.
+        c.apply(Update::SendFailed { chat: a, text: "perso".into(), reason: "limite".into() });
+        assert_eq!(c.composer.text(), "perso\nmezza frase");
+        assert!(c.failure.is_some());
+        // In another chat it waits as a draft.
+        c.apply(Update::SendFailed { chat: b, text: "altro".into(), reason: "limite".into() });
+        c.open_chat(b);
+        assert_eq!(c.composer.text(), "altro");
+    }
+
+    #[test]
+    fn pictures_are_asked_for_by_themselves_a_few_at_a_time_and_only_small_ones() {
+        let mut c = wa_store();
+        c.apply(Update::Chats(vec![chat(1, "Anna", 0)]));
+        let a = c.list[0].id;
+        c.open_chat(a);
+        let photo = |id: i32, size: u64| {
+            let mut m = msg(a, id, false, "");
+            let mut at = Attachment::new(Kind::Image);
+            (at.size, at.dims) = (size, Some((100, 100)));
+            m.attach = Some(at);
+            m
+        };
+        c.apply(hist(a, vec![photo(1, 1000), photo(2, 1000), photo(3, 1000), photo(4, 50 << 20)]));
+        let ids = [mid(1), mid(2), mid(3), mid(4)];
+        let cmds = c.want_pictures(ids);
+        // Two at a time, none of the big one; the third waits for one to come.
+        assert_eq!(cmds.len(), 2);
+        assert!(cmds.iter().all(|x| matches!(x, Command::Fetch { urgent: false, .. })));
+        assert!(c.want_pictures(ids).is_empty());
+        c.apply(Update::Preview { chat: a, msg: mid(1), image: Pic::new(files::png::Image::new(1, 1, vec![0; 4])) });
+        let cmds = c.want_pictures(ids);
+        assert!(matches!(&cmds[..], [Command::Fetch { msg, .. }] if *msg == mid(3)));
+    }
+
+    #[test]
+    fn the_delete_entries_follow_what_the_service_offers() {
+        let mut c = wa_store();
+        c.apply(Update::Chats(vec![chat(1, "Anna", 0)]));
+        let a = c.list[0].id;
+        c.open_chat(a);
+        c.apply(hist(a, vec![msg(a, 1, true, "mio"), msg(a, 2, false, "suo")]));
+        let mine = c.acts(c.message(mid(1)).unwrap());
+        assert!(mine.contains(&Act::DeleteMe) && mine.contains(&Act::RevokeAll) && !mine.contains(&Act::Delete));
+        let theirs = c.acts(c.message(mid(2)).unwrap());
+        assert!(theirs.contains(&Act::DeleteMe) && !theirs.contains(&Act::RevokeAll));
+        // Each asks twice; "for me" says so to the engine.
+        assert!(c.act(mid(1), Act::DeleteMe).cmds.is_empty());
+        assert!(matches!(&c.act(mid(1), Act::DeleteMe).cmds[..], [Command::Delete { scope: Scope::Me, .. }]));
+    }
+
+    #[test]
+    fn the_list_follows_the_selection_only_when_it_changes() {
+        let mut c = store();
+        c.entry_px = 20;
+        c.apply(Update::Chats((0..60).map(|k| chat(k + 1, &format!("Chat {k}"), 0)).collect()));
+        c.picked = 2;
+        c.keep_listed(100);
+        // The person scrolls forty entries down, with the third still selected.
+        c.listed.set_max(2000.0);
+        c.listed.set(800.0);
+        for _ in 0..5 {
+            c.keep_listed(100);
+        }
+        assert_eq!(c.listed.pos(), 800.0, "the list fought the wheel");
+        // Choosing another chat brings it into view.
+        c.picked = 5;
+        c.keep_listed(100);
+        assert!(c.listed.target() < 800.0);
     }
 }

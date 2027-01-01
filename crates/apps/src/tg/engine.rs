@@ -492,6 +492,10 @@ impl Engine for TgEngine {
         }
     }
 
+    fn local(&mut self, out: &mut Vec<Update>) {
+        out.append(&mut self.queued);
+    }
+
     fn cache_dir(&self) -> std::path::PathBuf {
         ::tg::cache()
     }

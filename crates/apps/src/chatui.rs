@@ -56,12 +56,6 @@ pub struct Skin {
     pub dim_out: Color,
 }
 
-/// Telegram's blue (what `theme` has always had).
-pub const TELEGRAM: Skin = Skin { accent: theme::ACCENT, selected: theme::SELECTED, bubble_out: theme::BUBBLE_OUT, bubble_selected: theme::BUBBLE_SELECTED, dim_out: theme::DIM_OUT };
-
-/// WhatsApp's green, on the same dark ground.
-pub const WHATSAPP: Skin = Skin { accent: rgb(0x25d366), selected: rgb(0x1f4a3c), bubble_out: rgb(0x005c4b), bubble_selected: rgb(0x0a7a63), dim_out: rgb(0x9fd3c3) };
-
 /// The address book's violet, on the same dark ground.
 pub const CONTACTS: Skin = Skin { accent: rgb(0xb388ff), selected: rgb(0x3a2f5c), bubble_out: rgb(0x4a3a7a), bubble_selected: rgb(0x5b49a0), dim_out: rgb(0xcbb8f5) };
 

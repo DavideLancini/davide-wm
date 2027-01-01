@@ -104,10 +104,16 @@ impl<E: Engine> ChatApp<E> {
         ChatApp { windows: Vec::new(), engine, step: Session::Starting, field: Editor::new(), error: None, chats, notified: Vec::new(), notices: Vec::new(), player: None, recorder: None, chooser: None, drop: None, frame: None }
     }
 
+    #[cfg(test)]
+    pub fn fresh_store_for_test(&self) -> Store {
+        self.fresh_store()
+    }
+
     fn fresh_store(&self) -> Store {
         let mut chats = Store::new();
         chats.skin = E::SKIN;
         chats.caps = self.engine.caps().clone();
+        chats.reaction_list = chats.caps.reactions.clone().unwrap_or_default();
         chats
     }
 
@@ -577,6 +583,7 @@ impl<E: Engine> Client<ChatApp<E>> {
                 }
             }
             Update::Transfer { chat, msg, state: Transfer::Failed(reason) } => {
+                t.chats.apply(Update::Transfer { chat, msg, state: Transfer::Failed(reason.clone()) });
                 t.chats.follow.remove(&(chat, msg));
                 t.chats.note = None;
                 if let Some(r) = t.chats.copy_progress(Some((chat, msg)), Err(reason.clone())) {
@@ -588,6 +595,7 @@ impl<E: Engine> Client<ChatApp<E>> {
             }
             Update::Transfer { chat, msg, state: Transfer::Ready(path) } => {
                 let id = msg;
+                t.chats.apply(Update::Transfer { chat, msg, state: Transfer::Ready(path.clone()) });
                 if t.chats.dropped.remove(&(chat, id)) {
                     return;
                 }
@@ -649,6 +657,11 @@ impl<E: Engine> Client<ChatApp<E>> {
             self.app.notices.push(Notice::Withdraw(k as u64));
         }
         self.app.engine.send(cmd);
+        let mut ups = Vec::new();
+        self.app.engine.local(&mut ups);
+        for u in ups {
+            self.chat_update(u);
+        }
     }
 
     /// A notification was clicked: its chat, in the window.
@@ -965,7 +978,7 @@ impl<E: Engine> Client<ChatApp<E>> {
             return self.app.editor().release();
         }
         let (x, y) = self.mouse.pos;
-        if ready && draw::contains(self.chat_layout(i).stars, x, y) {
+        if ready && !self.app.chats.caps.pages.is_empty() && draw::contains(self.chat_layout(i).stars, x, y) {
             for cmd in self.app.chats.toggle_stars() {
                 self.chat_send(cmd);
             }
@@ -1212,7 +1225,8 @@ impl<E: Engine> Client<ChatApp<E>> {
         if draw::contains(l.view, x, y) {
             if self.chat_top_at(i, x, y) {
                 if let Some((_, Some(id))) = self.app.chats.top_line() {
-                    self.chat_send(Command::Custom { id, target: None });
+                    let target = self.app.chats.open.map(Target::Chat);
+                    self.chat_send(Command::Custom { id, target });
                 }
                 return true;
             }

@@ -7,7 +7,6 @@ pub mod engine;
 pub use engine::TgEngine;
 
 pub use crate::chatkit::app::{ChatApp, Notice, Open, Want};
-pub(crate) use crate::chatkit::emojis;
 
 /// The tg window and its connection.
 pub type Tg = ChatApp<TgEngine>;

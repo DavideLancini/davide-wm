@@ -200,6 +200,11 @@ pub struct Caps {
     /// A message still sending after this long is shown as slow.
     pub slow_send: Duration,
     pub folders: bool,
+    /// Messages may come from a backlog (not fresh: no notification) and the engine counts the
+    /// unread ones itself.
+    pub backlog: bool,
+    /// At most this many pictures are fetched by themselves at a time.
+    pub auto_parallel: usize,
     /// The window looks for the first unread message by asking older pages.
     pub seek_unread: bool,
     /// Anyone's message can be deleted for everyone, not only ours.
@@ -215,7 +220,7 @@ pub struct Caps {
 
 impl Default for Caps {
     fn default() -> Caps {
-        Caps { edit: false, delete_everyone: false, delete_me: false, forward: false, reactions: None, reactions_asked: false, pin_message: false, search: SearchKind::None, stickers: StickerKind::None, voice: false, attach: false, mark_unread: false, archive: false, typing_out: false, avatars: AvatarKind::None, previews_fetched: false, image_up_to: None, slow_send: Duration::from_secs(3), folders: false, seek_unread: false, delete_any: false, top_line: None, pages: Vec::new(), maintenance: Vec::new(), background: true }
+        Caps { edit: false, delete_everyone: false, delete_me: false, forward: false, reactions: None, reactions_asked: false, pin_message: false, search: SearchKind::None, stickers: StickerKind::None, voice: false, attach: false, mark_unread: false, archive: false, typing_out: false, avatars: AvatarKind::None, previews_fetched: false, image_up_to: None, slow_send: Duration::from_secs(3), folders: false, backlog: false, auto_parallel: 2, seek_unread: false, delete_any: false, top_line: None, pages: Vec::new(), maintenance: Vec::new(), background: true }
     }
 }
 
@@ -249,6 +254,8 @@ pub enum Update {
     StickerPicture { id: String, image: Pic },
     Reactable(Vec<String>),
     Health(Health),
+    /// The chat may hold older messages than the window thought: ask again.
+    More(ChatId),
     /// The last command failed; the indicator says why until the next command.
     Error(String),
     /// A line at the top of a chat that can be clicked for more from the source.
@@ -294,6 +301,8 @@ pub trait Engine: Sized + 'static {
     /// What arrived, translated.
     fn poll(&mut self, out: &mut Vec<Update>);
     fn send(&mut self, cmd: Command);
+    /// What the engine answered at once to the last command, without the back end.
+    fn local(&mut self, _out: &mut Vec<Update>) {}
     /// Where the window keeps what it fetches for the service (pasted pictures, voice messages).
     fn cache_dir(&self) -> std::path::PathBuf;
     /// The answer to a login field; an error is shown under it.

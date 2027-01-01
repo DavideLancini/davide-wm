@@ -772,15 +772,17 @@ pub fn draw(c: &mut Canvas, g: &mut Glyphs, chats: &Store, size: (i32, i32), err
     for (k, (t, r)) in chats.tabs().iter().zip(&l.rail_items).enumerate() {
         parts::rail_tab(c, g, &chats.skin.colours, *r, &t.0, t.1, k == current);
     }
-    // The Stars: the balance at the rail's foot, its page in place of the chat.
-    {
-        let r = l.stars;
-        if chats.stars_open {
-            c.fill_round(r.0, r.1, r.2, r.3, RADIUS, corner::ALL, chats.skin.colours.selected);
+    if !chats.caps.pages.is_empty() {
+        // The Stars: the balance at the rail's foot, its page in place of the chat.
+        {
+            let r = l.stars;
+            if chats.stars_open {
+                c.fill_round(r.0, r.1, r.2, r.3, RADIUS, corner::ALL, chats.skin.colours.selected);
+            }
+            glyph(c, g, STAR, (r.0 + 6, r.1 + (r.3 - ch) / 2, ch), ch * 2 / 3, theme::PEOPLE[1]);
+            let balance = chats.stars.as_ref().map_or_else(|| "Stelle".to_string(), |p| p.figure.clone());
+            g.draw_text(c, (r.0 + 6 + ch, r.1 + (r.3 - ch) / 2), &balance, ((r.2 - ch - 12) / cw).max(1) as usize, if chats.stars_open { theme::FG } else { theme::DIM }, chats.stars_open);
         }
-        glyph(c, g, STAR, (r.0 + 6, r.1 + (r.3 - ch) / 2, ch), ch * 2 / 3, theme::PEOPLE[1]);
-        let balance = chats.stars.as_ref().map_or_else(|| "Stelle".to_string(), |p| p.figure.clone());
-        g.draw_text(c, (r.0 + 6 + ch, r.1 + (r.3 - ch) / 2), &balance, ((r.2 - ch - 12) / cw).max(1) as usize, if chats.stars_open { theme::FG } else { theme::DIM }, chats.stars_open);
     }
     let alert = error.map(|e| (Level::Fault, e.to_string())).or_else(|| chats.indicator(std::time::Instant::now()));
     chats.filter.draw_round_in(c, g, l.filter, focused && chats.focus == Focus::Filter, if chats.forward.is_some() { "inoltra a…" } else { "cerca una chat…" }, chats.skin.colours.accent);
