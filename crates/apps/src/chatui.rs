@@ -5,7 +5,7 @@
 
 use crate::canvas::{Canvas, Color};
 use crate::glyphs::Glyphs;
-use crate::theme::{self, rgb};
+use crate::theme::rgb;
 
 pub type Rect = (i32, i32, i32, i32);
 
